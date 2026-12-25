@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 // Master development switch.
 //
-//   MC_DEBUG_MODE 1  ->  development build (default while working on the game)
+//   MC_DEBUG_MODE 1  ->  development build (opt in)
 //   MC_DEBUG_MODE 0  ->  release build
 //
 // In development mode:
@@ -29,8 +29,19 @@
 // command line with -DMC_DEBUG_MODE=0 without editing this file.
 // ---------------------------------------------------------------------------
 #ifndef MC_DEBUG_MODE
-    #define MC_DEBUG_MODE 1
+    #define MC_DEBUG_MODE 0
 #endif
+
+// Debug village inspection (on whenever MC_DEBUG_MODE is on).
+//
+// Vanilla MapGenVillage spacing is 32 chunks. The play area here is 256 blocks (16 chunks), so a
+// real start almost never lands inside it -- which is why hunting on foot finds nothing. Debug
+// builds pin a start at spawn, move the player to the well after generation, and add:
+//
+//   /tp village | /tp spawn | /tp <x> <z> | /tp <x> <y> <z>
+//   debug stick (empty air): teleport menu + force-place at your feet
+//
+// Release builds keep the vanilla grid and have none of those cheats.
 
 // ---------------------------------------------------------------------------
 // Force the memory mode (off by default: decide from the heap that was granted).
@@ -91,6 +102,23 @@
 #endif
 
 // ---------------------------------------------------------------------------
+// Title panorama builder (development builds only, OFF by default).
+//
+//   -DMC_PANO_PROBE=1
+//
+// After the world is playable, waits a few seconds then captures six cubemap faces from
+// the current eye position into ms0:/PICTURE/mcpsp_panorama_0..5.png (also tried on ef0).
+// The same capture is always available from the debug stick world menu as
+// "Capture title panorama" (no define needed) — stand somewhere scenic, then run it.
+// Convert with:  python tools/make-panorama-faces.py <shot-folder>
+//
+//   make EXTRA_DEFS=-DMC_PANO_PROBE=1
+// ---------------------------------------------------------------------------
+#ifndef MC_PANO_PROBE
+    #define MC_PANO_PROBE 0
+#endif
+
+// ---------------------------------------------------------------------------
 // Auto-walk probe (development builds only, OFF by default).
 //
 //   -DMC_AUTO_WALK=1
@@ -140,6 +168,23 @@
 #ifndef MC_TEST_SEED
     #define MC_TEST_SEED 20261015u
 #endif
+// Horizontal render distance for a test-env / probe boot (1-3). 0 leaves the constructor default (2).
+//   -DMC_TEST_VIEW=3
+#ifndef MC_TEST_VIEW
+    #define MC_TEST_VIEW 0
+#endif
+// Stock the inventory on entering a world.
+//
+//   -DMC_TEST_ITEMS=1
+//
+// Fills the pack with a spread of blocks, stackable items and tools, and puts a stack in the 2x2 craft
+// grid, so a screenshot of an inventory screen has something to show: stack counts, durability bars,
+// the craft output. Off in every build that was not asked for it, debug or release. A Config file
+// cannot turn it on. See Scripts/InventoryGui.h.
+#ifndef MC_TEST_ITEMS
+    #define MC_TEST_ITEMS 0
+#endif
+
 // Named mob planted a few blocks in front of the camera after the test world boots. Empty
 // (the default) plants nothing. Pass the mob's ordinary name:
 //
@@ -164,6 +209,10 @@
 // ground that has never been loaded and every turn brings a new edge into view. Unlike the walk this
 // does place the player directly -- the survival state has no flight -- so it measures streaming and
 // meshing against a flight path, not the movement code.
+//
+// With MC_NETHER_PROBE it is the nether benchmark too, at y=40 over the lava sea. Placement is direct
+// and HP is pinned, so it is creative-with-noclip in effect: lava, cliffs and tunnels cannot stop or
+// kill it, which the auto-walk (MC_AUTO_WALK) could not promise there.
 // ---------------------------------------------------------------------------
 #ifndef MC_AUTO_FLY
     #define MC_AUTO_FLY 0
@@ -251,5 +300,13 @@ void MC_BootSession();
 // milestones from the game so a leak or a corrupted heap is visible in the log
 // *before* it turns into a crash. No-op in release builds.
 void MC_DebugHeapCheckpoint(const char* tag);
+
+// Last-resort memory donor for a failed allocation: operator new calls the
+// handler at level 0, retries, then at level 1, retries, before giving up to
+// the OutOfMemory abort. Level 0 must cost no data (caches, rebuildable
+// meshes); level 1 may. The handler must free without allocating (the heap has
+// just said no). The world registers itself on construction. No-op in release
+// builds, where operator new is newlib's and cannot be hooked from here.
+void MC_SetOomShedHandler(void (*handler)(int level));
 
 #endif

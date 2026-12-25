@@ -100,32 +100,6 @@ void Pig::Update(CraftWorld *myWorld, Vector3 playerPos, float dt)
             UpdateBBox();
             UpdateMobTimers(dt, playerHitBox);
 
-            if(killed == false)
-            {
-                senselessJumpsTimer += dt;
-                if(senselessJumpsTimer >= senselessJumpsTimerMax)
-                {
-                    senselessJumpsTimer = 0.0f;
-                    if(senselessJumps == true)
-                    {
-                        senselessJumps = false;
-                        senselessJumpsTimerMax = 15.0f + (rand() % 21) * 1.5f;
-                        if(rand() % 3 == 0)
-                            senselessJumpsTimerMax = 60.0f + rand() % 80;
-                    }
-                    else
-                    {
-                        senselessJumps = true;
-                        senselessJumpsTimerMax = 2.0f + (rand() % 21) / 10.0f;
-                    }
-                }
-                if(senselessJumps && jumpReady)
-                {
-                    TryToJump();
-                    jumpReady = false;
-                }
-            }
-
             Pig* mate = InLove() ? FindKin(world->mPigs, true, 8.0f) : NULL;
             Pig* parent = IsBaby() ? FindKin(world->mPigs, false, 8.0f) : NULL;
             if(UpdatePassiveAI(dt, handItemId, mate, parent, &headAngleY) && mate != NULL && world->CanSpawnPassive())

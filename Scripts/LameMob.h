@@ -26,8 +26,19 @@ public:
     float PreciseDistanceToPlayer();
     float DistanceToHauntingPos();
     void TryToJump();
+    bool AheadIsStep(const Vector3& dir);
     void TryToMove(Vector3 movePosition1, float speed);
     void TryToMoveWithoutJump(Vector3 movePosition1, float speed);
+    // Walk to a point, around walls. y is a hint near the feet; the block actually
+    // stood on is searched a few blocks either side of it. The walk is a straight line
+    // when the ground in between is open, and a short path around the obstruction
+    // otherwise, rebuilt when it goes stale or the mob stops making progress. Returns
+    // false when there is no route, and does not walk into the wall in that case -- a
+    // mob with climbsWalls set is the exception, because pressing the wall is how it
+    // climbs. breaksDoors (zombies, on Normal and Hard) lets the path treat a door as
+    // a gap, which is what brings the mob up to the door it then breaks.
+    bool NavigateTo(float x, float y, float z, float speed, float dt);
+    void ClearNavigation();
     void SetPosition(Vector3 newPosition);
     void SetCollideBox(Vector3 collider1, Vector3 collider2);
     void UpdateBBox();
@@ -69,12 +80,18 @@ public:
     bool CheckJustKilled();
     void UpdateMobTimers(float dt, const BoundingBox& playerHitBox);
     void UpdateWander(float dt);
+    // A villager replaces the wander step so it can open a door or turn at a wall.
+    // Return true if this mob took the step itself.
+    virtual bool TakeWanderStep(float dt) { (void)dt; return false; }
     // Tempted by a held item (wheat for cow/pig/sheep). Returns true if following
     // (caller should skip UpdateWander). Optionally writes head yaw into headAngleY.
     bool UpdateTemptFollow(float dt, int heldItemId, int temptItemId, float* headAngleY);
     // Passive flee after a hit / while burning (profile.panicSpeedMul > 0).
     // Returns true while panicking (caller should skip tempt + wander).
     bool UpdatePanic(float dt);
+    // Java EntityAIWatchClosest: turn the head toward the player inside `range`,
+    // clamp to +/-75 deg, and turn the body only while standing still.
+    void UpdateWatchPlayer(float dt, float* headAngleY, float* headAngleX, float range);
     // Hostile: aggro/chase when profile.hostile && survival. callAttack when in melee range.
     void UpdateHostileAI(float dt, bool* callAttack);
     // Hostile ranged (the skeleton's bow). Chases until within profile.rangedRange, then holds still
@@ -87,6 +104,11 @@ public:
     // runs, and a shot fired from the debug menu would leave the bow while the skeleton still faced
     // whichever way it happened to be wandering. One implementation so the two cannot disagree.
     void AimAtPlayer(float dt);
+    // Same turn, toward an arbitrary point. A skeleton duelling another skeleton aims here
+    // instead of at the player.
+    void AimAt(float x, float z, float dt);
+    // Walk and melee facing. Radians per second, so a corner is a turn and not a one-frame pop.
+    void TurnBody(float targetAngle, float dt);
     void UpdateKnockbackMove(float dt);
     void UpdateLegAnim(float dt, float* animLegAngleT, float* animLegAngle);
     void UpdateMobPhysics(float dt);
@@ -195,6 +217,7 @@ public:
     float panicAngle;
     float moveSpeedMul;    // this frame's speed vs walk (1 = walk); scales leg swing
 
+    bool fireproof=false;
     bool burning;
     float fireTime;
     float fireDamageTimer;
@@ -285,6 +308,9 @@ public:
     bool touchingCactus;
 
     float hauntingAngle;
+    float wanderStuck;
+    // Seconds left on EntityAIWatchClosest. 0 means glance away until the next roll.
+    float watchLookTimer;
 
     float myLight;
 
@@ -292,7 +318,25 @@ public:
 
     bool friendly;
 
+    // Zombies break wooden doors on Normal and Hard, so a door is a gap in their path
+    // rather than a wall. Set by the zombie; every other mob leaves it false.
+    bool breaksDoors;
+    // The spider. With no route it still walks straight at the target, because the
+    // climb only starts once it is pressed against the wall.
+    bool climbsWalls;
+
 private:
+
+    static const int kPathMax = 24;
+    short pathX[kPathMax];
+    short pathY[kPathMax];
+    short pathZ[kPathMax];
+    int pathCount;
+    int pathCursor;
+    float pathRebuild;
+    float pathStuck;
+    int pathGoalX;
+    int pathGoalZ;
 
 };
 
@@ -300,7 +344,10 @@ class SoundManager;
 LameMob* FindMobAlongRay(CraftWorld* world, const Vector3& origin, const Vector3& dir, float reach, float* hitT, float* knockPower);
 // Nearest living mob whose HitBox() the segment a→b crosses. Used by arrows so a
 // shot cannot pass through a body between two physics steps.
-LameMob* FindMobAlongSegment(CraftWorld* world, const Vector3& a, const Vector3& b, float* hitT);
+// ignoreNumber: skip the mob that fired this arrow (-1 skips nobody). A skeleton's shot
+// starts inside its own body, so that one skeleton is left out and every other mob, including
+// other skeletons, can still be hit.
+LameMob* FindMobAlongSegment(CraftWorld* world, const Vector3& a, const Vector3& b, float* hitT, int ignoreNumber = -1);
 // Nearest mob along the look ray that is not behind a block (right-click use).
 LameMob* FindMobForUse(CraftWorld* world, const Vector3& origin, const Vector3& dir, float reach);
 void ApplyMeleeHit(CraftWorld* world, SoundManager* sounds, int barSlot, LameMob* mob, float power, float dt, bool wearWeapon);

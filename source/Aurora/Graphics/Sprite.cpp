@@ -23,6 +23,19 @@ namespace Aurora
 			return vert;
 		}
 
+		// Images[number] with the range check that every Sprite constructor needs. A texture number
+		// is only ever a guess: TextureHelper::GetTexture returns -1 for art the selected pack does
+		// not provide, and GetConstTextureNumber does the same for a missing pack icon. Reading past
+		// either end of the vector (or an entry that was never filled in) hands a garbage pointer to
+		// the code that reads Width, so an asset that is simply absent used to take the whole game
+		// down. Callers treat NULL as "this sprite has nothing to draw".
+		static Image* SafeSpriteImage(std::vector<Image*>& images, int number)
+		{
+			if(number < 0 || number >= (int)images.size())
+				return NULL;
+			return images[number];
+		}
+
 		Sprite::Sprite(const char* filename)
 		{
 			TextureManager::Instance()->LoadTexture(filename);
@@ -32,7 +45,20 @@ namespace Aurora
 			//generate wertices
 			vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-			Image *img = TextureManager::Instance()->Images[imageNumber];
+			Image *img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
+			if(img == NULL)
+			{
+				// Nothing loaded under this name -- a file the pack does not ship and the base pack
+				// does not either, or a pack icon that is absent. Indices are checked here because
+				// Images[negative] reads the word in front of the vector's buffer and dereferences
+				// it, which is a hard crash; a sprite that is never drawn is a missing picture.
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = 0;
+				height = 0;
+				return;
+			}
 
 			width = img->Width;
 			height = img->Height;
@@ -62,7 +88,16 @@ namespace Aurora
                 //generate wertices
                 vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-                Image *img = TextureManager::Instance()->ConstImages[imageNumber];
+                Image *img = SafeSpriteImage(TextureManager::Instance()->ConstImages, imageNumber);
+                if(img == NULL)
+                {
+                    free(vertices);
+                    vertices = NULL;
+                    imageNumber = -1;
+                    width = 0;
+                    height = 0;
+                    return;
+                }
 
                 width = img->Width;
                 height = img->Height;
@@ -89,7 +124,16 @@ namespace Aurora
 			//generate wertices
 			vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-			Image *img = TextureManager::Instance()->Images[imageNumber];
+			Image *img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
+			if(img == NULL)
+			{
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = 0;
+				height = 0;
+				return;
+			}
 
 			width = img->Width;
 			height = img->Height;
@@ -117,12 +161,21 @@ namespace Aurora
             Image *img;
             if(constOne)
             {
-                img = TextureManager::Instance()->ConstImages[imageNumber];
+                img = SafeSpriteImage(TextureManager::Instance()->ConstImages, imageNumber);
             }
 			else
             {
-                img = TextureManager::Instance()->Images[imageNumber];
+                img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
             }
+			if(img == NULL)
+			{
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = 0;
+				height = 0;
+				return;
+			}
 
 			width = img->Width;
 			height = img->Height;
@@ -150,7 +203,16 @@ namespace Aurora
 			//generate wertices
 			vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-			Image *img = TextureManager::Instance()->Images[imageNumber];
+			Image *img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
+			if(img == NULL)
+			{
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = endW;
+				height = endH;
+				return;
+			}
 
 			width = endW;
 			height = endH;
@@ -179,7 +241,16 @@ namespace Aurora
 			//generate wertices
 			vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-			Image *img = TextureManager::Instance()->Images[imageNumber];
+			Image *img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
+			if(img == NULL)
+			{
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = endW;
+				height = endH;
+				return;
+			}
 
 			width = endW;
 			height = endH;
@@ -208,7 +279,16 @@ namespace Aurora
 			//generate wertices
 			vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-			Image *img = TextureManager::Instance()->Images[imageNumber];
+			Image *img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
+			if(img == NULL)
+			{
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = endW;
+				height = endH;
+				return;
+			}
 
 			width = endW;
 			height = endH;
@@ -237,7 +317,16 @@ namespace Aurora
 			//generate wertices
 			vertices = (TexturesPSPVertex*)memalign(16, 4 * sizeof(TexturesPSPVertex) );
 
-			Image *img = TextureManager::Instance()->Images[imageNumber];
+			Image *img = SafeSpriteImage(TextureManager::Instance()->Images, imageNumber);
+			if(img == NULL)
+			{
+				free(vertices);
+				vertices = NULL;
+				imageNumber = -1;
+				width = endW;
+				height = endH;
+				return;
+			}
 
 			width = endW;
 			height = endH;
@@ -301,6 +390,29 @@ namespace Aurora
 			}
 		}
 
+		// Fits the quad inside a box without compounding, by rebuilding it from width/height --
+		// the sprite's own pixel size, which the constructors record and nothing here changes.
+		void Sprite::Fit(float maxW, float maxH)
+		{
+			if(vertices == NULL || width <= 0 || height <= 0 || maxW <= 0.0f || maxH <= 0.0f)
+				return;
+
+			float s = maxW / (float)width;
+			const float sy = maxH / (float)height;
+			if(sy < s)
+				s = sy;
+
+			const float halfW = (float)width * s * 0.5f;
+			const float halfH = (float)height * s * 0.5f;
+
+			vertices[0].x = -halfW; vertices[0].y = -halfH;
+			vertices[1].x = -halfW; vertices[1].y =  halfH;
+			vertices[2].x =  halfW; vertices[2].y = -halfH;
+			vertices[3].x =  halfW; vertices[3].y =  halfH;
+
+			sceKernelDcacheWritebackInvalidateRange(vertices, 4 * sizeof(TexturesPSPVertex));
+		}
+
 
 		void Sprite::Alpha(float _alpha)
 		{
@@ -338,6 +450,9 @@ namespace Aurora
 
 		void Sprite::Draw()
 		{
+			if(TextureManager::Instance()->TextureDataLoaded(imageNumber) == false)
+				return;
+
 			sceGumPushMatrix();
 
 			ScePspFVector3 loc = {posX,posY,0.0f};
@@ -361,6 +476,9 @@ namespace Aurora
 
         void Sprite::DrawLinear()
 		{
+			if(TextureManager::Instance()->TextureDataLoaded(imageNumber) == false)
+				return;
+
 			sceGumPushMatrix();
 
 			ScePspFVector3 loc = {posX,posY,0.0f};
@@ -407,7 +525,15 @@ namespace Aurora
 
 		void Sprite::RemoveImage()
 		{
-			TextureManager::Instance()->RemoveTexture(imageNumber);
+			// Release the pixels, not the entry. TextureManager::RemoveTexture erases from the
+			// name list, which slides every later texture down one number -- so freeing a splash
+			// screen this way silently renumbered the whole game, and anything already holding a
+			// number (every other Sprite, and TextureHelper's resolve cache) started drawing or
+			// resolving somebody else's art. Releasing the data frees exactly as much memory and
+			// leaves the numbering alone. imageNumber is cleared so this sprite cannot bind the
+			// texture it just freed.
+			TextureManager::Instance()->ReleaseTextureData(imageNumber);
+			imageNumber = -1;
 		}
 
 	}

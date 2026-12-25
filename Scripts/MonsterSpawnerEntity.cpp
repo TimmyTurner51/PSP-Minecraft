@@ -6,9 +6,6 @@ MonsterSpawnerEntity::MonsterSpawnerEntity(int create_x, int create_y, int creat
     mobToSpawn = create_mobToSpawn;
     forceSpawn = false;
 
-    particleDelay1 = (rand() % 500)/1000.0f;
-    particleDelay2 = (rand() % 500)/1000.0f;
-
     minSpawnDelay = 20.0f;
     maxSpawnDelay = 40.0f;
 
@@ -51,8 +48,6 @@ int MonsterSpawnerEntity::MobCountToSpawn()
 void MonsterSpawnerEntity::Update(float dt)
 {
     delay -= dt;
-    particleDelay1 -= dt;
-    particleDelay2 -= dt;
 
     if(delay <= 0.0f)
     {
@@ -68,3 +63,18 @@ MonsterSpawnerEntity::~MonsterSpawnerEntity()
 
 }
 
+
+namespace {
+const char* const cageNames[]={" ","zombie","creeper","spider","skeleton","pig","cow",
+    "sheep","chicken","villager","iron_golem","blaze","zombie_pigman","magma_cube","ghast"};
+}
+int MonsterSpawnerEntity::KindId() const{
+    for(int i=1;i<=GhastMob;i++)if(mobToSpawn==cageNames[i])return i;
+    return Empty;
+}
+void MonsterSpawnerEntity::SetKind(int id){
+    mobToSpawn=cageNames[id>0 && id<=GhastMob?id:Empty];
+    delay=5.f;
+    forceSpawn=false;
+    displayRotation=effectWait=0;
+}

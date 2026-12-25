@@ -12,6 +12,7 @@ Zombie::Zombie(Vector3 position1, int number1) : LameMob(position1, number1)
 {
     ApplyProfile(MobProfiles::Zombie);
     debugName = "Zombie";
+    breaksDoors = true;
 
     legs = Vector3(0,PIXEL*-6,0);
 
@@ -129,8 +130,126 @@ Zombie::Zombie(Vector3 position1, int number1) : LameMob(position1, number1)
 
     headAngleY = 0.0f;
     headAngleZ = 0.0f;
+    villagerKickTimer = 0.0f;
+    doorBreakTimer = 0.0f;
+    doorBreakX = -1;
+    doorBreakY = -1;
+    doorBreakZ = -1;
     UpdateBBox();
     myLight = 1.0f;
+}
+
+// The target task has no sight check (the `false`), so a villager behind a wall still draws it.
+// Range is the hunt radius the village pass keeps loaded around a village, not Java's 40 follow
+// range, which would pull every zombie in the ring toward the nearest village.
+static const float kVillagerHuntRange = 16.0f;
+static const float kVillagerHitRange = 1.6f;
+
+bool Zombie::UpdateHuntVillager(float dt)
+{
+    if(killed || kicked || world == NULL)
+        return false;
+    // The player target wins whenever the normal AI would engage.
+    if(world->gameModeWorld != 1 && world->HP > 0 && fastDistanceToPlayer < profile.aggroRange)
+        return false;
+
+    Villager* prey = NULL;
+    float bestD = kVillagerHuntRange * kVillagerHuntRange;
+    for(unsigned int i = 0; i < world->mVillagers.size(); i++)
+    {
+        Villager* v = world->mVillagers[i];
+        if(v == NULL || v->killed || v->toDestroy)
+            continue;
+        const float dx = v->position.x - position.x;
+        const float dz = v->position.z - position.z;
+        const float d = dx*dx + dz*dz;
+        if(d < bestD && fabsf(v->position.y - position.y) < 4.0f)
+        {
+            bestD = d;
+            prey = v;
+        }
+    }
+    if(prey == NULL)
+    {
+        villagerKickTimer = 0.0f;
+        return false;
+    }
+
+    haunting = false;
+    hauntingTimer = 0.0f;
+    hauntingPos = Vector3(0, 0, 0);
+    angred = false;
+
+    const float dist = sqrtf(bestD);
+    headAngleY = 0.0f;
+    headAngleZ = 0.0f;
+    if(dist > 0.9f)
+    {
+        NavigateTo(prey->position.x, prey->position.y + prey->foot.y, prey->position.z, SPD * dt, dt);
+    }
+    else
+    {
+        moving = false;
+    }
+
+    // Java gives the door-break task (EntityAIDoorBreak) to zombies on Normal and Hard, which is
+    // why besieging a village house is dangerous there: the zombie does not push on the door
+    // forever, it takes the door down. The path treats a door as a gap on those difficulties
+    // (see breaksDoors), so the hunt walks the zombie up to the door; this is the part that
+    // then removes it. A blank wall is still a wall, and the path goes around it.
+    if(world->mainOptions.difficult >= 2)
+    {
+        const int feetY = (int)floorf(position.y - PIXEL*18 + 0.05f);
+        const int fx = (int)floorf(position.x + sinf(mainAngle) * 0.9f);
+        const int fz = (int)floorf(position.z + cosf(mainAngle) * 0.9f);
+        int doorY = -1;
+        for(int dy = 0; dy <= 1 && doorY == -1; dy++)
+        {
+            const int id = world->GetBlock(fx, feetY + dy, fz);
+            if(id >= Door1::getID() && id <= Door9::getID())
+                doorY = feetY + dy;
+        }
+        if(doorY != -1)
+        {
+            if(fx != doorBreakX || doorY != doorBreakY || fz != doorBreakZ)
+            {
+                doorBreakX = fx;
+                doorBreakY = doorY;
+                doorBreakZ = fz;
+                doorBreakTimer = 0.0f;
+            }
+            doorBreakTimer += dt;
+            const float breakTime = (world->mainOptions.difficult >= 3) ? 3.5f : 6.0f;
+            if(doorBreakTimer >= breakTime)
+            {
+                // Both halves go and the door drops as an item, as when a player breaks it.
+                world->GetBlock(fx, doorY, fz) = 0;
+                const int otherId = world->GetBlock(fx, doorY + 1, fz);
+                if(otherId >= Door1::getID() && otherId <= Door9::getID())
+                    world->GetBlock(fx, doorY + 1, fz) = 0;
+                const int belowId = world->GetBlock(fx, doorY - 1, fz);
+                if(belowId >= Door1::getID() && belowId <= Door9::getID())
+                    world->GetBlock(fx, doorY - 1, fz) = 0;
+                world->DropThis(DoorItem::getID(), Vector3(fx, doorY, fz));
+                world->RebuildTransparentMeshChunk(world->getChunkId(Vector3(fx, doorY, fz)));
+                doorBreakTimer = 0.0f;
+                doorBreakX = -1;
+            }
+        }
+        else
+        {
+            doorBreakTimer = 0.0f;
+            doorBreakX = -1;
+        }
+    }
+
+    villagerKickTimer += dt;
+    if(dist < kVillagerHitRange && fabsf(prey->position.y - position.y) < 1.5f && villagerKickTimer >= profile.attackCooldown)
+    {
+        prey->TakeDamageFromPointExplosion(profile.attackDamage, 0.3f, dt, position);
+        villagerKickTimer = 0.0f;
+    }
+    return true;
 }
 
 Zombie::~Zombie()
@@ -191,7 +310,8 @@ void Zombie::Update(CraftWorld *myWorld, Vector3 playerPos, float dt)
             UpdateMobTimers(dt, playerHitBox);
 
             bool wantAttack = false;
-            UpdateHostileAI(dt, &wantAttack);
+            if(UpdateHuntVillager(dt) == false)
+                UpdateHostileAI(dt, &wantAttack);
 
             // Melee kick (survival only; UpdateHostileAI already gated creative).
             if(wantAttack && killed == false)

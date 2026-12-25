@@ -5,6 +5,7 @@
 #include <Aurora/Utils/GameState.h>
 
 #include <math.h>
+#include "HeldMotion.h"
 #include <psptypes.h>
 
 #include <Aurora/Graphics/RenderManager.h>
@@ -16,12 +17,15 @@
 #include <Aurora/Graphics/Sprite.h>
 
 #include "DebugConfig.h"
+#include "InventoryGui.h"
 
 #include <Aurora/Graphics/Effects/InventoryPlayer.h>
 #include <Aurora/Graphics/Effects/SkyLight.h>
 #include <Aurora/Graphics/Effects/SnowBall2.h>
 #include <Aurora/Graphics/Effects/SkyBox.h>
 #include "DebugMenu.h"
+#include "PanoramaCapture.h"
+#include "TradeScreen.h"
 #include <Aurora/Graphics/Effects/Destroyer.h>
 #include <Aurora/Graphics/Effects/StarsBox.h>
 #include <Aurora/Graphics/Effects/Drop.h>
@@ -94,6 +98,9 @@ public:
 	void ApplyTestEnvironment(int weather, int hour);
 	// Plants MC_TEST_MOB a few blocks along the look, pose-locked, facing the camera.
 	void SpawnTestMobInFront();
+	// Once the village is in the world: add enough doors for the cap, feed the closest
+	// adult pair, and stand the player where that pair is. Off in every other build.
+	void BreedWatch(float dt);
 #endif
 
 	//keys helpers
@@ -243,10 +250,12 @@ private:
     // 0 = first person, 1 = behind the player, 2 = in front of them looking back at the face.
     // Toggled by a double tap of the chat button, which cycles the three. A single chat press
     // cannot be acted on immediately or the second tap would land inside the on-screen keyboard,
-    // so the press is held for one double-tap window: see chatTapTimer/chatTapPending in Update.
+    // Chat button (D-pad Up): single tap opens the chat bar after CHAT_DOUBLE_TAP_WINDOW;
+    // double tap cycles third-person. Holding past the window cancels (drop combo).
+    // On the bar: X opens the OSK, O cancels -- see ChatSystem::Open / ConfirmAndType.
     int thirdPersonView;
     float chatTapTimer;      // > 0 while a single chat press is still waiting to become a double tap
-    bool chatTapPending;     // that press has not been turned into a chat open yet
+    bool chatTapPending;     // that press has not been turned into a chat bar open yet
 
     // The body's yaw for the third-person model, in degrees on the same scale as Camera::horAngle.
     // The head always follows the camera exactly -- Java's rotationYawHead is rotationYaw for the
@@ -282,6 +291,20 @@ private:
     char barPosition;
     int invXPosition;
     int invYPosition;
+    // Free analog-mouse state for the container panels (see InvUpdateAnalogMouse).
+    bool invMouseFree;
+    // True while the pointer is actually over a slot box. When it is not (pointer dragged past the
+    // panel edge) no highlight is drawn and CROSS drops the carried stack instead of placing it, as
+    // clicking outside the window does in Java.
+    bool invOnSlot;
+    float invMouseX;
+    float invMouseY;
+    // The highlighted slot's centre. With the free pointer this is the box the cursor is inside
+    // (snapped to the slot). The carried stack is drawn here too while invOnSlot is true, so the
+    // item and its highlight cannot sit a fraction of a texel apart; off every slot the stack goes
+    // back to the raw pointer.
+    float invSlotX;
+    float invSlotY;
     float invSteveAngle;
 
 	int ram1;
@@ -292,6 +315,7 @@ private:
 	float tickHealth;
 	float tickChunk;
 	float tickLavaDamage;
+    float blazeBurn=0;
 	float tickCactusDamage;
 	float tickOS;
 	float tickShowSlotName;
@@ -396,10 +420,25 @@ private:
 	// only has to pause the world while it is up and apply whatever comes back. `debugTarget` is the
 	// mob the stick was used on -- kept, not passed, because the menu closes the instant the player
 	// picks something and the action has to be applied to the same mob afterwards.
-    DebugMenu debugMenu;
+	DebugMenu debugMenu;
 	LameMob* debugTarget;
+	bool debugWorldMenu;
 	void CheckDebugStickUse();
 	void ApplyDebugMenuResult();
+	void TeleportPlayer(float x, float y, float z);
+	void ApplyPendingDebugTeleport();
+	void OpenWorldDebugMenu();
+	void StartPanoramaCapture();
+	void FinishPanoramaCapture();
+
+	// The villager trade GUI. The world keeps running behind it, as in Java.
+	TradeScreen tradeScreen;
+
+	PanoramaCapture panoramaCapture;
+#if MC_PANO_PROBE
+	float panoramaProbeDelay;
+	bool panoramaProbeStarted;
+#endif
 
 	// The purple wash drawn over the screen while a portal pulls the player through. Built on first use
 	// rather than in the constructor, for the same reason the debug menu builds its sprites lazily: the
@@ -433,7 +472,7 @@ private:
 	float bobWalk;
 	float camFollowY;
 	bool camFollowYInit;
-	float lookDt;
+	float aimDistance;
 	float cubeLight;
 
     float shift_x;
@@ -442,9 +481,7 @@ private:
     float changeScale;
     int slotForChangeScale;
 
-    float animDest;
-    float animSpeed;
-    bool animGo;
+    HeldMotion handMotion;
 
     bool anim[3];
 
@@ -457,14 +494,25 @@ private:
     float bowCharge;
 	bool makeScreen;
 	bool dieFactor;
+    const char* deathReason="";
 
 	float angleFactor;
 
     void DrawText(int x,int y, unsigned int color, float size, const char *message, ...);
     void DrawText2(int x,int y, unsigned int color, float size, const char *message, ...);
 
-    void DrawAmount(int x,int y, int amount);
+    // Inventory glue (see InventoryGui.h for the geometry and the stack-count drawing).
+    InvPanels InvGeo() const;
+    int  InvContainerNow() const;
+    void InvPoint(int region, int col, int row, float& x, float& y) const;
+    void InvCarriedPos(float& x, float& y) const;
+    void DrawInvIcon(int id, float x, float y);
+    void DrawInvCounts();
+    bool InvCursorOnOutput() const;
+    void TakeCraftingOutput();
     void UpdateInvCursorPos();
+    void InvUpdateAnalogMouse();
+    void InvPickSlotFromMouse();
 
 	std::vector<SnowBall2*> mSnowBalls;
 };

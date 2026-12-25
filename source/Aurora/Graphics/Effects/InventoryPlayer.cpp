@@ -1,3 +1,4 @@
+#include <Scripts/HeldModel.h>
 #include <Aurora/Graphics/Effects/InventoryPlayer.h>
 #include <Aurora/Graphics/TextureManager.h>
 
@@ -46,6 +47,84 @@ namespace Aurora
 {
 	namespace Graphics
 	{
+        // Called inside the arm transform. The mesh runs from -2 to +10
+        // along local Y. Its last four pixels are the fist.
+        void InventoryPlayer::drawInFist(CraftWorld* world, int slot, float light, int stage,
+                               float aimCorrection, bool preview)
+        {
+            const int id = HeldModel::displayId(slot);
+            if(id < 0 || (IsBlockId(id) && (unsigned int)id >= world->blockTypes.size())) return;
+            const bool bow = IsBowItem(id);
+            const bool tool = HeldModel::tool(id);
+            const bool thin = HeldModel::thinSwitch(id);
+            const unsigned int index = (unsigned int)(id-kItemIdBase);
+            const int gripPixel = index < world->spriteGrip.size() ? world->spriteGrip[index] : 0x88;
+            const int column = gripPixel & 15;
+            const bool cube = !IsItemId(id) && !thin;
+            const bool aiming = bow && stage >= 0;
+            const bool terrain = !IsItemId(id) || world->ItemHaveTerrainTexture(id);
+            TextureManager::Instance()->SetTextureModeulate(terrain ? world->textureTerrainId : world->textureItemsId);
+
+            sceGumPushMatrix();
+            // Negative local X is forward on the hanging arm. Let the rear of
+            // a cube meet the fingers, but put a sprite's grip inside them.
+            const float size = bow ? (aiming ? kHeldBowScale : .90f) : tool ? .85f : cube ? .375f : .55f;
+            ScePspFVector3 fist = {-(cube ? 4.0f : (tool || bow) ? 1.4f : 3.0f)*PIXEL, 8.0f*PIXEL, 0.0f};
+            sceGumTranslate(&fist);
+            // The PSP arm frame maps the Java hand basis to Ry(-90) Rx(90).
+            if(aiming) sceGumRotateZ(aimCorrection + kHeldBowAimTilt);
+            else if(tool)
+            {
+                // Local forward is -X and down is +Y. A diagonal handle
+                // should point 10 degrees below forward before the arm lift.
+                sceGumRotateZ((column < 8 ? -145.0f : -55.0f)*DEG_TO_RAD);
+            }
+            else if(bow)
+            {
+                // The bow sprite has downward-increasing Y. Flip about X last.
+                sceGumRotateY(-PI*.5f);
+                sceGumRotateX(10*DEG_TO_RAD);
+                sceGumRotateY(-100*DEG_TO_RAD);
+                sceGumRotateZ(-40*DEG_TO_RAD);
+                sceGumRotateX(PI);
+            }
+            else if(cube)
+            {
+                sceGumRotateY(-PI*.5f);
+                sceGumRotateX(165*DEG_TO_RAD);
+                sceGumRotateY((HeldModel::chest(id) ? -45 : 45)*DEG_TO_RAD);
+            }
+            else
+            {
+                // The broad face of a carried flat item rests across the palm.
+                sceGumRotateY(-PI*0.5f);
+                sceGumRotateX(-PI*0.5f);
+            }
+            ScePspFVector3 scale = {size,size,size};
+            sceGumScale(&scale);
+
+            // GetItemVerts maps the top-left of the 16px tile to (-.5,-.5).
+            // Translate the grip to the origin BEFORE rotation and scaling.
+            if(!cube)
+            {
+                const float gripX = thin ? 8.0f : column+0.5f;
+                const float gripY = thin ? (id == Lever::getID() ? 14.0f : 9.0f) : (gripPixel>>4)+0.5f;
+                ScePspFVector3 grip = {(8-gripX)*PIXEL,(8-gripY)*PIXEL,-0.5f*PIXEL};
+                sceGumTranslate(&grip);
+            }
+            if(cube)
+            {
+                const int model = world->blockTypes[id].blockModel;
+                if(model == 2) sceGumRotateY(PI*0.5f); // turn a fence post toward the palm
+                HeldModel::centerBlock(id,model);
+                world->drawCubes(id, light);
+            }
+            else if(thin) world->drawHeldSwitch(id, light);
+            else if(bow) world->drawBowInHand(stage, light);
+            else world->drawFull3DItem(id, light);
+            sceGumPopMatrix();
+        }
+
 		InventoryPlayer::InventoryPlayer()
 		{
             rHandAngle = PI;
@@ -115,7 +194,7 @@ namespace Aurora
 
             if(handItemId != -1)
             {
-                sceGumRotateZ(lHandAngle+PI/9.0f);
+                sceGumRotateZ(lHandAngle+18.0f*DEG_TO_RAD);
             }
             else
             {
@@ -124,52 +203,8 @@ namespace Aurora
 
             sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF|GU_VERTEX_32BITF|GU_TRANSFORM_3D, 36, 0, world->handVertices);
 
-            // ITEM IN OUR HAND
-            sceGumPushMatrix();
-
             if(handItemId != -1)
-            {
-                if(IsItemId(handItemId))
-                {
-                    world->ItemHaveTerrainTexture(handItemId) == true ? TextureManager::Instance()->SetTextureModeulate(world->textureTerrainId) : TextureManager::Instance()->SetTextureModeulate(world->textureItemsId);
-
-                    ScePspFVector3 loc40 = {-PIXEL*5.0f,PIXEL*7.3,0};
-                    sceGumTranslate(&loc40);
-
-                    /*sceGumRotateX(PI/6.5f);
-                    sceGumRotateY(PI/2.0f);
-                    sceGumRotateZ(PI/6.5f); */
-
-                    sceGumRotateZ(-PI/3.5f);
-                    sceGumRotateY(PI/2.0f);
-                    sceGumRotateX(0.18f);
-
-                    ScePspFVector3 scale = {0.53,0.53,0.53};
-                    sceGumScale(&scale);
-
-                    world->drawFull3DItem(handItemId,1.0f);
-                }
-                else
-                {
-                    TextureManager::Instance()->SetTextureModeulate(world->textureTerrainId);
-
-                    ScePspFVector3 loc40 = {-PIXEL*2.4,PIXEL*8.4,0.0};
-                    sceGumTranslate(&loc40);
-
-                    sceGumRotateX(0.0f);
-                    sceGumRotateY(PI/4.0f);
-
-                    sceGumRotateZ(-0.15);
-
-                    ScePspFVector3 scale = {0.3,0.3,0.3};
-                    sceGumScale(&scale);
-
-                    world->drawCubes(handItemId,1.0f);
-                }
-            }
-
-            sceGumPopMatrix();
-
+                drawInFist(world, handItemId, 1.0f, -1, 0.0f, true);
             sceGumPopMatrix();
 
             sceGuEnable(GU_TEXTURE_2D);
@@ -383,7 +418,7 @@ namespace Aurora
                 sceGumRotateY(0.0f);
                 if(handItemId != -1)
                 {
-                    sceGumRotateZ(lHandAngle+PI/9.0f);
+                    sceGumRotateZ(lHandAngle+18.0f*DEG_TO_RAD);
                 }
                 else
                 {
@@ -493,8 +528,12 @@ namespace Aurora
                     armPitch = kBowArmPitchMax;
             }
 
+            // Keep the grip, sleeve and sword on one transform. An occupied
+            // hand has a smaller walking arc. A bow at full draw follows aim.
+            const float carry = handItemId < 0 ? armSwing :
+                                drawingBow ? 0.0f : 0.5f*armSwing + 18.0f*DEG_TO_RAD;
             // right arm
-            // The hit swing is added, giving PI + armSwing + hitSwing. The arm's geometry is modelled
+            // The hit swing is added to the carried arm pose. The arm's geometry is modelled
             // *upward* from its pivot and turned round by the PI, so with the PI in place a positive
             // angle on top of it tips the arm from hanging-down toward +X, which is the model's
             // forward -- so positive is a forward punch, the same sense as legSwing. The walk swing
@@ -506,7 +545,7 @@ namespace Aurora
             ScePspFVector3 loc3 = {0,PIXEL*4,PIXEL*6};
             sceGumTranslate(&loc3);
             sceGumRotateY(armYaw);
-            sceGumRotateZ(PI+armSwing+hitSwing+armPitch);
+            sceGumRotateZ(PI+carry+hitSwing+armPitch);
             sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF|GU_VERTEX_32BITF|GU_TRANSFORM_3D, 36, 0, world->handVertices);
             sceGumPopMatrix();
 
@@ -580,7 +619,8 @@ namespace Aurora
                     ScePspFVector3 shoulderLoc = {0,PIXEL*4, arm == 0 ? PIXEL*6 : -PIXEL*6};
                     sceGumTranslate(&shoulderLoc);
                     // arm 0 is the right one, so it carries the hit swing with the bare arm above.
-                    sceGumRotateZ(arm == 0 ? PI+armSwing+hitSwing : PI-armSwing);
+                    if(arm == 0) sceGumRotateY(armYaw);
+                    sceGumRotateZ(arm == 0 ? PI+carry+hitSwing+armPitch : PI-armSwing);
                     world->drawShoulder(world->armorId[1],light);
                     sceGumPopMatrix();
 
@@ -618,65 +658,15 @@ namespace Aurora
                 sceGuColor(GU_COLOR(light,light,light,1.0f));
             }
 
-            // Held item, from the right arm's matrix so it swings with the arm -- including the hit
-            // swing, so the block or tool follows a punch. The item hangs at the far end of the arm
-            // (10 px down it) and the second PI cancels the arm's own flip, so the block or sprite
-            // stays upright in the world while the arm moves.
             if(handItemId != -1)
             {
-                // A held bow is a weapon, and while it is being drawn it is drawn as one of its three
-                // pulling frames rather than as the bow itself -- the frames are item types of their
-                // own, which is how a different atlas cell reaches the mesh. Same three rules as the
-                // skeleton and the first-person hand; see kHeldBowScale. holdingBow comes from above,
-                // where the arm's pose is decided from it.
                 sceGumPushMatrix();
-                ScePspFVector3 itemLoc = {0,PIXEL*4,PIXEL*6};
-                sceGumTranslate(&itemLoc);
-                // The same two rotations the arm above takes, so the bow travels with the hand it is
-                // in: while the string is pulled it turns with the head's yaw and pitches with the
-                // camera. See armYaw / armPitch.
+                sceGumTranslate(&loc3);
                 sceGumRotateY(armYaw);
-                sceGumRotateZ(PI+armSwing+hitSwing+armPitch);
-                ScePspFVector3 downArm = {0,PIXEL*10,0};
-                sceGumTranslate(&downArm);
-                // The item's own rotation, which is the *difference* between the tilt the bow should
-                // have and the arm it is hanging from -- both are turns about this same Z, so they
-                // add. While drawing, that difference is the camera's pitch minus the arm's, which
-                // leaves the sprite's limbs vertical when the camera is level and leaning with the
-                // camera when it is not; see the note on kBowArmRaise. Carried and not drawn, the
-                // item stays rigid on the arm like every other held thing, which is a flat PI.
-                //
-                // kHeldBowAimTilt rides on top of both. The limbs being vertical is not the same as
-                // the bow aiming level: the arrow drawn inside the artwork is 45 degrees off the
-                // sprite's up, so an upright sprite has it aimed at the sky. The tilt is what lands
-                // that arrow on the arm -- and because the arm and the sprite are turned about this
-                // same Z, the two RotZs above cancel *out of the difference*, leaving the artwork's
-                // own angle as the whole of the answer: see the definition in Items.cpp. The
-                // skeleton and the first-person hand need different numbers, because their chains
-                // are different chains.
-                if(drawingBow == true)
-                    sceGumRotateZ(headPitch - armPitch + (holdingBow ? kHeldBowAimTilt : 0.0f));
-                else
-                    sceGumRotateZ(PI + (holdingBow ? kHeldBowAimTilt : 0.0f));
-                float heldScale = (holdingBow == true) ? kHeldBowScale : 0.42f;
-                ScePspFVector3 itemScale = {heldScale,heldScale,heldScale};
-                sceGumScale(&itemScale);
-
-                if(IsItemId(handItemId))
-                {
-                    world->ItemHaveTerrainTexture(handItemId) == true ? TextureManager::Instance()->SetTextureModeulate(world->textureTerrainId)
-                                                                      : TextureManager::Instance()->SetTextureModeulate(world->textureItemsId);
-                    if(holdingBow == true)
-                        world->drawBowInHand(bowStage,light);
-                    else
-                        world->drawFull3DItem(handItemId,light);
-                }
-                else
-                {
-                    TextureManager::Instance()->SetTextureModeulate(world->textureTerrainId);
-                    world->drawCubes(handItemId,light);
-                }
-
+                sceGumRotateZ(PI+carry+hitSwing+armPitch);
+                // Transparent sprite pixels must not occlude the other cap or the world.
+                sceGuEnable(GU_ALPHA_TEST);
+                drawInFist(world, handItemId, light, bowStage, headPitch-armPitch, false);
                 sceGumPopMatrix();
             }
 

@@ -49,18 +49,36 @@ void DeferMeshFree(void* p)
 // same pass, so both accumulate simultaneously. Never released between builds -- see SetScratchSlot
 // for why the release was the problem. Defined here rather than as members so every section reuses
 // the same buffers instead of each finding and freeing its own.
-MeshScratch<CraftPSPVertex> sScratchVerts[2];
-MeshScratch<Vector3> sScratchTris[2];
+// Packed 16-bit triangle indices: MeshScratch caps vertices at 256 KB (16,384 ChunkPSPVertex),
+// so indices always fit in unsigned short and copy straight into meshIndices via memcpy.
+struct Tri16 { unsigned short a, b, c; };
+typedef char ChunkPSPVertex_size_check[(sizeof(ChunkPSPVertex) == 16) ? 1 : -1];
+MeshScratch<ChunkPSPVertex> sScratchVerts[2];
+MeshScratch<Tri16> sScratchTris[2];
+
+static inline short PackChunkCoord(float v)
+{
+	float s = v * 1024.0f;
+	return (short)(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
+}
+
+static inline short PackChunkUV(float t)
+{
+	float s = t * 16384.0f;
+	return (short)(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
+}
 }
 
 SimpleMeshChunk::SimpleMeshChunk()
 {
 	trienglesCount = 0;
+	meshBytes = 0;
 	created = true;
 	needUpdate = false;
 	periodicallyUpadted = false;
 	outOfMemory = false;
 	rejectedEmpty = false;
+	noFacesCheckedAt = 0;
 	surfaceBand = false;
 	skinOnly = false;
 
@@ -82,11 +100,13 @@ SimpleMeshChunk::SimpleMeshChunk()
 SimpleMeshChunk::SimpleMeshChunk(int _chunkSize)
 {
 	trienglesCount = 0;
+	meshBytes = 0;
 	created = true;
 	needUpdate = false;
 	periodicallyUpadted = false;
 	outOfMemory = false;
 	rejectedEmpty = false;
+	noFacesCheckedAt = 0;
 	surfaceBand = false;
 	skinOnly = false;
 
@@ -118,35 +138,29 @@ void SimpleMeshChunk::info(float x,float y,float z,float u,float v,float r,float
 
 void SimpleMeshChunk::vert(float x,float y,float z,float u,float v,float r,float g,float b)
 {
-    CraftPSPVertex vertex;
+    ChunkPSPVertex vertex;
 
-	vertex.u = u;
-	vertex.v = v;
+	vertex.u = PackChunkUV(u);
+	vertex.v = PackChunkUV(v);
 	vertex.color = GU_COLOR(r,g,b,1);
-	// Stored relative to this section's own origin, not as absolute world coordinates. drawChunk puts
-	// the origin back with a single translate, so the geometry lands in exactly the same place -- but
-	// the numbers the GE transforms become small.
-	//
-	// The builders hand over absolute coordinates of ~2048, which forced the GE to multiply them by a
-	// matrix whose translation was also ~2048 and cancel two large operands to reach a small result.
-	// That cancellation is where the fractional bits went, and because the rotation part of the matrix
-	// changes every frame, the error moved with the camera: the terrain swam and wobbled while turning,
-	// on hardware only (PPSSPP does this transform in host floats and cannot show it).
-	vertex.x = x - (float)chunkStartX;
-	vertex.y = y - (float)chunkStartY;
-	vertex.z = z - (float)chunkStartZ;
+	// Stored relative to this section's own origin in 1/1024-block fixed point (16 bytes/vert vs 24).
+	vertex.x = PackChunkCoord(x - (float)chunkStartX);
+	vertex.y = PackChunkCoord(y - (float)chunkStartY);
+	vertex.z = PackChunkCoord(z - (float)chunkStartZ);
+	vertex.pad = 0;
 
 	sScratchVerts[mScratchSlot].push_back(vertex);
 }
 
 void SimpleMeshChunk::position(float x,float y,float z)
 {
-	CraftPSPVertex vertex;
+	ChunkPSPVertex vertex;
 
 	// Section-relative, for the same reason as vert above.
-	vertex.x = x - (float)chunkStartX;
-	vertex.y = y - (float)chunkStartY;
-	vertex.z = z - (float)chunkStartZ;
+	vertex.x = PackChunkCoord(x - (float)chunkStartX);
+	vertex.y = PackChunkCoord(y - (float)chunkStartY);
+	vertex.z = PackChunkCoord(z - (float)chunkStartZ);
+	vertex.pad = 0;
 	// The two texture values are the caller's to fill in with textureCoord; they are set here only so
 	// the value is never indeterminate.
 	vertex.u = 0;
@@ -157,8 +171,8 @@ void SimpleMeshChunk::position(float x,float y,float z)
 
 void SimpleMeshChunk::textureCoord(float u,float v)
 {
-	sScratchVerts[mScratchSlot][sScratchVerts[mScratchSlot].size()-1].u = u;
-	sScratchVerts[mScratchSlot][sScratchVerts[mScratchSlot].size()-1].v = v;
+	sScratchVerts[mScratchSlot][sScratchVerts[mScratchSlot].size()-1].u = PackChunkUV(u);
+	sScratchVerts[mScratchSlot][sScratchVerts[mScratchSlot].size()-1].v = PackChunkUV(v);
 }
 
 void SimpleMeshChunk::colour(float x,float y,float z)
@@ -168,12 +182,12 @@ void SimpleMeshChunk::colour(float x,float y,float z)
 
 void SimpleMeshChunk::triangle(int x,int y,int z)
 {
-    Vector3 triangle;
-    triangle.x = x;
-    triangle.y = y;
-    triangle.z = z;
+    Tri16 tri;
+    tri.a = (unsigned short)x;
+    tri.b = (unsigned short)y;
+    tri.c = (unsigned short)z;
 
-    sScratchTris[mScratchSlot].push_back(triangle);
+    sScratchTris[mScratchSlot].push_back(tri);
 }
 
 int SimpleMeshChunk::currentVertexCount()
@@ -187,7 +201,7 @@ void SimpleMeshChunk::multiplyColourFrom(int start, float rMul, float gMul, floa
 	{
 		start = 0;
 	}
-	MeshScratch<CraftPSPVertex>& verts = sScratchVerts[mScratchSlot];
+	MeshScratch<ChunkPSPVertex>& verts = sScratchVerts[mScratchSlot];
 	for(int i = start; i < (int)verts.size(); i++)
 	{
 		unsigned int c = verts[i].color;
@@ -205,18 +219,85 @@ void SimpleMeshChunk::multiplyColourFrom(int start, float rMul, float gMul, floa
 	}
 }
 
+
+// Classify only axis-aligned triangles on planes inside the section.
+// An eye outside the whole section can reject the entire away-facing group.
+// Unclassified faces are always submitted. Keep translucent ordering intact.
+static int FaceGroup(const ChunkPSPVertex& a,const ChunkPSPVertex& b,const ChunkPSPVertex& c)
+{
+    if(a.x==b.x && a.x==c.x && a.x>=0 && a.x<=16384){
+        int n=(b.y-a.y)*(c.z-a.z)-(b.z-a.z)*(c.y-a.y);
+        return n==0?6:n>0?0:1;
+    }
+    if(a.y==b.y && a.y==c.y && a.y>=0 && a.y<=16384){
+        int n=(b.z-a.z)*(c.x-a.x)-(b.x-a.x)*(c.z-a.z);
+        return n==0?6:n>0?2:3;
+    }
+    if(a.z==b.z && a.z==c.z && a.z>=0 && a.z<=16384){
+        int n=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+        return n==0?6:n>0?4:5;
+    }
+    return 6;
+}
+
+static void GroupFaces(unsigned short* idx, const ChunkPSPVertex* v,const Tri16* tris,unsigned int count)
+{
+    // Six triangle counts live after the index data in the same allocation.
+    // Tri16 scratch is capped at 256 KiB, or at most 43690 triangles.
+    unsigned short* totals=idx+3*count;
+    unsigned sizes[7]={},offset[7]={};
+    for(unsigned i=0;i<count;++i){
+        const Tri16& t=tris[i];
+        ++sizes[FaceGroup(v[t.a],v[t.b],v[t.c])];
+    }
+    for(int k=0;k<6;++k){
+        totals[k]=(unsigned short)sizes[k];
+        offset[k+1]=offset[k]+sizes[k]*3;
+    }
+    for(unsigned i=0;i<count;++i){
+        const Tri16& t=tris[i];
+        unsigned& pos=offset[FaceGroup(v[t.a],v[t.b],v[t.c])];
+        idx[pos++]=t.a;idx[pos++]=t.b;idx[pos++]=t.c;
+    }
+}
+
+
+// Tight bounds over consecutive 96-triangle batches. Preserve alpha order.
+// Metadata follows the six existing face counts and lives as long as the index buffer.
+enum { batchIndices=288 };
+static unsigned extraWords(unsigned n){return 6+6*((n+batchIndices-1)/batchIndices);}
+static void buildBounds(unsigned short* idx,const ChunkPSPVertex* v,int n){
+    short* dest=(short*)(idx+n+6);
+    for(int start=0;start<n;start+=batchIndices,dest+=6){
+        int last=start+batchIndices<n?start+batchIndices:n;
+        int x=32767,y=x,z=x,X=-32768,Y=X,Z=X;
+        for(int i=start;i<last;++i){
+            const ChunkPSPVertex& a=v[idx[i]];
+            if(a.x<x)x=a.x;
+            if(a.y<y)y=a.y;
+            if(a.z<z)z=a.z;
+            if(a.x>X)X=a.x;
+            if(a.y>Y)Y=a.y;
+            if(a.z>Z)Z=a.z;
+        }
+        dest[0]=x;dest[1]=y;dest[2]=z;dest[3]=X;dest[4]=Y;dest[5]=Z;
+    }
+}
 void SimpleMeshChunk::end(bool allowEmpty)
 {
 	rejectedEmpty = false;
-	CraftPSPVertex* oldMesh = meshVertices;
+	noFacesCheckedAt = 0;
+	ChunkPSPVertex* oldMesh = meshVertices;
 	unsigned short* oldIndices = meshIndices;
 	const int oldTris = trienglesCount;
+	const int oldBytes = meshBytes;
 	meshVertices = NULL;
 	meshIndices = NULL;
 	trienglesCount = 0;
+	meshBytes = 0;
 
-	MeshScratch<CraftPSPVertex>& mVertices = sScratchVerts[mScratchSlot];
-	MeshScratch<Vector3>& mTriangle = sScratchTris[mScratchSlot];
+	MeshScratch<ChunkPSPVertex>& mVertices = sScratchVerts[mScratchSlot];
+	MeshScratch<Tri16>& mTriangle = sScratchTris[mScratchSlot];
 
 	unsigned int triCount = mTriangle.size();
 	unsigned int vertCount = mVertices.size();
@@ -242,37 +323,37 @@ void SimpleMeshChunk::end(bool allowEmpty)
 		// empty instead of writing through a null pointer.
 		if(vertCount <= 65535)
 		{
-			meshVertices = (CraftPSPVertex*)memalign(16, vertCount * sizeof(CraftPSPVertex));
-			meshIndices = (unsigned short*)memalign(16, triCount * 3 * sizeof(unsigned short));
+			meshVertices = (ChunkPSPVertex*)memalign(16, vertCount * sizeof(ChunkPSPVertex));
+			meshIndices = (unsigned short*)memalign(16, (triCount * 3 + extraWords(triCount * 3)) * sizeof(unsigned short));
 			if(meshVertices != NULL && meshIndices != NULL)
 			{
-				memcpy(meshVertices, mVertices.data(), vertCount * sizeof(CraftPSPVertex));
-				unsigned short* idx = meshIndices;
-				for(unsigned int i = 0; i < triCount; i++)
-				{
-					*idx++ = (unsigned short)(int)mTriangle[i].x;
-					*idx++ = (unsigned short)(int)mTriangle[i].y;
-					*idx++ = (unsigned short)(int)mTriangle[i].z;
-				}
-				sceKernelDcacheWritebackInvalidateRange(meshVertices, vertCount * sizeof(CraftPSPVertex));
+				memcpy(meshVertices, mVertices.data(), vertCount * sizeof(ChunkPSPVertex));
+				if(mScratchSlot==0 && triCount>=64)
+                    GroupFaces(meshIndices,mVertices.data(),mTriangle.data(),triCount);
+                else
+                    memcpy(meshIndices, mTriangle.data(), triCount * 3 * sizeof(unsigned short));
+				buildBounds(meshIndices,meshVertices,triCount*3);
+                sceKernelDcacheWritebackInvalidateRange(meshVertices, vertCount * sizeof(ChunkPSPVertex));
 				sceKernelDcacheWritebackInvalidateRange(meshIndices, triCount * 3 * sizeof(unsigned short));
 				trienglesCount = (int)(triCount * 3);
+				meshBytes = (int)(vertCount * sizeof(ChunkPSPVertex) + (triCount * 3 + extraWords(triCount * 3)) * sizeof(unsigned short));
 			}
 		}
 		else
 		{
-			meshVertices = (CraftPSPVertex*)memalign(16, (triCount * 3) * sizeof(CraftPSPVertex));
+			meshVertices = (ChunkPSPVertex*)memalign(16, (triCount * 3) * sizeof(ChunkPSPVertex));
 			if(meshVertices != NULL)
 			{
 				int vert = 0;
 				for(unsigned int i = 0; i < triCount; i++)
 				{
-					meshVertices[vert++] = mVertices[(int)mTriangle[i].x];
-					meshVertices[vert++] = mVertices[(int)mTriangle[i].y];
-					meshVertices[vert++] = mVertices[(int)mTriangle[i].z];
+					meshVertices[vert++] = mVertices[mTriangle[i].a];
+					meshVertices[vert++] = mVertices[mTriangle[i].b];
+					meshVertices[vert++] = mVertices[mTriangle[i].c];
 				}
-				sceKernelDcacheWritebackInvalidateRange(meshVertices, (triCount * 3) * sizeof(CraftPSPVertex));
+				sceKernelDcacheWritebackInvalidateRange(meshVertices, (triCount * 3) * sizeof(ChunkPSPVertex));
 				trienglesCount = (int)(triCount * 3);
+				meshBytes = (int)((triCount * 3) * sizeof(ChunkPSPVertex));
 			}
 		}
 
@@ -283,6 +364,7 @@ void SimpleMeshChunk::end(bool allowEmpty)
 			if(meshIndices != NULL) free(meshIndices);
 			meshVertices = NULL;
 			meshIndices = NULL;
+			meshBytes = 0;
 			outOfMemory = true;
 		}
 	}
@@ -298,6 +380,7 @@ void SimpleMeshChunk::end(bool allowEmpty)
 			meshVertices = oldMesh;
 			meshIndices = oldIndices;
 			trienglesCount = oldTris;
+			meshBytes = oldBytes;
 			oldMesh = NULL;
 			oldIndices = NULL;
 		}
@@ -321,6 +404,7 @@ void SimpleMeshChunk::end(bool allowEmpty)
 		meshVertices = oldMesh;
 		meshIndices = oldIndices;
 		trienglesCount = oldTris;
+		meshBytes = oldBytes;
 		oldMesh = NULL;
 		oldIndices = NULL;
 		rejectedEmpty = true;
@@ -335,7 +419,7 @@ void SimpleMeshChunk::end(bool allowEmpty)
 	needUpdate = false;
 }
 
-void SimpleMeshChunk::drawChunk()
+void SimpleMeshChunk::drawChunk(Frustum& view, const Vector3& cameraEye)
 {
 	if(trienglesCount > 0 && meshVertices != NULL)
     {
@@ -351,11 +435,45 @@ void SimpleMeshChunk::drawChunk()
 		sceGumPushMatrix();
 		ScePspFVector3 origin = {(float)chunkStartX, (float)chunkStartY, (float)chunkStartZ};
 		sceGumTranslate(&origin);
+		static const ScePspFVector3 vscale = {32.0f, 32.0f, 32.0f};
+		sceGumScale(&vscale);
 
-		if(meshIndices != NULL)
-			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF |GU_COLOR_8888|GU_VERTEX_32BITF|GU_INDEX_16BIT| GU_TRANSFORM_3D, trienglesCount, meshIndices, meshVertices);
-		else
-			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF |GU_COLOR_8888|GU_VERTEX_32BITF| GU_TRANSFORM_3D, trienglesCount, 0, meshVertices);
+		if(meshIndices)
+        {
+            const int fmt=GU_TEXTURE_16BIT | GU_COLOR_8888 | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D;
+            const unsigned short* totals=meshIndices+trienglesCount;
+            const short* box=(const short*)(totals+6);
+            float eye[3]={cameraEye.x-chunkStartX,cameraEye.y-chunkStartY,cameraEye.z-chunkStartZ};
+            bool grouped=mScratchSlot==0 && trienglesCount>=192 && sceGuGetStatus(GU_CULL_FACE);
+            int first=0,pos=0,k=0,stop=grouped?3*totals[0]:trienglesCount;
+            while(pos<trienglesCount){
+                while(stop==pos && k<6){
+                    ++k;
+                    stop=k==6?trienglesCount:stop+3*totals[k];
+                }
+                int limit=(pos/batchIndices+1)*batchIndices;
+                int next=limit<stop?limit:stop;
+                bool skip=false;
+                if(grouped && k<6){
+                    float at=eye[k/2]*1024.0f;
+                    skip=(k&1)?at>box[k/2+3]+128:at<box[k/2]-128;
+                }
+                if(!skip && trienglesCount>batchIndices){
+                    const float f=1.0f/1024.0f;
+                    skip=view.BoxInFrustum(chunkStartX+box[0]*f-.125f,chunkStartY+box[1]*f-.125f,chunkStartZ+box[2]*f-.125f,
+                       chunkStartX+box[3]*f+.125f,chunkStartY+box[4]*f+.125f,chunkStartZ+box[5]*f+.125f)==Frustum::Outside;
+                }
+                if(skip){
+                    if(pos>first)sceGumDrawArray(GU_TRIANGLES,fmt,pos-first,meshIndices+first,meshVertices);
+                    first=next;
+                }
+                pos=next;
+                if(pos==limit)box+=6;
+            }
+            if(trienglesCount>first)sceGumDrawArray(GU_TRIANGLES,fmt,trienglesCount-first,meshIndices+first,meshVertices);
+        }
+        else
+			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_16BIT |GU_COLOR_8888|GU_VERTEX_16BIT| GU_TRANSFORM_3D, trienglesCount, 0, meshVertices);
 
 		sceGumPopMatrix();
     }
@@ -368,6 +486,7 @@ void SimpleMeshChunk::reset()
 	meshVertices = NULL;
 	meshIndices = NULL;
 	trienglesCount = 0;
+	meshBytes = 0;
 	created = false;
 	// The scratch is shared by every section and is what the mesh job is filling right now.
 	// Clearing it here used to wipe that job: a column unloading behind the player erased the

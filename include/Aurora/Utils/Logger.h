@@ -21,6 +21,14 @@ namespace Aurora
 
 			void LogMessage(const char *message, ...);
 
+			// Periodic measurements, not breadcrumbs: one append to Log.txt and nothing else -- no
+			// UPDLOG.TXT copy and no card sync. LogMessage's per-line open/write/close of two files
+			// plus two device syncs cost ~100 ms when the per-second report made four of them, which
+			// was a stall every second of play in a development build. The next LogMessage syncs
+			// whatever this left in the driver's cache.
+			void LogTelemetry(const char *bytes, int length);
+			void LogTelemetryf(const char *message, ...);
+
 			// Empties Log.txt (development build, called once at boot).
 			void ResetLog();
 

@@ -1,5 +1,110 @@
 #include "CraftWorld2.h"
 
+void CraftWorld::BuildStairCorner(BaseBlock* blockType, int x, int y, int z, int& iVertex, SimpleMeshChunk* MeshChunk, block_t Block, bool transparent, int mask, bool top)
+{
+    // The shape below is written as an upright stair: full slab on the floor, step in the masked upper
+    // quarters. A hanging stair is that same solid reflected through the cell's midline, so every quad
+    // goes through the mirror when `top` is set. Reflecting flips the winding, so the order is reversed
+    // as well, and the outward face of a quad changes between down and up.
+    auto face = [&](char side, float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz, float dx, float dy, float dz, bool force)
+    {
+        if(top)
+        {
+            side = (side == 3) ? (char)4 : ((side == 4) ? (char)3 : side);
+            if(force)
+                BuildWorldBlockPlane(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, side, Vector3(dx, 16.0f - dy, dz), Vector3(cx, 16.0f - cy, cz), Vector3(bx, 16.0f - by, bz), Vector3(ax, 16.0f - ay, az), 1, 0);
+            else
+                BuildWorldBlockPlane(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, side, Vector3(dx, 16.0f - dy, dz), Vector3(cx, 16.0f - cy, cz), Vector3(bx, 16.0f - by, bz), Vector3(ax, 16.0f - ay, az));
+            return;
+        }
+        if(force)
+            BuildWorldBlockPlane(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, side, Vector3(ax, ay, az), Vector3(bx, by, bz), Vector3(cx, cy, cz), Vector3(dx, dy, dz), 1, 0);
+        else
+            BuildWorldBlockPlane(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, side, Vector3(ax, ay, az), Vector3(bx, by, bz), Vector3(cx, cy, cz), Vector3(dx, dy, dz));
+    };
+    // The bands swap with the half: a hanging stair's slab is the upper half and its step is the lower.
+    const int slabBand = top ? 1 : 0;
+    const int stepBand = top ? 0 : 1;
+    // A neighbour's band-quarter covers this face. A full cube covers every quarter, a slab covers the
+    // lower half, and a stair covers its slab band whole and its step band only where its mask says.
+    auto covered = [&](int nx, int ny, int nz, int band, int bit) -> bool
+    {
+        return StairCoversQuadrant(nx, ny, nz, band, bit);
+    };
+    auto slabCovered = [&](int nx, int ny, int nz) -> bool
+    {
+        return covered(nx, ny, nz, slabBand, 0) && covered(nx, ny, nz, slabBand, 1) &&
+               covered(nx, ny, nz, slabBand, 2) && covered(nx, ny, nz, slabBand, 3);
+    };
+    // The slab fills the whole footprint, so a neighbour stair or a full block hides that band.
+    if(!slabCovered(x - 1, y, z))
+        face(1, 0, 0, 16, 0, 8, 16, 0, 8, 0, 0, 0, 0, true);
+    if(!slabCovered(x + 1, y, z))
+        face(2, 16, 0, 0, 16, 8, 0, 16, 8, 16, 16, 0, 16, true);
+    if(!slabCovered(x, y, z - 1))
+        face(5, 0, 8, 0, 16, 8, 0, 16, 0, 0, 0, 0, 0, true);
+    if(!slabCovered(x, y, z + 1))
+        face(6, 0, 0, 16, 16, 0, 16, 16, 8, 16, 0, 8, 16, true);
+    if(BlockTransparentOrSpecial(x, top ? y + 1 : y - 1, z) == true)
+    {
+        if(top)
+            BuildWorldBlockPlaneNoCheck(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, 4, Vector3(0, 16, 16), Vector3(16, 16, 16), Vector3(16, 16, 0), Vector3(0, 16, 0));
+        else
+            BuildWorldBlockPlaneNoCheck(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, 3, Vector3(0, 0, 0), Vector3(16, 0, 0), Vector3(16, 0, 16), Vector3(0, 0, 16));
+    }
+
+    const float x0s[4] = { 0, 8, 0, 8 };
+    const float x1s[4] = { 8, 16, 8, 16 };
+    const float z0s[4] = { 0, 0, 8, 8 };
+    const float z1s[4] = { 8, 8, 16, 16 };
+    for(int q = 0; q < 4; ++q)
+    {
+        float xa = x0s[q];
+        float xb = x1s[q];
+        float za = z0s[q];
+        float zb = z1s[q];
+        if((mask & (1 << q)) == 0)
+        {
+            // The open quarter shows the slab's face towards the step band.
+            face(4, xa, 8, zb, xb, 8, zb, xb, 8, za, xa, 8, za, true);
+            continue;
+        }
+        face(4, xa, 16, zb, xb, 16, zb, xb, 16, za, xa, 16, za, false);
+        if(q == 0 || q == 2)
+        {
+            int their = (q == 0) ? 1 : 3;
+            if(!covered(x - 1, y, z, stepBand, their))
+                face(1, 0, 8, zb, 0, 16, zb, 0, 16, za, 0, 8, za, true);
+        }
+        if(q == 1 || q == 3)
+        {
+            int their = (q == 1) ? 0 : 2;
+            if(!covered(x + 1, y, z, stepBand, their))
+                face(2, 16, 8, za, 16, 16, za, 16, 16, zb, 16, 8, zb, true);
+        }
+        if(q == 0 || q == 1)
+        {
+            int their = (q == 0) ? 2 : 3;
+            if(!covered(x, y, z - 1, stepBand, their))
+                face(5, xa, 16, 0, xb, 16, 0, xb, 8, 0, xa, 8, 0, true);
+        }
+        if(q == 2 || q == 3)
+        {
+            int their = (q == 2) ? 0 : 1;
+            if(!covered(x, y, z + 1, stepBand, their))
+                face(6, xa, 8, 16, xb, 8, 16, xb, 16, 16, xa, 16, 16, true);
+        }
+        if((q == 0 || q == 2) && (mask & (1 << (q ^ 1))) == 0)
+            face(2, xb, 8, za, xb, 16, za, xb, 16, zb, xb, 8, zb, true);
+        if((q == 1 || q == 3) && (mask & (1 << (q ^ 1))) == 0)
+            face(1, xa, 8, zb, xa, 16, zb, xa, 16, za, xa, 8, za, true);
+        if((q == 0 || q == 1) && (mask & (1 << (q ^ 2))) == 0)
+            face(6, xa, 8, zb, xb, 8, zb, xb, 16, zb, xa, 16, zb, true);
+        if((q == 2 || q == 3) && (mask & (1 << (q ^ 2))) == 0)
+            face(5, xa, 16, za, xb, 16, za, xb, 8, za, xa, 8, za, true);
+    }
+}
+
 void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk* MeshChunk,block_t Block,bool transparent)
 {
     BaseBlock *blockType = &blockTypes[Block];
@@ -476,6 +581,9 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
         }
 
         /// CHEST
+        // While the hinge moves, a single dynamic mesh replaces the closed block.
+        if(x==lidX && y==lidY && z==lidZ && dimension==lidDimension &&
+           Block>=ChestBlock1::getID() && Block<=ChestBlock4::getID())return;
         if(Block == 94)
         {
             // chest
@@ -1505,6 +1613,18 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
     }
 
     /// STAIRS
+    // Every stair, straight ones included. A straight mesh hides a whole side when the neighbour is
+    // the same stair, and a corner next to it does not fill that side, which is the hole you can see
+    // through once a ring gains one more stair.
+    if(blockType->blockModel >= 6 && blockType->blockModel <= 9)
+    {
+        int mask = StairTopMask(x, y, z);
+        if(mask != 0)
+        {
+            BuildStairCorner(blockType, x, y, z, iVertex, MeshChunk, Block, transparent, mask, StairIsTop(x, y, z));
+            return;
+        }
+    }
     if(blockType->blockModel == 6)
     {
         BuildWorldBlockPlane(blockType,x,y,z,iVertex,MeshChunk,Block,transparent,1,Vector3(0,0,16),Vector3(0,8,16),Vector3(0,8,0),Vector3(0,0,0));
@@ -2874,7 +2994,7 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
 				emitHead(0.0f, false);
 			}
 		}
-		else if(extended)
+		else if(extended || (strokeHere && !strokeExtending))
 		{
 			// The base with its head out. What is left of the piston in its own cell is a 12 px body --
 			// the whole 16x16 face, four pixels shy of the cell's far wall -- plus the 4 px of rod that
@@ -2919,8 +3039,9 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
 			// band lies across the front 4 px and the body fills the twelve behind it -- which is the
 			// whole point of building the flanks in this frame, and what the shared builders cannot do.
 			//
-			// This is also what a *retracting* piston wears for its whole stroke, again as Java does:
-			// the cube is back the moment the head lets go of its cell, and the arm is what travels.
+			// Idle only. A retracting piston keeps the extended body above until the stroke
+			// ends, so the arm and a pulled block slide back into the recess instead of
+			// into a cube that has already closed.
 			emitFlanks(0.0f, 16.0f, 0.0f, 16.0f, 0.0f, 16.0f, 16.0f, 0.0f);
 			emitCap(0.0f, 16.0f, 0.0f, 16.0f, 16.0f,  dx,  dy,  dz, faceTileX, faceTileY);
 			emitCap(0.0f, 16.0f, 0.0f, 16.0f, 0.0f, -dx, -dy, -dz, backTileX, backTileY);
@@ -2932,10 +3053,10 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
 		// between is the slide, and the slide is a whole cell: the head is drawn from the base cell, so
 		// it needs the cell's own 16 px of travel added to its offset before `progress` is applied. A
 		// stroke only ever sets this on the base: `strokeHere` on a head has already returned.
-		if(strokeHere && isHead == false)
-		{
-			emitHead(strokeProgress * 16.0f, true);
-		}
+		// The moving head is not baked in. RenderPistonStrokes draws it at the live progress,
+		// so this section does not have to be rebuilt on every frame of the travel.
+		(void)strokeProgress;
+		(void)strokeExtending;
 		return;
 	}
 
@@ -2975,9 +3096,8 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
 		const bool ignZp = BlockIsIgnitable(_GetBlockNoCheck(x, y, z + 1));
 		const bool ignYp = BlockIsIgnitable(_GetBlockNoCheck(x, y + 1, z));
 		const bool floorFire = BlockSolid(x, y - 1, z) || BlockIsIgnitable(_GetBlockNoCheck(x, y - 1, z));
-		const bool anyClip = ignXm || ignXp || ignZm || ignZp || ignYp;
 
-		if(floorFire || !anyClip)
+		if(floorFire)
 		{
 			emit(x,     y, z + 1, x,     y + 1, z + 1, x + 1, y + 1, z,     x + 1, y, z);
 			emit(x,     y, z,     x,     y + 1, z,     x + 1, y + 1, z + 1, x + 1, y, z + 1);
@@ -3052,7 +3172,17 @@ void CraftWorld::GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk
 
 void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChunk* MeshChunk, block_t Block, bool transparent)
 {
-    Block = _GetBlockNoCheck(x,y,z);
+    // A block a piston is pushing is drawn by RenderPistonStrokes, slid back toward where it
+    // started. Baking it here would show it already at the destination while the arm is still coming.
+    if(!mPistonStrokes.empty())
+    {
+        float slideX, slideY, slideZ;
+        if(PistonSlide(x, y, z, &slideX, &slideY, &slideZ))
+            return;
+    }
+
+    if(Block == 0)
+        Block = _GetBlockNoCheck(x,y,z);
     BaseBlock *blockType = &blockTypes[Block];
 
     int yy = y;
@@ -3060,10 +3190,8 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     bool anotherLight = false;
     int side = -1;
-    if(Block == FurnaceOff::getID() || Block == FurnaceOn::getID())
+    if(!mFurnaces.empty() && (Block == FurnaceOff::getID() || Block == FurnaceOn::getID()))
     {
-        int o;
-        o = -1;
         for(unsigned int i = 0; i < mFurnaces.size(); i++)
         {
             Furnace* NewFurnace = mFurnaces[i];
@@ -3089,10 +3217,14 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
     BaseBlock *blockType1;
 
     float light[20];
-    for(int o = 0; o <= 19; o++)
+    if(mainOptions.smoothLighting)
     {
-        light[o] = -1;
+        for(int o = 0; o <= 19; o++)
+            light[o] = -1.0f;
     }
+    const block_t kLeavesId = mainOptions.fastRendering ? LeavesBlock::getID() : 0;
+    const block_t kBirchLeavesId = mainOptions.fastRendering ? BirchLeaves::getID() : 0;
+    const block_t kSpruceLeavesId = mainOptions.fastRendering ? SpruceLeaves::getID() : 0;
     bool onCorners = false;
     if(x == 0 || y == 0 || z == 0 || x == worldLimit-1 || y == WORLD_HEIGHT-1 || z == worldLimit-1)
     {
@@ -3102,7 +3234,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
     Vector3 light1, light2, light3, light4;
 
     Vector3 BlockColorx1;
-    onCorners == true ? Block1 = _GetBlock(x-1,y,z) : Block1 = _GetBlockNoCheck(x-1,y,z);
+    Block1 = MeshFaceNeighbor(x-1,y,z);
     blockType1 = &blockTypes[Block1];
 
     transparentBlock = blockType1->transparent;
@@ -3132,7 +3264,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     if(mainOptions.fastRendering)
     {
-        if(Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID())
+        if(Block1 == kLeavesId || Block1 == kBirchLeavesId || Block1 == kSpruceLeavesId)
         {
             canCreate = false;
         }
@@ -3276,7 +3408,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     Vector3 BlockColorx2;
     canCreate = false;
-    onCorners == true ? Block1 = _GetBlock(x+1,y,z) : Block1 = _GetBlockNoCheck(x+1,y,z);
+    Block1 = MeshFaceNeighbor(x+1,y,z);
     blockType1 = &blockTypes[Block1];
 
     transparentBlock = blockType1->transparent;
@@ -3306,7 +3438,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     if(mainOptions.fastRendering)
     {
-        if(Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID())
+        if(Block1 == kLeavesId || Block1 == kBirchLeavesId || Block1 == kSpruceLeavesId)
         {
             canCreate = false;
         }
@@ -3454,7 +3586,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     canCreate = false;
     Vector3 BlockColory2;
-    onCorners == true ? Block1 = _GetBlock(x,y-1,z) : Block1 = _GetBlockNoCheck(x,y-1,z);
+    Block1 = MeshFaceNeighbor(x,y-1,z);
     blockType1 = &blockTypes[Block1];
 
     transparentBlock = blockType1->transparent;
@@ -3484,7 +3616,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     if(mainOptions.fastRendering)
     {
-        if(Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID())
+        if(Block1 == kLeavesId || Block1 == kBirchLeavesId || Block1 == kSpruceLeavesId)
         {
             canCreate = false;
         }
@@ -3653,7 +3785,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     canCreate = false;
     Vector3 BlockColory1;
-    onCorners == true ? Block1 = _GetBlock(x,y+1,z) : Block1 = _GetBlockNoCheck(x,y+1,z);
+    Block1 = MeshFaceNeighbor(x,y+1,z);
     blockType1 = &blockTypes[Block1];
 
     transparentBlock = blockType1->transparent;
@@ -3688,7 +3820,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     if(mainOptions.fastRendering)
     {
-        if(Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID())
+        if(Block1 == kLeavesId || Block1 == kBirchLeavesId || Block1 == kSpruceLeavesId)
         {
             canCreate = false;
         }
@@ -3865,7 +3997,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     Vector3 BlockColorz1;
     canCreate = false;
-    onCorners == true ? Block1 = _GetBlock(x,y,z-1) : Block1 = _GetBlockNoCheck(x,y,z-1);
+    Block1 = MeshFaceNeighbor(x,y,z-1);
     blockType1 = &blockTypes[Block1];
 
     transparentBlock = blockType1->transparent;
@@ -3895,7 +4027,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     if(mainOptions.fastRendering)
     {
-        if(Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID())
+        if(Block1 == kLeavesId || Block1 == kBirchLeavesId || Block1 == kSpruceLeavesId)
         {
             canCreate = false;
         }
@@ -4087,7 +4219,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     Vector3 BlockColorz2;
     canCreate = false;
-    onCorners == true ? Block1 = _GetBlock(x,y,z+1) : Block1 = _GetBlockNoCheck(x,y,z+1);
+    Block1 = MeshFaceNeighbor(x,y,z+1);
     blockType1 = &blockTypes[Block1];
 
     transparentBlock = blockType1->transparent;
@@ -4117,7 +4249,7 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
     if(mainOptions.fastRendering)
     {
-        if(Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID())
+        if(Block1 == kLeavesId || Block1 == kBirchLeavesId || Block1 == kSpruceLeavesId)
         {
             canCreate = false;
         }
@@ -4303,4 +4435,85 @@ void CraftWorld::GetNormalBlock(int x,int y, int z, int &iVertex, SimpleMeshChun
 
         iVertex += 4;
     }
+}
+
+// Moving chest lid
+#include "SoundManager.h"
+#include <Aurora/Graphics/TextureManager.h>
+#include <cmath>
+
+void CraftWorld::UpdateChestLid(Chest* chest,float dt){
+    const int x=chest?(chest->chestX<0?-1-chest->chestX:chest->chestX):-1;
+    const bool changed=chest && (x!=lidX || chest->chestY!=lidY || chest->chestZ!=lidZ);
+    if(lidX>=0 && (changed || lidDimension!=dimension || !ColumnLoadedAt(lidX,lidZ))){
+        int old=lidX;
+        lidX=-1;lidProgress=0;lidOpening=false;
+        if(lidDimension==dimension && ColumnLoadedAt(old,lidZ))
+            RebuildFullMeshChunkNow(getChunkId(Vector3(old,lidY,lidZ)));
+    }
+    if(chest && lidX<0 && ColumnLoadedAt(x,chest->chestZ)){
+        int id=GetBlock(x,chest->chestY,chest->chestZ);
+        if(id<94 || id>97)return;
+        lidX=x;lidY=chest->chestY;lidZ=chest->chestZ;lidDimension=dimension;
+        RebuildFullMeshChunkNow(getChunkId(Vector3(lidX,lidY,lidZ)));
+    }
+    if(lidX<0)return;
+    if(lidOpening!=(chest!=NULL)){
+        lidOpening=chest!=NULL;
+        SoundManager::Instance()->PlayDoorSound(lidOpening);
+    }
+    float step=fminf(.08f,fmaxf(0,dt))*3.8f;
+    lidProgress=fminf(1,lidProgress+(lidOpening?step:-step));
+    if(!lidOpening && lidProgress<=0){
+        int old=lidX;
+        lidProgress=0;lidX=-1;
+        RebuildFullMeshChunkNow(getChunkId(Vector3(old,lidY,lidZ)));
+    }
+}
+
+void CraftWorld::DrawChestLid(){
+    if(lidX<0 || lidDimension!=dimension || !ColumnLoadedAt(lidX,lidZ))return;
+    int id=GetBlock(lidX,lidY,lidZ);
+    if(id<94 || id>97)return;
+    unsigned state=sceGuGetAllStatus();
+    sceGuEnable(GU_TEXTURE_2D);sceGuEnable(GU_DEPTH_TEST);
+    sceGuDisable(GU_CULL_FACE);sceGuDisable(GU_BLEND);
+    Aurora::Graphics::TextureManager::Instance()->SetTextureModeulate(textureTerrainId);
+    float l=255*fmaxf(.22f,fminf(1.f,BlockFinalLight(lidX,lidY+1,lidZ)));
+    float t=1-lidProgress;
+    float angle=1.52f*(1-t*t*t),cs=cosf(angle),sn=sinf(angle);
+    struct V{float u,v;unsigned color;float x,y,z;};
+    V* out=(V*)sceGuGetMemory(sizeof(V)*108);
+    int count=0;
+    // Local front is +Z. Rotate the lid and its latch around the back edge.
+    auto part=[&](int section,float x,float y,float z,float top,float front){
+        Vector3 p[8];
+        for(int i=0;i<8;i++){
+            float a=i&1?x:-x,b=i&2?top:y,c=i&4?front:z;
+            if(section){
+                float dy=b-9,dz=c+7;
+                b=9+cs*dy+sn*dz;c=-7+cs*dz-sn*dy;
+            }
+            float X=id==94?-c:id==95?c:id==96?-a:a;
+            float Z=id==94?a:id==95?-a:id==96?-c:c;
+            p[i]=Vector3(lidX+.5f+X/16,lidY+b/16,lidZ+.5f+Z/16);
+        }
+        auto face=[&](int a,int b,int c,int d,int tile,float shade){
+            int ids[]={a,b,c,c,b,d};
+            unsigned color=0xff000000u+0x010101u*(int)(shade*l);
+            float u=tile*16+1,v=tile==9?17:32-top,w=14,h=tile==9?14:top-y;
+            if(section==2){u=128;v=32;w=h=16;}
+            for(int k=0;k<6;k++){
+                Vector3 q=p[ids[k]];
+                out[count++]={(u+((k==1||k>=4)?w-.1f:.1f))/256.f,
+                   (v+((k==2||k==3||k==5)?h-.1f:.1f))/256.f,color,q.x,q.y,q.z};
+            }
+        };
+        face(7,6,5,4,11,.91f);face(2,3,0,1,10,.86f);
+        face(3,7,1,5,10,.78f);face(6,2,4,0,10,.78f);
+        face(3,2,7,6,9,section?1.f:.11f);face(4,5,0,1,9,.32f);
+    };
+    part(0,7,0,-7,9,7);part(1,7,9,-7,14,7);part(2,1,7,7,11,8);
+    sceGumDrawArray(GU_TRIANGLES,GU_TEXTURE_32BITF|GU_COLOR_8888|GU_VERTEX_32BITF|GU_TRANSFORM_3D,count,NULL,out);
+    sceGuSetAllStatus(state);
 }

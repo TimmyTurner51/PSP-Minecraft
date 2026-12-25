@@ -44,6 +44,7 @@
 #include <stdarg.h>
 
 class CraftWorld;
+class ChunkColumn;
 using namespace noisepp;
 
 class WorldGenerator
@@ -54,6 +55,9 @@ class WorldGenerator
 		// One slice of GenerateColumn. `step` is how far this column has already been built; a budget of
 		// 0 runs until the column is finished. Returns true when nothing is left.
 		bool GenerateColumnSlice(CraftWorld *world, int cx, int cz, int &step, unsigned int startUs, unsigned int budgetUs);
+		// Rebuild colHeights/colBiomes from a column that already has terrain so caves
+		// can resume after the streamer left to fill a hole in front of the player.
+		void FillHeightCacheFromColumn(CraftWorld *world, ChunkColumn *col);
 		void initTrees(int WORLD_SIZE,  CraftWorld *world, PerlinModule* perlin, int seed);
 		void initRandomTrees(int WORLD_SIZE,  CraftWorld *world);
 
@@ -97,21 +101,83 @@ class WorldGenerator
         void PrepareColumnNoise(int x0, int z0, int chunkSize);
         float SampleElevation(int ix, int iz);
         float SampleRoughness(int ix, int iz);
-        int DefaultTerrainHeight(int x, int z, int worldHeight);
+        int DefaultTerrainHeight(int x, int z, int worldHeight, int worldType = -1);
+        // Top block of the bare terrain at (x, z) before caves and decoration, without generating
+        // anything. Matches what GenerateColumn puts there for every overworld type.
+        int SurfaceHeightAt(int x, int z, int worldType, int worldHeight);
         void PlaceDefaultTerrainColumn(CraftWorld *world, int x, int z, int worldType, int waterLevel, int worldHeight);
-        void PlaceTerrainColumn(CraftWorld *world, int x, int z, int Height, int biome, int waterLevel, int worldHeight);
+        void PlaceTerrainColumn(CraftWorld *world, int x, int z, int Height, int biome, int waterLevel, int worldHeight, ChunkColumn *col = 0);
 
-        // Biomes are picked per block from temperature / moisture noise, so spawn and
-        // streamed columns agree and biome edges are jagged instead of circles.
-        enum Biome { BIOME_PLAINS = 0, BIOME_FOREST = 1, BIOME_DESERT = 2, BIOME_SNOW = 3 };
+        // Biomes from a climate map: temperature and moisture are large-scale fields (moisture is
+        // sampled from the 3D noise, because this engine's 2D fields all share one permutation
+        // table and so track each other). Spawn and streamed columns sample the same fields, so
+        // they agree everywhere.
+        enum Biome { BIOME_PLAINS = 0, BIOME_FOREST = 1, BIOME_DESERT = 2, BIOME_SNOW = 3,
+                     BIOME_MOUNTAINS = 4, BIOME_SWAMP = 5 };
         int BiomeAt(int x, int z, int worldType);
+        void ClimateAt(int x, int z, float& temp, float& moist);
+        // Ridged mountain field: ranges run along its zero crossings. RidgeFactor is 0 away from a
+        // range and 1 on the spine, so foothills rise before the biome line.
+        float MountainFieldAt(int x, int z);
+        // Unmasked ridge band (0..1): the wide lift spread over the foothills.
+        float RidgeBandAt(int x, int z);
+        // Band gated by the massif mask. This is what classifies mountains and lifts the range.
+        float RidgeFactorAt(int x, int z);
+        // 0..1 gate that decides whether this region is a mountain massif at all.
+        float MassifMaskAt(int x, int z);
+        // Per-biome height shape (base, hill amplitude, ridge extra, continent amplitude), blended
+        // on a 32-block grid so heights never jump at a biome border.
+        void BiomeHeightParams(int x, int z, float& base, float& amp, float& ridge, float& contAmp);
+        // Large-scale sea / lake fields. Water is decided by these, not by hills punching through
+        // sea level -- that was the 1-2 block water strips in sand.
+        float SeaFieldAt(int x, int z);
+        float LakeFieldAt(int x, int z);
+        // How far below sea level this cell is a real basin (0 = land).
+        float WaterDepression(int x, int z, int biome);
+        // Deterministic [0,1) from position and a salt: decoration must not depend on the order
+        // columns happen to generate in (the global rand() did).
+        float HashUnit(int x, int z, int salt);
+        int genSeed;
+        int paramCellX, paramCellZ;
+        float paramNode[2][2][4];
+        bool paramCellValid;
+        // Height and climate are sampled every kNodeStep blocks and interpolated between, as
+        // Minecraft does: a column is 5x5 full samples instead of 16x16. Each cache holds an
+        // 8x8 window of nodes, which covers one column's 5x5. Climate is separate because the
+        // height node reads biomes (BiomeHeightParams), which read climate nodes.
+        static const int kNodeStep = 4;
+        struct HeightNode { int gx, gz; float h, sea, lake; bool valid; };
+        struct ClimateNode { int gx, gz; float temp, wet, rf; bool valid; };
+        HeightNode heightNodes[64];
+        ClimateNode climateNodes[64];
+        const HeightNode& HeightNodeRef(int gx, int gz);
+        float HeightNodeAt(int gx, int gz);
+        void SampleSeaLake(int x, int z, float& outSea, float& outLake);
+        void ClimateNodeAt(int gx, int gz, float& temp, float& wet, float& rf);
+        float RawTerrainHeight(int x, int z, float* outSea = 0, float* outLake = 0);
+        // eases a new column's heights toward a neighbouring older-generation column's edge
+        int BlendBorderHeight(CraftWorld *world, int x, int z, int height, int chunkSize);
         // useCache: colHeights/colBiomes were just filled by GenerateColumn for this column
         void DecorateColumn(CraftWorld *world, int cx, int cz, bool useCache = false);
         void DecorateSpawnRegion(CraftWorld *world);
+        void DebugPlaceAt(CraftWorld *world, int wx, int wz);
         // The nether: one solid netherrack mass with caverns carved out of it, a lava sea at
         // NETHER_LAVA_LEVEL, and bedrock floor and ceiling. Used both for a streamed column and for
         // the spawn region, so the two cannot disagree.
         void GenerateNetherColumn(CraftWorld *world, int cx, int cz);
+        // Where a sliced nether column stopped: the carve's next y band and the field sampled at it,
+        // and the next surface row. `step` is 0 mass, 1 carve, 2 surfaces, 3 done.
+        struct NetherSliceState
+        {
+            int y;
+            int lz;
+            float bandNear[17][17];
+        };
+        bool GenerateNetherColumnSlice(CraftWorld *world, int cx, int cz, int &step, NetherSliceState &st,
+                                       unsigned int startUs, unsigned int budgetUs);
+        // The streamer's column in flight. One job at a time; a new job always starts at step 0,
+        // which reinitialises this.
+        NetherSliceState netherSlice;
         // Nearest netherrack floor with headroom above it, above the lava sea. Returns false if
         // there is none anywhere near the middle of the world.
         bool FindNetherSpawn(CraftWorld *world, int &outX, int &outY, int &outZ);

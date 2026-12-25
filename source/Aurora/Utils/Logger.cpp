@@ -75,5 +75,28 @@ namespace Aurora
 
 			WriteLogs(PSP_O_APPEND | PSP_O_CREAT | PSP_O_WRONLY, cbuffer, (int)strlen(cbuffer));
 		}
+
+		void Logger::LogTelemetry(const char *bytes, int length)
+		{
+			if (bytes == 0 || length <= 0)
+				return;
+			SceUID file = sceIoOpen(kLogNames[0], PSP_O_APPEND | PSP_O_CREAT | PSP_O_WRONLY, 0777);
+			if (file >= 0)
+			{
+				sceIoWrite(file, bytes, length);
+				sceIoClose(file);
+			}
+		}
+
+		void Logger::LogTelemetryf(const char *message, ...)
+		{
+			va_list argList;
+			char cbuffer[1024];
+			va_start(argList, message);
+			vsnprintf(cbuffer, 1024, message, argList);
+			va_end(argList);
+
+			LogTelemetry(cbuffer, (int)strlen(cbuffer));
+		}
 	}
 }

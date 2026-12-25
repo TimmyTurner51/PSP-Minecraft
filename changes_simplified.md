@@ -1,9 +1,26 @@
-Minecraft PSP 4.0.1
+# Minecraft PSP 5.0.0
 
-- Fixed bugs with Redstone Dust
-- Fixed Redstone Blocks
-- Fixed Redstone Torches
-- Fixed Repeaters
-- Fixed Sticky Piston texture
-- Fixed Bow hitboxes
-- Fixed Spider head texture
+- Explore new Nether caverns with hanging glowstone, lavafalls and branching Nether brick fortresses. Look for new terrain in fresh chunks.
+- Watch for Ghasts and hopping Magma Cubes, avoid provoking Zombie Pigmen carrying golden swords and dodge Blaze volleys in fortresses.
+- Return Ghast fireballs with a well-timed swing. Watch for splitting Magma Cubes and breakable Blaze spawners in newly generated fortresses.
+- The mob inside a spawner spins faster before each spawn attempt. Active spawners give off flames and smoke, and flare when a mob appears. Idle Nether mobs wander independently and hostile mobs turn to engage targets.
+- Search the bends in newly generated fortress corridors for chests containing ingots, diamonds, obsidian, equipment and saddles.
+- Collect Blaze Rods, Ghast Tears, Magma Cream and Gold Nuggets.
+- The death screen shows how and where you died. Respawning after a Nether death takes you back to your Overworld spawn.
+- Portal travel uses the animated portal texture and a gentler camera effect.
+- Explore villages with iron golems, crop fields, a church, a library and a blacksmith. Buildings vary by village.
+- Discover winding rivers, bays and more varied hills in newly generated terrain.
+- Nearby terrain loads first as you move. The renderer skips more off-screen terrain.
+- Browse Creative tabs with the triggers or use the analog cursor and Cross on tabs, the scrollbar or Search. Select still opens search.
+- Equip armor in the Equipment tab. Item icons and stack counts align with inventory slots. Chest lids open and close.
+- Place spawners from Miscellaneous. Use an egg on an Overworld cage or use an empty hand to cycle through local mob types. Cages remember your choice.
+- Chat opens straight to typing. Longer messages wrap over a translucent background. Press Start to send or Circle to cancel.
+- Wild mobs appear farther from the player. Dungeon and fortress spawners still work up close. Zombie Pigmen use the classic flat face.
+- Use the compact keyboard for chat, world names, seeds and Creative search.
+- Texture packs now use their own Pigman skins and local colors for Nether items. Natural animates water, lava, fire and portals. Emerald ore keeps its texture at a distance.
+- Updated first-person swings, bow drawing and block angles. Players and Zombie Pigmen hold weapons more naturally in third person.
+- Reduced gameplay memory use, especially with Natural. The terrain keeps its full resolution.
+- Import texture packs from your memory stick. The download includes the Default pack.
+- Try new Survival recipes, Nether quartz blocks, milk buckets and music disc drops.
+- Improved camera motion, item swings, hotbar switching and the way items and armor appear in third person.
+- Fixed mirrored inventory icons, piston head movement and repeater loops that stayed active after a wire was removed.

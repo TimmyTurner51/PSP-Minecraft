@@ -67,6 +67,17 @@ extern "C" {
 // explicitly.
 void MC_ApplyLaunchDir(void);
 
+// The absolute directory the handoff chdir'd to, or "" when there was no handoff. newlib's
+// getcwd() stays at "/" because sceIoChdir does not update it, so this is the only copy of the
+// real folder a thread other than the main one can be pointed at.
+const char* MC_AppliedLaunchDir(void);
+
+// A relative path ("Save/world1.lms") joined onto the handoff directory. newlib's own cwd stays
+// "/", so fopen/opendir of a relative name does not land in the game folder after the chdir.
+// A path that already contains a device (ms0:) is copied through. When there was no handoff the
+// relative path is kept: an XMB launch is already in the game folder.
+void MC_ResolvePath(const char* path, char* out, int outLen);
+
 // --- LaunchFile.c: the launcher's half -------------------------------------------------------
 
 // Writes the handoff for "absoluteDir", on the same device that directory is on. Returns 0 on success,

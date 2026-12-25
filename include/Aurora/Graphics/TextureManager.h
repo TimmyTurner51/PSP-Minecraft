@@ -34,6 +34,12 @@ namespace Aurora
 			int Height;
 			int power2Width;
 			int power2Height;
+			// Where a cropped sheet is drawn on the 480x272 screen. placed is 0 for a normal
+			// texture; the XP bar sets it so a pack can paint the bar anywhere in the full-screen
+			// file and the empty rows are not kept.
+			int placed;
+			int placeX;
+			int placeY;
 			int vRam;
 			int ColorMode;
 			int Swizzle;
@@ -165,6 +171,7 @@ namespace Aurora
 
 			std::vector<std::string> Names;
 			std::vector<Image*> Images;
+			int namesVersion = 0;
 
             std::vector<std::string> ConstNames;
 			std::vector<Image*> ConstImages;
@@ -179,7 +186,24 @@ namespace Aurora
 
 			bool TextureExist(std::string name);
 			int GetTextureNumber(std::string name);
-
+			// How many names are registered. Used by the missing-texture report to tell "the file
+			// was never loaded" apart from "the lookup asked for a path nothing registered".
+			int GetLoadedTextureCount() { return (int)Names.size(); }
+			// Number of registered names ending in `suffix`, ignoring the pack folder in front.
+			// Same purpose: a miss on a name that IS resident under a different prefix is a path
+			// problem, not missing art, and that distinction is what makes the report actionable.
+			int CountLoadedEndingWith(const std::string& suffix);
+			// Bumped every time the name list changes -- add, erase or clear. A texture number is
+			// an index into that list, so anyone holding one across a change is holding a number
+			// that now names a different file.
+			int GetNamesVersion() const { return namesVersion; }
+			// Logs every registered name with its number, under a caller-supplied tag. Switching
+			// packs rebuilds the list from scratch while sprites keep the numbers they were built
+			// with, so the only way to prove the two lists agree is to print both and diff them.
+			void DumpNames(const char* tag);
+			// Registered name behind a texture number, so a draw site can say WHICH file a sprite
+			// is actually pointing at rather than just which number it happens to hold.
+			std::string NameAt(int number);
 			void SetTexture(int number,int minFilter = GU_LINEAR,int maxFilter = GU_LINEAR);
 			void SetTextureModeulate(int number);
 
@@ -252,6 +276,19 @@ namespace Aurora
 
 			float getWidth(int number);
 			int getHeight(int number);
+
+			// Where a cropped sheet belongs on the 480x272 screen.
+			//
+			// LoadPng keeps only the painted rectangle of hud/xpbar.png and records the row/column
+			// it came from, because that sheet is a full-screen file whose paint is five rows in the
+			// middle. Nothing read those fields for months: the bar was blitted as if the texture
+			// were still 480x272, so a 261x5 crop was stretched over the whole screen and the green
+			// strip appeared across the top instead of between the hearts and the hotbar. This is
+			// that read, and the only consumer.
+			//
+			// Returns false for an ordinary, uncropped texture -- the caller then draws it at 0,0
+			// over its own Width x Height.
+			bool getPlacement(int number, float* x, float* y, float* w, float* h);
 		};
 
 	}

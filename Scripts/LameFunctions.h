@@ -220,7 +220,10 @@ inline float GuiCreativeHotbarItemY(float texH, float scale)
 static const float kCreativeGuiW = 195.0f;
 static const float kCreativeGuiH = 136.0f;
 static const float kCreativeGuiScale = 2.0f;
-static const int kCreativeTabCount = 5;
+enum CreativeCategory {
+    kBuildingTab, kNatureTab, kDecorationTab, kRedstoneTab, kToolsTab, kCombatTab,
+    kFoodTab, kMaterialsTab, kMiscTab, kPersonalTab, kSearchTab, kCreativeTabCount
+};
 static const int kCreativeCatRows = 4;
 static const int kCreativeHotbarRow = 4;
 static const float kCreativeSlotX0 = 8.0f;
@@ -278,12 +281,31 @@ inline float GuiHoverLabelX(float slotX, float textWidth)
     return slotX;
 }
 
-// Below the slot by default. The bottom inventory row sits at y 247 (GuiPlayerInvSlotY row 3), where
-// "below" would put the label off the 272-px edge, so it flips above instead -- over the row above,
-// which the shadow handles.
+// Where the hover label goes vertically.
+//
+// DebugPrint takes the glyph BASELINE, not a top edge: MenuChrome::BaselineFromTop converts a top
+// by adding 24 * size, so at the 0.5 font the glyphs start 11 px above the y that is passed. This
+// reasoned in tops and compared them against a baseline, which passed positions that were still
+// clipped -- the chest's first row lands at slot y 26.6, so the label went to y 6.6 with its top at
+// -4 and stayed cut off. It works in tops here and converts once at the end.
+//
+// Above the slot is the default, because the bottom inventory row sits at y 247 where a label below
+// would run off the 272-px edge. Above only wins when the whole line fits; otherwise the label goes
+// below the slot centre. Nothing here can keep a name from overlapping a slot -- every panel is a
+// 176-wide sheet at ~1.99x, so it fills the display and there is no free margin -- but it can keep
+// the text inside the screen, which is the part that was broken.
 inline float GuiHoverLabelY(float slotY)
 {
-    return (slotY > 240.0f) ? (slotY - 30.0f) : (slotY + 14.0f);
+    const float kAscent = 11.0f;   // 24 * 0.5 - 1, the lift BaselineFromTop applies
+    const float kTextH  = 12.0f;
+    const float kMargin = 2.0f;
+
+    float top = slotY - 20.0f - kAscent;        // same placement as before: baseline slotY - 20
+    if(top < kMargin)
+        top = slotY + kTextH;                   // above is clipped: sit just under the slot centre
+    if(top + kTextH > 272.0f - kMargin)
+        top = 272.0f - kMargin - kTextH;        // no room either side: pin inside the display
+    return top + kAscent;
 }
 
 inline BoundingBox MobAttackBox(BoundingBox box)

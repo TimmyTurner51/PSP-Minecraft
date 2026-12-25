@@ -1,54 +1,45 @@
-# Minecraft PSP 4.0.1
+# Minecraft PSP
 
-A Minecraft-style game for the PlayStation Portable.
+Free homebrew for **PlayStation Portable** and **PPSSPP**. Trade in a riverside village, wire up a hidden piston door and head through a portal to raid a Nether fortress.
 
-This is a revival of the old PSP homebrew, kept free. It is not an official Minecraft product and is not affiliated with Mojang or Microsoft.
+[**Download the latest release**](https://github.com/TimmyTurner51/PSP-Minecraft/releases/latest) &nbsp; · &nbsp; [Watch the 5.0.0 trailer](https://youtu.be/0rboeq9rM1w) &nbsp; · &nbsp; [Release history](https://github.com/TimmyTurner51/PSP-Minecraft/releases) &nbsp; · &nbsp; [Report a bug](https://github.com/TimmyTurner51/PSP-Minecraft/issues)
 
-## What's new in 4.0.1
+| Build a piston door | Light a portal | Return a Ghast fireball |
+| :---: | :---: | :---: |
+| ![A piston door in a wooden workshop](docs/screenshots/workshop.jpg) | ![An active portal inside the base](docs/screenshots/portal.jpg) | ![A fireball approaches the player's sword](docs/screenshots/ghast.jpg) |
 
-- Fixed bugs with Redstone Dust
-- Fixed Redstone Blocks
-- Fixed Redstone Torches
-- Fixed Repeaters
-- Fixed Sticky Piston texture
-- Fixed Bow hitboxes
-- Fixed Spider head texture
+*Gameplay captured in PPSSPP.*
 
-## What's new in 4.0.0
+## Start playing
 
-- The Nether
-- Infinite world generation (limited by memory stick space)
-- Blended biomes
-- Player skins
-- Redstone, pistons, bows and arrows
-- Skeletons, spiders, and chickens
-- Third person, sprint, sneak, hunger, and creative flight
-- New lighting
-- A launcher that can install updates
-- Crash and performance fixes
+Choose **one** player ZIP from the [latest release](https://github.com/TimmyTurner51/PSP-Minecraft/releases/latest).
 
-## Play
+| Download | Contents |
+| --- | --- |
+| **MCPSP-5.0.0.zip** | The game and default textures. Start here for a first install. |
+| **MCPSP-5.0.0-All-Packs.zip** | The same game with all seven texture packs. |
 
-You need a PSP (or PPSSPP) and a copy of the launcher pack.
+Back up your current game folder, including saves, settings and custom textures.
 
-1. Copy the launcher folder onto the memory stick at `PSP/GAME/`.
-2. Start it from the XMB.
-3. Pick **4.0.1** and press Play.
+- **PSP** — Extract the ZIP to the root of your memory stick. Check that `PSP/GAME/MCPSP500/EBOOT.PBP` exists, then open **Game → Memory Stick**.
+- **PPSSPP** — Extract the ZIP and open `PSP/GAME/MCPSP500/EBOOT.PBP`.
 
-On a real PSP, a Memory Stick with a few hundred megabytes free is enough for the game. Worlds keep growing until the stick fills up.
+Already using the launcher? Choose **Check for updates**. The files named `MineCraft-5.0.0.zip`, `versions.txt` and `update.txt` are for the launcher.
 
-## Updates
+## Things to try
 
-The launcher checks [GitHub Releases](https://github.com/TimmyTurner51/PSP-Minecraft/releases) for a newer build and installs it beside the one you already have, so you can go back if something goes wrong.
+- **Survival** — Trade with villagers, explore a mineshaft and look for loot around the bends of Nether fortress corridors. New terrain appears in unexplored areas.
+- **Creative** — Use the analog stick and **Cross** to pick a tab or click Search. **L/R** cycle tabs and **Select** opens the keyboard. The Equipment tab holds your armor.
+- **Mob spawners** — Place a cage from Miscellaneous. Use a spawn egg on an Overworld cage, or use an empty hand to cycle through the mobs available in that dimension.
+
+> **Playing on hardware?** Start with render distance 2 and raise it if terrain loads smoothly. Available memory varies by PSP model and setup.
+
+## Reporting a problem
+
+Include the game version, PSP model or PPSSPP version, texture pack and steps to reproduce it. For a world-generation issue, include the seed and coordinates if you have them.
 
 ## Credits
 
-- **TimmyTurner51** — this revival
-- **Invisibros** — the original PSP Minecraft this is built from
-- **Iridescence (IridescentRose)** — earlier work on the project
+Revived by **[TimmyTurner51](https://github.com/TimmyTurner51)**, based on the original PSP homebrew by **[Invisibros](https://invisibros.weebly.com/minecraft-playstation-portable-edition.html)** ([YouTube](https://www.youtube.com/channel/UCFv_A01KSUi2p5GIo8hv7WA)), with earlier work by **[Iridescence / IridescentRose](https://github.com/IridescentRose/)**.
 
-[Invisibros' site](https://invisibros.weebly.com/minecraft-playstation-portable-edition.html) · [Invisibros on YouTube](https://www.youtube.com/channel/UCFv_A01KSUi2p5GIo8hv7WA) · [Iridescence on GitHub](https://github.com/IridescentRose/)
-
-## License
-
-Homebrew. Minecraft is a trademark of Mojang Studios.
+[Project license](https://github.com/TimmyTurner51/PSP-Minecraft/blob/main/license.txt) · Unofficial homebrew. Minecraft is a trademark of Mojang Studios. This project is unaffiliated with Mojang or Microsoft.

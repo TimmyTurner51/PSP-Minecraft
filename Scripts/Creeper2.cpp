@@ -53,6 +53,7 @@ Creeper::Creeper(Vector3 position1, int number1) : LameMob(position1, number1)
     mainTexture = TextureHelper::Instance()->GetTexture(TextureHelper::creeperTexture);
 
     playFuseSound = false;
+    killedBySkeletonArrow = false;
 
     startExplosion = false;
     exploded = false;

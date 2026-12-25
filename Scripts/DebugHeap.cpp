@@ -288,11 +288,19 @@ namespace
         free(b);
     }
 
-    void GuardOutOfMemory(size_t size)
+    void GuardOutOfMemory(size_t size, void* caller)
     {
+        // The caller address is the whole point of logging here: it is the
+        // return address inside whichever function asked operator new for the
+        // block that failed, and EBOOT.ppmap (written every build) resolves
+        // it to a function name. mallFree vs sceKernelMaxFree also separates
+        // "heap full" from "heap fragmented": a big spread between them with
+        // a small request failing is fragmentation, not exhaustion.
+        struct mallinfo mi = mallinfo();
         Aurora::Utils::Logger::Instance()->LogMessage(
-            "HEAP GUARD: OUT OF MEMORY allocating %u bytes (liveBlocks=%u liveBytes=%u errors=%u)\n",
-            (unsigned int)size, gLiveBlocks, gLiveBytes, gErrorCount);
+            "HEAP GUARD: OUT OF MEMORY allocating %u bytes from %p (liveBlocks=%u liveBytes=%u errors=%u mallFreeKB=%d maxFreeKB=%u)\n",
+            (unsigned int)size, caller, gLiveBlocks, gLiveBytes, gErrorCount,
+            (int)(mi.fordblks / 1024), (unsigned)(sceKernelMaxFreeMemSize() / 1024));
         abort(); // operator new may not return null; -fno-exceptions means we cannot throw
     }
 
@@ -312,19 +320,49 @@ namespace
 // allocation in the game passes through the guard band while debugging.
 // ---------------------------------------------------------------------------
 
-void* operator new(size_t size)
+// The registered last-resort donor (MC_SetOomShedHandler). gInOomShed makes
+// the retry one-shot: an allocation attempted by the donor itself that also
+// fails goes straight to the abort instead of recursing.
+static void (*gOomShedHandler)(int level) = 0;
+static bool gInOomShed = false;
+
+static void* GuardAllocWithRescue(size_t size, void* caller)
 {
     void* p = GuardAlloc(size);
+    if(p == 0 && gOomShedHandler != 0 && gInOomShed == false)
+    {
+        gInOomShed = true;
+        for(int level = 0; level < 3 && p == 0; level++)
+        {
+            gOomShedHandler(level);
+            p = GuardAlloc(size);
+            if(p != 0)
+            {
+                Aurora::Utils::Logger::Instance()->LogMessage(
+                    "HEAP GUARD: allocation of %u bytes from %p recovered by emergency shed (level %d)\n",
+                    (unsigned int)size, caller, level);
+            }
+        }
+        gInOomShed = false;
+    }
+    return p;
+}
+
+void* operator new(size_t size)
+{
+    void* caller = __builtin_return_address(0);
+    void* p = GuardAllocWithRescue(size, caller);
     if(p == 0)
-        GuardOutOfMemory(size);
+        GuardOutOfMemory(size, caller);
     return p;
 }
 
 void* operator new[](size_t size)
 {
-    void* p = GuardAlloc(size);
+    void* caller = __builtin_return_address(0);
+    void* p = GuardAllocWithRescue(size, caller);
     if(p == 0)
-        GuardOutOfMemory(size);
+        GuardOutOfMemory(size, caller);
     return p;
 }
 
@@ -446,5 +484,14 @@ void MC_DebugHeapCheckpoint(const char* tag)
             "HEAP GUARD: %u of %u live blocks corrupt at checkpoint '%s'\n", corrupt, checked, tag);
 
     LogHeapLine(tag);
+#endif
+}
+
+void MC_SetOomShedHandler(void (*handler)(int level))
+{
+#if MC_DEBUG_MODE
+    gOomShedHandler = handler;
+#else
+    (void)handler;
 #endif
 }

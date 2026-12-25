@@ -3,6 +3,28 @@
 #include <stdio.h>
 #include <Aurora/System/SystemManager.h>
 
+namespace
+{
+// The shipped mapping: one row per action, in InputHelper's action order (0 Forward ... 17 Sneak),
+// holding the button that action starts on. InputHelper's button list is 0 Up, 1 Down, 2 Left,
+// 3 Right, 4 Triangle, 5 Cross, 6 Square, 7 Circle, 8 L, 9 R, 10 Select, 11 Analog up,
+// 12 Analog down, 13 Analog left, 14 Analog right, 15 Start; -1 means unbound.
+//
+// One copy of the table, used by Init and by RestoreDefaults, so "reset to defaults" and "first
+// run" cannot drift apart -- the kind of drift that would leave a reset lighter than the thing
+// it is meant to restore.
+const int kDefaultButtons[InputHelper::ACTION_COUNT] = {
+	11, 12, 13, 14,          // Forward, Back, Left, Right       -- analog nub
+	4, 5, 6, 7,              // Rotate up/down/left/right        -- face buttons
+	2, 3,                    // Switch block left / right        -- d-pad left/right
+	0, 1,                    // Switch set up / down             -- d-pad up/down
+	10,                      // Jump                             -- Select
+	8, 9,                    // Remove block / Place block       -- L / R
+	15,                      // Menu                             -- Start
+	0, 1                     // Chat, Sneak                      -- d-pad up/down (as shipped)
+};
+}
+
 InputHelper::InputHelper()
 {
 
@@ -62,28 +84,22 @@ void InputHelper::Init()
 	buttonNames[15] = std::string("Start");
 
 	//connections
-	connections[0] = InputConection(0,0,11);
-	connections[1] = InputConection(1,1,12);
-	connections[2] = InputConection(2,2,13);
-	connections[3] = InputConection(3,3,14);
-	connections[4] = InputConection(4,4,4);
-	connections[5] = InputConection(5,5,5);
-	connections[6] = InputConection(6,6,6);
-	connections[7] = InputConection(7,7,7);
-	connections[8] = InputConection(8,8,2);
-	connections[9] = InputConection(9,9,3);
-	connections[10] = InputConection(10,10,0);
-	connections[11] = InputConection(11,11,1);
-	connections[12] = InputConection(12,12,10);
-	connections[13] = InputConection(13,13,8);
-	connections[14] = InputConection(14,14,9);
-	connections[15] = InputConection(15,15,15);
-	connections[16] = InputConection(16,16,0);
-	connections[17] = InputConection(17,17,1);
+	for(int i = 0; i < ACTION_COUNT; i++)
+		connections[i] = InputConection(i, i, kDefaultButtons[i]);
 
 	//default analog sensitivity
 	analogXright = analogYup = 0.4f;
 	analogXleft = analogYdown = -0.4f;
+}
+
+void InputHelper::RestoreDefaults()
+{
+	for(int i = 0; i < ACTION_COUNT; i++)
+	{
+		connections[i].key = i;
+		connections[i].action = i;
+		connections[i].button = kDefaultButtons[i];
+	}
 }
 
 std::string InputHelper::getActionName(int number)

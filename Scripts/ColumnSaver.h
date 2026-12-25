@@ -22,6 +22,8 @@ class ChunkColumn;
 
 namespace ColumnSaver
 {
+    // Direct boots have no launcher handoff. Capture the executable path on the main thread.
+    void SetBootPath(const char* path);
     // Starts the worker thread. Safe to call more than once.
     bool Start();
     // Waits for every queued save, then stops the worker. Columns still held are left for Reap.
@@ -40,9 +42,25 @@ namespace ColumnSaver
     // waited for. Returns the column or 0. Used when the streamer wants a column back before the
     // save finished -- the player turned around.
     ChunkColumn* Reclaim(int cx, int cz);
+    // True while the worker is compressing/writing this column: Reclaim would block until it is done.
+    bool Writing(int cx, int cz);
+
+    // Column loads off the frame, one at a time. The caller allocates `col` (the worker never calls
+    // malloc) and keeps it out of the world until PollLoad says the arrays are filled. Returns false
+    // if a load is already in flight; the caller then loads synchronously.
+    bool EnqueueLoad(ChunkColumn* col, const char* path, int seed, int stamp);
+    enum { kLoadUnknown = 0, kLoadPending, kLoadOk, kLoadFailed };
+    // kLoadOk / kLoadFailed hand `col` back to the caller and free the slot. kLoadFailed means the
+    // file was not a plain LHC2 file of this world; the caller falls back to LoadColumnFile.
+    // kLoadUnknown: this column is not the one in flight (abandoned, or never queued).
+    int PollLoad(ChunkColumn* col);
+    // Waits out a running load and deletes its column. For world teardown.
+    void AbandonLoad();
 
     // True while any job is queued, running or finished-but-unreaped.
     bool Busy();
+    // True if Enqueue would accept a column now (reap finished jobs first to free their slots).
+    bool HasFreeSlot();
     // Blocks until every queued or running save has finished (finished jobs still need Reap).
     void Drain();
 
@@ -54,6 +72,7 @@ namespace ColumnSaver
     // Where the last failed write stopped: 1 deflateInit, 2 open, 3 deflate, 4 write, 5 finish,
     // 6 the worker's sceIoChdir; and the sce or zlib code it got. 0 if none has failed.
     void LastFailure(int& stage, int& code);
+    const char* LastFailPath();
 }
 
 #endif

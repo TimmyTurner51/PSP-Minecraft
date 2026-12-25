@@ -20,6 +20,7 @@
 #include "Scripts/FpuControl.h"
 #include "Scripts/InitTrace.h"
 #include "Scripts/PerfCounters.h"
+#include "Scripts/ColumnSaver.h"
 
 using namespace Aurora::Graphics;
 using namespace Aurora::Utils;
@@ -28,6 +29,7 @@ using namespace Aurora;
 
 static void RunFrame(StateManager& stateManager)
 {
+	MC_PERF_FRAME_BOUNDARY();
 	stateManager.HandleEvents();
 	MC_PERF_PHASE_BEGIN(kPhStateUpdate);
 	stateManager.Update();
@@ -71,7 +73,7 @@ PSP_HEAP_SIZE_KB(-1);
 // is deliberately not generous.
 PSP_HEAP_THRESHOLD_SIZE_KB(2048);
 
-int main()
+int main(int argc, char** argv)
 {
 	// Development builds: clear Log.txt and stamp the build before anything else writes to it, so the
 	// log always describes exactly this run and this binary -- and ahead of the breadcrumbs below,
@@ -84,6 +86,7 @@ int main()
 	// fault is understood.
 	MC_Trace("main: entry");
 	MC_BootSession();
+	if(argc > 0 && argv) ColumnSaver::SetBootPath(argv[0]);
 	MC_Trace("main: MC_BootSession done, Log.txt reset");
 	BootTrace::Stage("main() entry");
 
@@ -165,7 +168,17 @@ int main()
 	MC_Trace("main: SplashScreen deleted");
 	// the 480x272 splash pads to a 512x512x32 texture (1 MB) and is never drawn again;
 	// drop it before any state caches texture numbers
-	TextureManager::Instance()->RemoveTexture(TextureHelper::Instance()->GetTexture(TextureHelper::Genesis));
+	//
+	// Release, do NOT remove. Removing the entry slides every later texture down one number, and a
+	// texture number is what every Sprite stores. That was survivable only while nothing ever
+	// rebuilt the list -- and SetTexturePack does exactly that, reloading the splash because it is
+	// in Init's list too. Boot then numbered the menu from 91 entries and a pack switch rebuilt 92,
+	// so every sprite built at boot was one out: the title logo drew the player's skin (the entry
+	// that had shifted into its number) and the button chrome drew whatever had shifted into its
+	// sheet. Releasing keeps the slot, frees the same megabyte, and leaves the numbering identical
+	// on both paths.
+	TextureManager::Instance()->ReleaseTextureData(
+		TextureHelper::Instance()->GetTexture(TextureHelper::Genesis));
 	MC_Trace("main: Genesis texture released");
 
 	RenderManager::InstancePtr()->SetClearColour(0xFFFFFFFF);

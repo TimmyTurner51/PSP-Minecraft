@@ -26,6 +26,10 @@ namespace Aurora
 			void SetPosition(float x,float y);
 			void Scale(float x,float y);
 			void NewScale(float x);
+			// Scales the quad so it fits inside maxW x maxH, keeping its aspect. Unlike Scale(),
+			// which multiplies into the vertices and so compounds if it is called every frame,
+			// this always works from the sprite's own pixel size -- safe to call per draw.
+			void Fit(float maxW, float maxH);
 			void RemoveImage();
 			void Draw();
 			void DrawLinear();
@@ -36,6 +40,11 @@ namespace Aurora
 
 			float GetPositionX();
 			float GetPositionY();
+
+			// Which texture this sprite binds. Exposed so a draw site can report the file it is
+			// really pointing at -- after a pack switch that is the only way to tell a sprite that
+			// holds a stale number from one that holds the right number and draws the wrong pixels.
+			int GetImageNumber() const { return imageNumber; }
 
 
 		private:

@@ -1,10 +1,12 @@
 #include "ChatSystem.h"
 #include "CraftWorld2.h"
+#include "DebugConfig.h"
 
 #include <Aurora/Graphics/RenderManager.h>
 #include <Aurora/System/SystemManager.h>
 #include <Aurora/Graphics/Effects/WeatherSystem.h>
 
+#include <pspgu.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,69 +14,149 @@
 #include <math.h>
 #include <vector>
 
-#define CHAT_MAX_LINES 8
+// HUD shows a short recent strip; the open chat screen keeps a longer log like Java.
+#define CHAT_HISTORY_MAX 40
+#define CHAT_HUD_LINES 8
+#define CHAT_OPEN_LINES 9
 #define CHAT_MAX_CHARS 100
 #define CHAT_FADE_AFTER 10.0f
-#define CHAT_REMOVE_AFTER 12.0f
+#define CHAT_HUD_HIDE_AFTER 12.0f
 
 ChatSystem::ChatSystem()
 {
+    open = false;
+    cursorBlink = 0.0f;
 }
 
 void ChatSystem::AddLine(const std::string& text, float r, float g, float b)
 {
-    Line line;
-    line.text = text;
-    if(line.text.size() > 90)
-        line.text.resize(90);
-    line.r = r;
-    line.g = g;
-    line.b = b;
-    line.age = 0.0f;
-    lines.push_back(line);
-    while((int)lines.size() > CHAT_MAX_LINES)
-        lines.erase(lines.begin());
+    // Measure once when a message arrives. Keep long commands and player names intact.
+    Aurora::Graphics::RenderManager* render = Aurora::Graphics::RenderManager::InstancePtr();
+    render->SetFontStyle(0.45f, 0xffffffff, 0, 0);
+    size_t start = 0;
+    while(start < text.size())
+    {
+        size_t end = text.find('\n', start);
+        if(end == std::string::npos) end = text.size();
+        std::string part = text.substr(start, end-start);
+        if(render->GetTextWidth(part.c_str()) > 312)
+        {
+            size_t low = 1, high = part.size();
+            while(low+1 < high)
+            {
+                size_t mid = (low+high)/2;
+                if(render->GetTextWidth(part.substr(0, mid).c_str()) <= 312) low = mid;
+                else high = mid;
+            }
+            size_t space = part.rfind(' ', low);
+            end = start + (space != std::string::npos && space >= low/3 && space > 0 ? space : low);
+        }
+        Line line;
+        line.text = text.substr(start, end-start);
+        line.r = r;
+        line.g = g;
+        line.b = b;
+        line.age = 0.0f;
+        if(lines.size() >= CHAT_HISTORY_MAX) lines.erase(lines.begin());
+        lines.push_back(line);
+        start = end;
+        if(start < text.size() && (text[start]==' ' || text[start]=='\n')) ++start;
+    }
+    render->SetDefaultFont();
 }
 
 void ChatSystem::Update(float dt)
 {
     if(dt < 0.0f)
         dt = 0.0f;
-    for(size_t i = 0; i < lines.size(); )
-    {
+    if(open)
+        cursorBlink += dt;
+    // Age only drives the closed-HUD fade. History stays until the log caps --
+    // opening chat used to find an empty window because lines were erased at 12 s.
+    for(size_t i = 0; i < lines.size(); i++)
         lines[i].age += dt;
-        if(lines[i].age > CHAT_REMOVE_AFTER)
-            lines.erase(lines.begin() + (int)i);
-        else
-            i++;
-    }
+}
+
+void ChatSystem::Open()
+{
+    keyboard.begin("",CHAT_MAX_CHARS);
+    open = true;
+    cursorBlink = 0.0f;
+}
+
+void ChatSystem::Close()
+{
+    keyboard.active=false;
+    open = false;
+    cursorBlink = 0.0f;
+}
+
+void ChatSystem::Cancel()
+{
+    Close();
+}
+
+static void DrawFill(float x0, float y0, float x1, float y1, unsigned int color)
+{
+    struct ColVert { unsigned int color; float x, y, z; };
+    ColVert* v = (ColVert*)sceGuGetMemory(2 * sizeof(ColVert));
+    if(v == NULL)
+        return;
+    v[0].color = color; v[0].x = x0; v[0].y = y0; v[0].z = 0.0f;
+    v[1].color = color; v[1].x = x1; v[1].y = y1; v[1].z = 0.0f;
+    sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, 0, v);
 }
 
 void ChatSystem::Draw(Aurora::Graphics::RenderManager* render)
 {
-    if(render == NULL || lines.empty())
+    if(!render || (!open && (lines.empty() || lines.back().age >= CHAT_HUD_HIDE_AFTER)))
         return;
 
-    int y = 186;
-    for(int i = (int)lines.size() - 1; i >= 0; i--)
+    const unsigned state = sceGuGetAllStatus();
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuEnable(GU_BLEND);
+    sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+
+    const int bottom = open ? 120 : 186;
+    const int rows = open ? CHAT_OPEN_LINES : CHAT_HUD_LINES;
+    // DebugPrint disables blending. Submit all plates before the first glyph.
+    sceGuDisable(GU_TEXTURE_2D);
+    float opacity[CHAT_OPEN_LINES];
+    int count = 0;
+    for(int row=0; row<rows && row<(int)lines.size(); ++row)
     {
+        const Line& line = lines[lines.size()-1-row];
+        if(!open && line.age >= CHAT_HUD_HIDE_AFTER) break;
         float alpha = 1.0f;
-        if(lines[i].age > CHAT_FADE_AFTER)
-        {
-            alpha = 1.0f - (lines[i].age - CHAT_FADE_AFTER) / (CHAT_REMOVE_AFTER - CHAT_FADE_AFTER);
-            if(alpha < 0.0f)
-                alpha = 0.0f;
-        }
-        render->SetFontStyle(0.45f,
-            GU_COLOR(lines[i].r, lines[i].g, lines[i].b, alpha),
-            GU_COLOR(0.05f, 0.05f, 0.05f, alpha),
-            0x00000000);
-        render->DebugPrint(8, y, "%s", lines[i].text.c_str());
-        y -= 12;
-        if(y < 8)
-            break;
+        if(!open && line.age > CHAT_FADE_AFTER)
+            alpha = (CHAT_HUD_HIDE_AFTER-line.age)/(CHAT_HUD_HIDE_AFTER-CHAT_FADE_AFTER);
+        int y = bottom-row*13;
+        opacity[count++] = alpha;
+        DrawFill(2, y-13, 322, y, GU_COLOR(0,0,0,0.5f*alpha));
+    }
+    if(open) DrawFill(2, 124, 478, 141, GU_RGBA(0,0,0,164));
+    sceGuEnable(GU_TEXTURE_2D);
+    for(int row=0; row<count; ++row)
+    {
+        const Line& line = lines[lines.size()-1-row];
+        float alpha = opacity[row];
+        int y = bottom-row*13;
+        render->SetFontStyle(0.45f, GU_COLOR(line.r,line.g,line.b,alpha),
+                             GU_COLOR(0.05f,0.05f,0.05f,alpha), 0);
+        render->DebugPrint(6, y, "%s", line.text.c_str());
+    }
+    if(open)
+    {
+
+        render->SetFontStyle(0.45f, 0xffffffff, 0xff202020, 0);
+        const char* tail = keyboard.text.c_str();
+        while(*tail && render->GetTextWidth(tail)>457) ++tail;
+        render->DebugPrint(6, 139, "%s%s", tail, ((int)(cursorBlink*2)&1) ? "" : "_");
+        keyboard.draw(render, NULL);
     }
     render->SetDefaultFont();
+    sceGuSetAllStatus(state);
 }
 
 std::string ChatSystem::Lower(const std::string& s)
@@ -117,42 +199,27 @@ void ChatSystem::SetWeather(CraftWorld* world, int type, float duration)
     world->worldWeather->SetWeatherDuration(duration);
 }
 
-void ChatSystem::TryOpen(Aurora::System::SystemManager* sys, CraftWorld* world)
+void ChatSystem::RunTypedLine(CraftWorld* world, const std::string& msg)
 {
-    if(sys == NULL || world == NULL)
+    if(world == NULL || msg.empty())
         return;
-
-    unsigned short desc[8];
-    unsigned short out[CHAT_MAX_CHARS + 1];
-    desc[0] = 'C';
-    desc[1] = 'h';
-    desc[2] = 'a';
-    desc[3] = 't';
-    desc[4] = 0;
-    memset(out, 0, sizeof(out));
-
-    if(sys->ShowOSK(desc, out, CHAT_MAX_CHARS) == -1)
-    {
-        sys->InputUpdate();
-        return;
-    }
-    sys->InputUpdate();
-
-    std::string msg;
-    for(int i = 0; out[i] && i < CHAT_MAX_CHARS; i++)
-    {
-        unsigned c = out[i];
-        if(c >= 32 && c <= 127)
-            msg += (char)c;
-    }
-    Trim(msg);
-    if(msg.empty())
-        return;
-
     if(msg[0] == '/')
         HandleCommand(world, msg);
     else
         AddLine(std::string("<Steve> ") + msg, 1.0f, 1.0f, 1.0f);
+}
+
+void ChatSystem::Input(Aurora::System::SystemManager* sys, CraftWorld* world)
+{
+    CompactKeyboard::Result result=keyboard.poll(sys);
+    if(result==CompactKeyboard::Cancelled) Cancel();
+    else if(result==CompactKeyboard::Accepted)
+    {
+        std::string msg=keyboard.text;
+        Close();
+        Trim(msg);
+        if(!msg.empty()) RunTypedLine(world,msg);
+    }
 }
 
 bool ChatSystem::HandleCommand(CraftWorld* world, const std::string& raw)
@@ -192,6 +259,9 @@ bool ChatSystem::HandleCommand(CraftWorld* world, const std::string& raw)
         AddLine("/weather <clear|rain|thunder> [seconds]", 1.0f, 1.0f, 0.4f);
         AddLine("/seed", 1.0f, 1.0f, 0.4f);
         AddLine("/give <item> [amount]", 1.0f, 1.0f, 0.4f);
+#if MC_DEBUG_MODE
+        AddLine("/tp village | /tp spawn | /tp <x> <z> | /tp <x> <y> <z>", 1.0f, 1.0f, 0.4f);
+#endif
         return true;
     }
 
@@ -283,6 +353,77 @@ bool ChatSystem::HandleCommand(CraftWorld* world, const std::string& raw)
         AddLine(buf, 1.0f, 1.0f, 0.4f);
         return true;
     }
+
+#if MC_DEBUG_MODE
+    if(cmd == "tp" || cmd == "teleport")
+    {
+        if(parts.size() < 2)
+        {
+            AddLine("Usage: /tp village | /tp spawn | /tp <x> <z> | /tp <x> <y> <z>", 1.0f, 0.3f, 0.3f);
+            return false;
+        }
+        std::string dest = Lower(parts[1]);
+        if(dest == "village" || dest == "well")
+        {
+            if(!world->lastVillageValid)
+            {
+                AddLine("No village yet. Debug stick in air: Force village here.", 1.0f, 0.3f, 0.3f);
+                return false;
+            }
+            world->debugTpDest = Vector3((float)world->lastVillageX + 0.5f,
+                                         (float)world->lastVillageY + world->playerGrowth - 0.05f,
+                                         (float)world->lastVillageZ + 0.5f);
+            world->debugTpPending = true;
+            char buf[80];
+            sprintf(buf, "Teleporting to village %d, %d, %d",
+                    world->lastVillageX, world->lastVillageY, world->lastVillageZ);
+            AddLine(buf, 1.0f, 1.0f, 0.4f);
+            return true;
+        }
+        if(dest == "spawn")
+        {
+            world->debugTpDest = world->playerSpawnPointPosition;
+            world->debugTpPending = true;
+            AddLine("Teleporting to spawn", 1.0f, 1.0f, 0.4f);
+            return true;
+        }
+
+        float x = 0.0f, y = -1.0f, z = 0.0f;
+        if(parts.size() == 3)
+        {
+            if(sscanf(parts[1].c_str(), "%f", &x) != 1 || sscanf(parts[2].c_str(), "%f", &z) != 1)
+            {
+                AddLine("Usage: /tp <x> <z> or /tp <x> <y> <z>", 1.0f, 0.3f, 0.3f);
+                return false;
+            }
+        }
+        else if(parts.size() >= 4)
+        {
+            if(sscanf(parts[1].c_str(), "%f", &x) != 1 ||
+               sscanf(parts[2].c_str(), "%f", &y) != 1 ||
+               sscanf(parts[3].c_str(), "%f", &z) != 1)
+            {
+                AddLine("Usage: /tp <x> <y> <z>", 1.0f, 0.3f, 0.3f);
+                return false;
+            }
+        }
+        else
+        {
+            AddLine("Usage: /tp village | /tp spawn | /tp <x> <z> | /tp <x> <y> <z>", 1.0f, 0.3f, 0.3f);
+            return false;
+        }
+
+        world->debugTpDest = Vector3(x, y, z);
+        world->debugTpPending = true;
+        char buf[80];
+        if(y < 0.0f)
+            sprintf(buf, "Teleporting to %.0f, ground, %.0f", x, z);
+        else
+            sprintf(buf, "Teleporting to %.0f, %.0f, %.0f", x, y, z);
+        AddLine(buf, 1.0f, 1.0f, 0.4f);
+        return true;
+    }
+#endif
 
     if(cmd == "time")
     {

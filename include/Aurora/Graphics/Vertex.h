@@ -60,6 +60,18 @@ namespace Aurora
 			float x,y,z;
 		}__attribute__((packed)) CraftPSPVertex;
 
+		// Compact 16-byte section-relative chunk vertex for PSP GE:
+		// u,v in 1/16384 units (drawn with sceGuTexScale(2.0f, 2.0f) so 16384/32768*2 = 1.0 exact),
+		// x,y,z in 1/1024 block units (drawn with sceGumScale(32,32,32) so 1024/32768*32 = 1.0 exact).
+		// Padded to 16 bytes so GU_COLOR_8888 stays 4-byte aligned across vertices.
+		typedef struct
+		{
+			short u, v;
+			unsigned int color;
+			short x, y, z;
+			short pad;
+		}__attribute__((packed)) ChunkPSPVertex;
+
 		typedef struct
 		{
 			float u,v;

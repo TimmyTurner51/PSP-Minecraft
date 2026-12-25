@@ -1,7 +1,9 @@
 #include "StateMenu.h"
 #include <Aurora/Graphics/TextureManager.h>
+#include <Aurora/Utils/Logger.h>
 #include <pspgu.h>
 #include <pspgum.h>
+#include <pspkernel.h>
 #include <pspiofilemgr.h>
 #include <malloc.h>
 #include <string.h>
@@ -10,9 +12,15 @@
 #include "StatePlayCreative.h"
 #include "LoadingScreen.h"
 #include "InputHelper.h"
+#include "ButtonHints.h"
 #include "TextureHelper.h"
+#include "Achievements.h"
+#include "MenuChrome.h"
+#include "TextScroll.h"
 #include "Version.h"
 #include "BootTrace.h"
+#include "LaunchDir.h"
+#include "WorldThumb.h"
 #include <Aurora/System/NetworkManager.h>
 #include <zlib.h>
 #include <dirent.h>
@@ -28,6 +36,32 @@
 #define default_big_size 0.687
 #define PI 3.1415926535897f
 
+// newlib keeps its cwd at "/", so a relative Save/ name has to be joined onto the launch
+// directory before fopen, remove or a directory walk. See MC_ResolvePath.
+static const char* SaveIoPath(const std::string& path)
+{
+    static char full[512];
+    MC_ResolvePath(path.c_str(), full, (int)sizeof(full));
+    return full;
+}
+
+// TextScroll call-site ids. One block per list, so two lists on screen never share a phase and
+// each row's scroll restarts when its own text changes.
+enum
+{
+    kScrollAchName = 100, // + row, 5 rows
+    kScrollAchDesc = 200, // + row, 5 rows
+    kScrollTpName  = 300, // + row, 3 rows
+    kScrollTpDesc  = 400, // + row, 3 rows
+    kScrollSkinName = 500,
+    kScrollSkinStatus = 501,
+    kScrollBrowse = 600   // + row, 5 rows
+};
+
+// Rows are tall enough for a world snapshot, so three fit under the header.
+static const int kWorldListRows = 3;
+static int StoredKB(int bytes);
+
 #define ENGLISH 1
 
 #define SURVIVAL 0
@@ -39,6 +73,194 @@ using namespace Aurora::Utils;
 using namespace Aurora::System;
 using namespace Aurora;
 
+static void DrawTiledDirt(Sprite* backSprite)
+{
+    for(int x = 0; x < 8; x++)
+    {
+        for(int y = 0; y < 5; y++)
+        {
+            backSprite->SetPosition(x * 64, y * 64);
+            backSprite->Draw();
+        }
+    }
+}
+
+// Textured skybox vert. u/v then xyz. 20 bytes is the native GU packed stride.
+struct MenuPanoVert
+{
+    float u, v;
+    float x, y, z;
+};
+
+static void DrawPanoQuad(float u0, float v0, float x0, float y0, float z0,
+                         float u1, float v1, float x1, float y1, float z1,
+                         float u2, float v2, float x2, float y2, float z2,
+                         float u3, float v3, float x3, float y3, float z3)
+{
+    // Two tris, TL-TR-BR / TL-BR-BL, viewed from inside the cube.
+    MenuPanoVert* p = (MenuPanoVert*)sceGuGetMemory(6 * sizeof(MenuPanoVert));
+    p[0].u = u0; p[0].v = v0; p[0].x = x0; p[0].y = y0; p[0].z = z0;
+    p[1].u = u1; p[1].v = v1; p[1].x = x1; p[1].y = y1; p[1].z = z1;
+    p[2].u = u2; p[2].v = v2; p[2].x = x2; p[2].y = y2; p[2].z = z2;
+    p[3].u = u0; p[3].v = v0; p[3].x = x0; p[3].y = y0; p[3].z = z0;
+    p[4].u = u2; p[4].v = v2; p[4].x = x2; p[4].y = y2; p[4].z = z2;
+    p[5].u = u3; p[5].v = v3; p[5].x = x3; p[5].y = y3; p[5].z = z3;
+    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, 6, 0, p);
+}
+
+// Bilinear sample of a face corner quad (TL,TR,BR,BL) at face-UV (su,sv) in 0..1.
+static void PanoFacePoint(const float* c, float su, float sv,
+                          float& x, float& y, float& z)
+{
+    const float xTL = c[0], yTL = c[1], zTL = c[2];
+    const float xTR = c[3], yTR = c[4], zTR = c[5];
+    const float xBR = c[6], yBR = c[7], zBR = c[8];
+    const float xBL = c[9], yBL = c[10], zBL = c[11];
+    const float xT = xTL + (xTR - xTL) * su;
+    const float yT = yTL + (yTR - yTL) * su;
+    const float zT = zTL + (zTR - zTL) * su;
+    const float xB = xBL + (xBR - xBL) * su;
+    const float yB = yBL + (yBR - yBL) * su;
+    const float zB = zBL + (zBR - zBL) * su;
+    x = xT + (xB - xT) * sv;
+    y = yT + (yB - yT) * sv;
+    z = zT + (zB - zT) * sv;
+}
+
+static void DrawPanoFaceGrid(const float* c, int div)
+{
+    // Side faces of a unit cube straddle the camera plane (half the verts sit behind
+    // the eye). The PSP clipper drops whole tris that cross that plane, which shows up
+    // as the big diagonal sky holes while the cube spins. A 4x4 grid keeps every tri
+    // on one side of the plane so clipping cannot erase half a face.
+    if(div < 1)
+        div = 1;
+    for(int j = 0; j < div; j++)
+    {
+        for(int i = 0; i < div; i++)
+        {
+            const float u0 = (float)i / (float)div;
+            const float u1 = (float)(i + 1) / (float)div;
+            const float v0 = (float)j / (float)div;
+            const float v1 = (float)(j + 1) / (float)div;
+            float x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3;
+            PanoFacePoint(c, u0, v0, x0, y0, z0);
+            PanoFacePoint(c, u1, v0, x1, y1, z1);
+            PanoFacePoint(c, u1, v1, x2, y2, z2);
+            PanoFacePoint(c, u0, v1, x3, y3, z3);
+            DrawPanoQuad(u0, v0, x0, y0, z0,
+                         u1, v0, x1, y1, z1,
+                         u1, v1, x2, y2, z2,
+                         u0, v1, x3, y3, z3);
+        }
+    }
+}
+
+static void DrawMenuPanoramaCube(float panoramaYaw, RenderManager* mRender)
+{
+    // Square frustum (aspect 1) so a unit cube's 90° faces cover H and V the same way.
+    sceGuDisable(GU_FOG);
+    sceGuDisable(GU_CLIP_PLANES);
+    sceGuDisable(GU_TEXTURE_2D);
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDepthMask(1);
+    sceGuDisable(GU_BLEND);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuDisable(GU_LIGHTING);
+    sceGuDisable(GU_CULL_FACE);
+    sceGuShadeModel(GU_SMOOTH);
+    sceGuColor(GU_COLOR(0.54f, 0.67f, 1.0f, 1.0f));
+    {
+        struct FillVert { float x, y, z; };
+        FillVert* q = (FillVert*)sceGuGetMemory(6 * sizeof(FillVert));
+        q[0].x = 0;   q[0].y = 0;   q[0].z = 0;
+        q[1].x = 480; q[1].y = 0;   q[1].z = 0;
+        q[2].x = 480; q[2].y = 272; q[2].z = 0;
+        q[3].x = 0;   q[3].y = 0;   q[3].z = 0;
+        q[4].x = 480; q[4].y = 272; q[4].z = 0;
+        q[5].x = 0;   q[5].y = 272; q[5].z = 0;
+        sceGuDrawArray(GU_TRIANGLES, GU_VERTEX_32BITF | GU_TRANSFORM_3D, 6, 0, q);
+    }
+
+    sceGuEnable(GU_TEXTURE_2D);
+    sceGuColor(0xFFFFFFFF);
+    TextureManager::Instance()->InvalidateCurrentTexture();
+    sceGuTexScale(1.0f, 1.0f);
+    sceGuTexOffset(0.0f, 0.0f);
+
+    sceGumMatrixMode(GU_PROJECTION);
+    sceGumLoadIdentity();
+    sceGumPerspective(85.0f, 1.0f, 0.05f, 10.0f);
+    sceGumMatrixMode(GU_VIEW);
+    sceGumLoadIdentity();
+    sceGumMatrixMode(GU_MODEL);
+    sceGumLoadIdentity();
+    sceGumRotateX(-0.28f);
+    sceGumRotateY(panoramaYaw);
+    sceGumUpdateMatrix();
+
+    // Slight oversize so neighbouring faces overlap at edges (depth test is off).
+    const float kS = 1.05f;
+    static const float kFaces[6][12] = {
+        { -kS,  kS, -kS,    kS,  kS, -kS,    kS, -kS, -kS,   -kS, -kS, -kS },
+        {  kS,  kS, -kS,    kS,  kS,  kS,    kS, -kS,  kS,    kS, -kS, -kS },
+        {  kS,  kS,  kS,   -kS,  kS,  kS,   -kS, -kS,  kS,    kS, -kS,  kS },
+        { -kS,  kS,  kS,   -kS,  kS, -kS,   -kS, -kS, -kS,   -kS, -kS,  kS },
+        { -kS,  kS,  kS,    kS,  kS,  kS,    kS,  kS, -kS,   -kS,  kS, -kS },
+        { -kS, -kS, -kS,    kS, -kS, -kS,    kS, -kS,  kS,   -kS, -kS,  kS },
+    };
+
+    for(int i = 0; i < 6; i++)
+    {
+        const int tex = TextureHelper::Instance()->GetPanoramaFace(i);
+        if(tex < 0 || !TextureManager::Instance()->TextureDataLoaded(tex))
+            continue;
+        TextureManager::Instance()->InvalidateCurrentTexture();
+        TextureManager::Instance()->SetTexture(tex, GU_LINEAR, GU_LINEAR);
+        sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+        sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
+        sceGuTexFilter(GU_LINEAR, GU_LINEAR);
+        DrawPanoFaceGrid(kFaces[i], 4);
+    }
+
+    sceGuDepthMask(0);
+    sceGuEnable(GU_DEPTH_TEST);
+    sceGuEnable(GU_BLEND);
+    sceGuEnable(GU_CULL_FACE);
+    mRender->SetOrtho(0, 0, 0, 0, 0, 0);
+    TextureManager::Instance()->InvalidateCurrentTexture();
+    sceGuColor(GU_COLOR(1, 1, 1, 1));
+}
+
+static void DrawMenuPanorama(Sprite* backSprite, Sprite* logoSprite, float& panoramaYaw, RenderManager* mRender)
+{
+    MenuChrome::DrawPanorama(backSprite, panoramaYaw, mRender);
+
+    int logo = TextureHelper::Instance()->GetTexture(TextureHelper::lameCraft);
+    if(TextureManager::Instance()->TextureDataLoaded(logo))
+        logoSprite->Draw();
+
+    // The two numbers this title depends on, printed whenever they change. A screenshot cannot tell
+    // "the logo is drawn" from "a different texture is drawn where the logo goes", and after a pack
+    // switch that is the whole question.
+    {
+        static int lastLogo = -99, lastCraft = -99;
+        if(logo != lastLogo || lastCraft != (int)TextureHelper::lameCraft)
+        {
+            lastLogo = logo;
+            lastCraft = (int)TextureHelper::lameCraft;
+            MC_DEBUG_LOG("title logo: lameCraft=%d (%s), loaded=%d, sprite holds %d (%s), %d name(s) registered",
+                         logo, TextureManager::Instance()->NameAt(logo).c_str(),
+                         (int)TextureManager::Instance()->TextureDataLoaded(logo),
+                         logoSprite != NULL ? logoSprite->GetImageNumber() : -1,
+                         logoSprite != NULL
+                             ? TextureManager::Instance()->NameAt(logoSprite->GetImageNumber()).c_str()
+                             : "<none>",
+                         TextureManager::Instance()->GetLoadedTextureCount());
+        }
+    }
+}
+
 /*
  * The changelog on the News & Converter screen.
  *
@@ -48,13 +270,21 @@ using namespace Aurora;
  */
 static const char* kNewsLines[] =
 {
-	"-Fixed Redstone Dust",
-	"-Fixed Redstone Blocks",
-	"-Fixed Redstone Torches",
-	"-Fixed Repeaters",
-	"-Fixed Sticky Pistons",
-	"-Fixed Bow Hitboxes",
-	"-Fixed Spider Head",
+	"Villages and iron golems",
+	"Import your own texture packs",
+	"New menus and Creative tabs",
+	"Select opens Creative search",
+	"Equip armor in Creative",
+	"Compact keyboard for chat,",
+	"world names and seeds",
+	"Improved camera and swings",
+	"Smoother hotbar switching",
+	"Fixed held items and armor",
+	"Fixed mirrored block icons",
+	"Improved piston movement",
+	"Fixed broken repeater loops",
+	"More Survival recipes",
+	"Nether quartz and stairs",
 };
 static const int kNewsLineCount = (int)(sizeof(kNewsLines) / sizeof(kNewsLines[0]));
 
@@ -93,6 +323,28 @@ static void LogNewsState(int focus, int scroll, int button)
 {
 	Aurora::Utils::Logger::Instance()->LogMessage("news: focus=%d (0=buttons 1=box 2=scrolling) scroll=%d button=%d\n",
 		focus, scroll, button);
+}
+
+short StateMenu::sPendingMenuState = -1;
+bool StateMenu::sReturnToOptions = false;
+
+void StateMenu::SetPendingMenuState(short state)
+{
+    sPendingMenuState = state;
+    sReturnToOptions = true;
+}
+
+void StateMenu::ReturnFromHelpSubpage(StateManager* sManager)
+{
+    menuState = 0;
+    selectPos = 2; // Help & Options on the title list
+    if(sReturnToOptions)
+    {
+        sReturnToOptions = false;
+        StateOptions* stateOptions = new StateOptions();
+        stateOptions->Init();
+        sManager->PushState(stateOptions);
+    }
 }
 
 StateMenu::StateMenu()
@@ -169,14 +421,10 @@ void StateMenu::Init()
     logoSprite->Scale(1.5f,1.5f);
     logoSprite->SetPosition(240,50);
 
-    backgroundSprite = new Sprite(TextureHelper::Instance()->GetTexture(TextureHelper::background));
-    backgroundSprite->Scale(1.4f,1.4f);
-    backgroundSprite->SetPosition(240,136);
-
-    bx = 240;
-    by = 136;
-    directionx = rand() % 2;
-    directiony = rand() % 2;
+    // Flat background sprite kept only so Enter/Exit still allocate/free symmetrically; the menu
+    // draws the cubemap (or dirt) instead.
+    backgroundSprite = new Sprite(TextureHelper::Instance()->GetTexture(TextureHelper::Dirt),0,0,32,32);
+    panoramaYaw = MenuChrome::PanoramaYaw();
 
     rectFilledSprite = new Sprite(TextureHelper::Instance()->GetTexture(TextureHelper::Rectangles),0,0,230,37);
     rectFilledSprite->SetPosition(240,150);
@@ -233,6 +481,28 @@ void StateMenu::Init()
     blackBackground->SetPosition(240,116);
     blackBackground->Scale(60,22);
 
+    achievementBgSprite = NULL;
+    achievementIconSprite = NULL;
+    {
+        int achBg = TextureHelper::Instance()->GetTexture(TextureHelper::AchievementBg);
+        if(achBg >= 0)
+        {
+            // Upper window of the LCE achievement sheet; scaled to sit under the list.
+            achievementBgSprite = new Sprite(achBg, 0, 0, 256, 202);
+            achievementBgSprite->SetPosition(240, 118);
+            // ~294x192 — fills the list area without covering the whole screen.
+            achievementBgSprite->Scale(1.15f, 0.95f);
+        }
+        int achIcons = TextureHelper::Instance()->GetTexture(TextureHelper::AchievementIcons);
+        if(achIcons >= 0)
+        {
+            // Unused by the list, which draws cells straight off the sheet; kept in step with
+            // make-achievement-icons.py's 32px cell so it cannot mislead a later change.
+            achievementIconSprite = new Sprite(achIcons, 0, 0, 32, 32);
+            achievementIconSprite->Scale(1.0f, 1.0f);
+        }
+    }
+
     // The changelog's d-pad hints. Two 16x16 cells of title/dpad.png: up at (0,0), down at (16,0).
     // Native scale, because a hint at 2x would shout louder than the changelog it is annotating.
     //
@@ -255,6 +525,8 @@ void StateMenu::Init()
     }
 
     selectPos = 0;
+    achievementPos = 0;
+    achievementScroll = 0;
 
     //load save info
     BootTrace::Stage("StateMenu::Init reading Save/ and texture packs");
@@ -352,6 +624,8 @@ void StateMenu::CleanUp()
 
     delete backgroundSprite;
     delete blackBackground;
+    delete achievementBgSprite;
+    delete achievementIconSprite;
     delete dpadUpSprite;
     delete dpadDownSprite;
 	/*delete screen1Sprite;
@@ -370,18 +644,85 @@ void StateMenu::Resume()
     // A world was Pushed over this state and freed the title-screen art while it ran; this is the
     // point where it comes back. Resume (not Init) because the menu is paused, never destroyed, so
     // its sprites and their cached texture numbers are the ones built at boot.
+    Aurora::Utils::Logger::Instance()->LogMessage(
+        "menu resume before reload: totalFreeKB=%u maxFreeKB=%u\n",
+        (unsigned)(sceKernelTotalFreeMemSize() / 1024),
+        (unsigned)(sceKernelMaxFreeMemSize() / 1024));
     TextureHelper::Instance()->EnsureMenuTextures();
+    Aurora::Utils::Logger::Instance()->LogMessage(
+        "menu resume after reload: totalFreeKB=%u maxFreeKB=%u\n",
+        (unsigned)(sceKernelTotalFreeMemSize() / 1024),
+        (unsigned)(sceKernelMaxFreeMemSize() / 1024));
+    TextureManager::Instance()->InvalidateCurrentTexture();
+    sceGuTexScale(1.0f, 1.0f);
+    sceGuTexOffset(0.0f, 0.0f);
 
+    if(sPendingMenuState >= 0)
+    {
+        menuState = sPendingMenuState;
+        sPendingMenuState = -1;
+        if(menuState == 3)
+        {
+            aboutPos = 0;
+            aboutFocus = 0;
+            newsScroll = 0;
+        }
+        else if(menuState == 6)
+        {
+            converterPos = 0;
+            schematicExists = fileExists("Converter/world.schematic");
+            ScanSaveFiles("Save/");
+        }
+        else if(menuState == 4)
+        {
+            achievementPos = 0;
+            achievementScroll = 0;
+            Achievements::Load();
+        }
+    }
+    else
+{
     menuState = 0;
+    }
     loadSelectPos = 0;
     loadSavePos = 0;
     mRender->SetOrtho(0,0,0,0,0,0);
+}
+
+void StateMenu::FinishTextField()
+{
+    if(field==WorldName)
+    {
+        newWorldName=keyboard.text;
+        newWorldNamestr=newWorldName;
+    }
+    else if(field==WorldSeed)
+    {
+        newWorldSeed=keyboard.text;
+        seed_1=newWorldSeed.empty() ? 0 : hash(newWorldSeed.c_str(),0);
+    }
+    else if((unsigned)loadSavePos<saveFilesList.size() && !keyboard.text.empty())
+    {
+        // Preserve the version, game mode, lock flag and any trailing data.
+        char name[50]={0};
+        strncpy(name,keyboard.text.c_str(),sizeof(name)-1);
+        FILE* file=fopen(SaveIoPath(saveFilesList[loadSavePos].fileName),"r+b");
+        if(!file) return;
+        const long offset=sizeof(int)+sizeof(char)+sizeof(bool);
+        bool written=fseek(file,offset,SEEK_SET)==0 && fwrite(name,1,sizeof(name),file)==sizeof(name);
+        if(fclose(file)==0 && written) ScanSaveFiles("Save/");
+    }
 }
 
 void StateMenu::HandleEvents(StateManager* sManager)
 {	
     //update input
     mSystemMgr->InputUpdate();
+    if(keyboard.active)
+    {
+        if(keyboard.poll(mSystemMgr)==CompactKeyboard::Accepted) FinishTextField();
+        return;
+    }
 
     switch(menuState)
     {
@@ -425,7 +766,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 loadSavePos = 0;
                 loadSaveStart = 0;
                 loadSaveEnd = saveFilesList.size();
-                loadSaveMax = 4;
+                loadSaveMax = kWorldListRows;
                 if(loadSaveMax > loadSaveEnd)
                 loadSaveMax = loadSaveEnd;
 
@@ -450,7 +791,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 loadSavePos = 0;
                 loadSaveStart = 0;
                 loadSaveEnd = saveFilesList.size();
-                loadSaveMax = 4;
+                loadSaveMax = kWorldListRows;
                 if(loadSaveMax > loadSaveEnd)
                 loadSaveMax = loadSaveEnd;
 
@@ -538,7 +879,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 loadSavePos = 0;
                 loadSaveStart = 0;
                 loadSaveEnd = saveFilesList.size();
-                loadSaveMax = 4;
+                loadSaveMax = kWorldListRows;
                 if(loadSaveMax > loadSaveEnd)
                 loadSaveMax = loadSaveEnd;
 
@@ -554,34 +895,23 @@ void StateMenu::HandleEvents(StateManager* sManager)
             }
             if(selectPos == 1)
             {
-                //options
+                //achievements
+                achievementPos = 0;
+                achievementScroll = 0;
+                Achievements::Load();
+                menuState = 4;
+            }
+            if(selectPos == 2)
+            {
+                //help & options
                 StateOptions *stateOptions = new StateOptions();
                 stateOptions->Init();
                 sManager->PushState(stateOptions);
             }
-            if(selectPos == 2)
-            {
-                //about
-                menuState = 3;
-                aboutPos = 1;
-                aboutFocus = 0;
-                newsScroll = 0;
-            }
             if(selectPos == 3)
             {
                 //textures
-                tpCurrent = 0;
-                tpMax = 0;
-                tpEnd = 0;
-                tpStart = 0;
-                tpPos = 0;
-                tpSelectPos = 0;
-
-                menuState = 11;
-                tpSelectPos = 0;
-                tpEnd = texturePackList.size();
-                tpMax = 3;
-                ScanTexturePacks("Assets/Textures/");
+                OpenTexturePacks();
             }
             if(selectPos == 4)
             {
@@ -678,7 +1008,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 loadSavePos = 0;
                 loadSaveStart = 0;
                 loadSaveEnd = saveFilesList.size();
-                loadSaveMax = 4;
+                loadSaveMax = kWorldListRows;
                 if(loadSaveMax > loadSaveEnd)
                 loadSaveMax = loadSaveEnd;
 
@@ -694,34 +1024,23 @@ void StateMenu::HandleEvents(StateManager* sManager)
             }
             if(selectPos == 1)
             {
-                //options
+                //achievements
+                achievementPos = 0;
+                achievementScroll = 0;
+                Achievements::Load();
+                menuState = 4;
+            }
+            if(selectPos == 2)
+            {
+                //help & options
                 StateOptions *stateOptions = new StateOptions();
                 stateOptions->Init();
                 sManager->PushState(stateOptions);
             }
-            if(selectPos == 2)
-            {
-                //about
-                menuState = 3;
-                aboutPos = 1;
-                aboutFocus = 0;
-                newsScroll = 0;
-            }
             if(selectPos == 3)
             {
                 //textures
-                tpCurrent = 0;
-                tpMax = 0;
-                tpEnd = 0;
-                tpStart = 0;
-                tpPos = 0;
-                tpSelectPos = 0;
-
-                menuState = 11;
-                tpSelectPos = 0;
-                tpEnd = texturePackList.size();
-                tpMax = 3;
-                ScanTexturePacks("Assets/Textures/");
+                OpenTexturePacks();
             }
             if(selectPos == 4)
             {
@@ -745,78 +1064,123 @@ void StateMenu::HandleEvents(StateManager* sManager)
         }
     }
     break;
+    case 4://achievements
+    {
+        const int count = Achievements::EntryCount();
+        const int visible = 5;
+
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
+            {
+            achievementPos--;
+            if(achievementPos < 0)
+                achievementPos = count - 1;
+            if(achievementPos >= achievementScroll + visible)
+                achievementScroll = achievementPos - visible + 1;
+            if(achievementPos < achievementScroll)
+                achievementScroll = achievementPos;
+                mSoundMgr->PlayMenuSound();
+            }
+
+            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
+            {
+            achievementPos++;
+            if(achievementPos >= count)
+            {
+                achievementPos = 0;
+                achievementScroll = 0;
+            }
+            else if(achievementPos >= achievementScroll + visible)
+            {
+                achievementScroll = achievementPos - visible + 1;
+            }
+                mSoundMgr->PlayMenuSound();
+            }
+
+        // One clamp for both directions, so the list can never scroll past its last page
+        // (which used to leave the focused row drawn below the window) nor above its first.
+        const int maxAchievementScroll = (count > visible) ? count - visible : 0;
+        if(achievementScroll > maxAchievementScroll)
+            achievementScroll = maxAchievementScroll;
+        if(achievementScroll < 0)
+            achievementScroll = 0;
+
+        if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
+        {
+            menuState = 0;
+            selectPos = 1;
+            }
+
+            if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
+            {
+            menuState = 0;
+            selectPos = 1;
+            mSoundMgr->PlayMenuSound2();
+        }
+    }
+    break;
     case 13://skins
     {
         const int columns = 4;
         const int rows = 3;
         int count = (int)skinList.size();
 
+        // The preview is no longer a focus stop. It used to be skinFocus == 1, reachable only by
+        // pressing Right off the last tile of a row, and it swallowed the D-pad -- so "Right at
+        // the end of a row" silently stopped moving the cursor and nothing on screen said why.
+        // The figure now turns from any state instead: analog nub plus the shoulder buttons.
+        float stickX = 0.0f;
+        float stickY = 0.0f;
+        mSystemMgr->GetAnalogDeadzone(0.25f, stickX, stickY);
+        skinSpin += stickX * 0.08f;
+        if(mSystemMgr->KeyHold(PSP_CTRL_LTRIGGER))
+            skinSpin -= 0.06f;
+        if(mSystemMgr->KeyHold(PSP_CTRL_RTRIGGER))
+            skinSpin += 0.06f;
+        while(skinSpin > 2.0f * PI)
+            skinSpin -= 2.0f * PI;
+        while(skinSpin < 0.0f)
+            skinSpin += 2.0f * PI;
+
+        // Equip whatever the grid cursor is on. Shared by Cross on a tile and the Equip button,
+        // so the two can never disagree about what "the selected skin" means.
+        auto equipSelected = [&]()
+        {
+            if(skinPos < 0 || skinPos >= count)
+                return;
+            const std::string& picked = skinList[skinPos];
+            const char* file = (picked == "Steve") ? "Steve" : picked.c_str();
+            if(TextureHelper::Instance()->SetPlayerSkin(file))
+                skinMessage = "";
+            else
+                skinMessage = "Not a 64x32 or 64x64 skin";
+        };
+
         if(skinFocus == 1)
         {
-            // The preview: left and right (pad or stick) turn the figure, Cross equips, Circle
-            // hands the pad back to the grid.
-            float stickX = 0.0f;
-            float stickY = 0.0f;
-            mSystemMgr->GetAnalogDeadzone(0.25f, stickX, stickY);
-            if(mSystemMgr->KeyHold(PSP_CTRL_LEFT))
-                skinSpin -= 0.06f;
-            if(mSystemMgr->KeyHold(PSP_CTRL_RIGHT))
-                skinSpin += 0.06f;
-            skinSpin += stickX * 0.08f;
-            if(skinSpin > 2.0f * PI)
-                skinSpin -= 2.0f * PI;
-            if(skinSpin < 0.0f)
-                skinSpin += 2.0f * PI;
-
-            if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
+            // Footer row: Left/Right choose between Equip and Import, Cross runs the one that is
+            // lit, Up/Down go back to the grid. skinTab is which button, not which side tab any
+            // more -- that is why Cross on "Import" used to equip nothing and import nothing.
+            if(mSystemMgr->KeyPressed(PSP_CTRL_LEFT) || mSystemMgr->KeyPressed(PSP_CTRL_RIGHT))
             {
-                skinFocus = 0;
+                skinTab = (skinTab == 0) ? 1 : 0;
                 mSoundMgr->PlayMenuSound();
             }
-            else if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
-            {
-                mSoundMgr->PlayMenuSound2();
-                if(skinPos >= 0 && skinPos < count)
-                {
-                    const std::string& picked = skinList[skinPos];
-                    const char* file = (picked == "Steve") ? "Steve" : picked.c_str();
-                    if(TextureHelper::Instance()->SetPlayerSkin(file))
-                        skinMessage = "";
-                    else
-                        skinMessage = "Not a 64x32 or 64x64 skin";
-                }
-            }
-        }
-        else if(skinFocus == 2)
-        {
-            // The side tabs: the skin library and the memory stick import.
-            if(mSystemMgr->KeyPressed(PSP_CTRL_UP) && skinTab > 0)
-            {
-                skinTab--;
-                mSoundMgr->PlayMenuSound();
-            }
-            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN) && skinTab < 1)
-            {
-                skinTab++;
-                mSoundMgr->PlayMenuSound();
-            }
-            if(mSystemMgr->KeyPressed(PSP_CTRL_RIGHT))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP) || mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
             {
                 skinFocus = 0;
                 mSoundMgr->PlayMenuSound();
             }
             if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
             {
-                mSoundMgr->PlayMenuSound2();
                 if(skinTab == 1)
                 {
-                    skinTab = 0;
-                    skinFocus = 0;
+                    mSoundMgr->PlayMenuSound2();
                     OpenSkinImport();
                 }
-                else
+                else if(count > 0)
                 {
-                    skinFocus = 0;
+                    mSoundMgr->PlayMenuSound2();
+                    equipSelected();
                 }
             }
             else if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
@@ -827,37 +1191,44 @@ void StateMenu::HandleEvents(StateManager* sManager)
         }
         else
         {
-            int col = skinPos % columns;
+            // Grid: the cursor stays in the grid and is clamped at every edge, so a direction
+            // always does the same thing. Down from the last row is the one move that leaves,
+            // and it lands on the footer button nearest the cursor's own half of the column.
+            int col = (count > 0) ? (skinPos % columns) : 0;
             if(mSystemMgr->KeyPressed(PSP_CTRL_LEFT))
             {
                 if(col > 0)
                     skinPos--;
-                else
-                {
-                    skinFocus = 2;
-                    skinTab = 0;
-                }
                 mSoundMgr->PlayMenuSound();
             }
             if(mSystemMgr->KeyPressed(PSP_CTRL_RIGHT))
             {
                 if(col + 1 < columns && skinPos + 1 < count)
                     skinPos++;
-                else
-                    skinFocus = 1;
                 mSoundMgr->PlayMenuSound();
             }
-            if(mSystemMgr->KeyPressed(PSP_CTRL_UP) && skinPos - columns >= 0)
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
             {
-                skinPos -= columns;
-                mSoundMgr->PlayMenuSound();
+                if(skinPos - columns >= 0)
+                {
+                    skinPos -= columns;
+                    mSoundMgr->PlayMenuSound();
+                }
             }
             if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
             {
+                // A short final row has no tile directly below, so step to the nearest one that
+                // exists rather than to the last skin in the list (which used to teleport the
+                // cursor across the grid).
                 if(skinPos + columns < count)
                     skinPos += columns;
                 else if(skinPos / columns < (count - 1) / columns)
                     skinPos = count - 1;
+        else
+        {
+                    skinFocus = 1;
+                    skinTab = (col >= columns / 2) ? 1 : 0;
+                }
                 mSoundMgr->PlayMenuSound();
             }
             if(mSystemMgr->KeyPressed(PSP_CTRL_SQUARE))
@@ -866,52 +1237,63 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 mSoundMgr->PlayMenuSound();
             }
             if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
-            {
-                skinFocus = 1;
-                mSoundMgr->PlayMenuSound2();
-            }
+				{
+					mSoundMgr->PlayMenuSound2();
+                equipSelected();
+				}
             else if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
-            {
+				{
                 menuState = skinReturnState;
                 mSoundMgr->PlayMenuSound();
-            }
+				}
         }
 
-        int row = skinPos / columns;
+        if(count > 0)
+				{
+            if(skinPos < 0)
+                skinPos = 0;
+            if(skinPos >= count)
+                skinPos = count - 1;
+				}
+        int row = (count > 0) ? (skinPos / columns) : 0;
         if(row < skinStart)
             skinStart = row;
         if(row >= skinStart + rows)
             skinStart = row - rows + 1;
-    }
+			}
     break;
     case 14://import a skin from the memory stick
     {
         int count = (int)skinBrowseNames.size();
-        if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
-        {
-            if(skinBrowsePos > 0)
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
             {
+            if(skinBrowsePos > 0)
+                {
                 skinBrowsePos--;
                 if(skinBrowsePos < skinBrowseStart)
                     skinBrowseStart = skinBrowsePos;
-                mSoundMgr->PlayMenuSound();
-            }
+                    mSoundMgr->PlayMenuSound();
+                }
         }
         if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
         {
             if(skinBrowsePos + 1 < count)
             {
                 skinBrowsePos++;
-                if(skinBrowsePos >= skinBrowseStart + 6)
-                    skinBrowseStart = skinBrowsePos - 5;
-                mSoundMgr->PlayMenuSound();
+                if(skinBrowsePos >= skinBrowseStart + 5)
+                    skinBrowseStart = skinBrowsePos - 4;
+                    mSoundMgr->PlayMenuSound();
+                }
             }
-        }
         if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
         {
             if(skinBrowsePath == "ms0:/" || skinBrowsePath == "ef0:/")
             {
+                // Back to the grid, not to whichever footer button opened the import, so the
+                // cursor is where the D-pad expects it.
                 menuState = 13;
+                skinFocus = 0;
+                skinTab = 0;
             }
             else
             {
@@ -936,7 +1318,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     skinBrowsePath += skinBrowseNames[skinBrowsePos];
                     skinBrowsePath += "/";
                     ScanSkinImport();
-                    mSoundMgr->PlayMenuSound();
+                        mSoundMgr->PlayMenuSound();
                 }
                 else
                 {
@@ -946,12 +1328,80 @@ void StateMenu::HandleEvents(StateManager* sManager)
             }
         }
     }
+                        break;
+    case 15://import a texture pack from the memory stick
+    {
+        int count = (int)skinBrowseNames.size();
+        if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
+        {
+            if(skinBrowsePos > 0)
+            {
+                skinBrowsePos--;
+                if(skinBrowsePos < skinBrowseStart)
+                    skinBrowseStart = skinBrowsePos;
+                        mSoundMgr->PlayMenuSound();
+                    }
+                }
+        if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
+            {
+            if(skinBrowsePos + 1 < count)
+                {
+                skinBrowsePos++;
+                if(skinBrowsePos >= skinBrowseStart + 5)
+                    skinBrowseStart = skinBrowsePos - 4;
+                    mSoundMgr->PlayMenuSound();
+            }
+        }
+        if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
+        {
+            if(skinBrowsePath == "ms0:/" || skinBrowsePath == "ef0:/")
+            {
+                // Back to the pack list with Import still lit, where the player came from.
+                menuState = 11;
+                tpSelectPos = 1;
+            }
+            else
+            {
+                std::string path = skinBrowsePath;
+                if(path.size() > 1 && path[path.size() - 1] == '/')
+                    path.erase(path.size() - 1);
+                size_t slash = path.find_last_of('/');
+                if(slash == std::string::npos || slash < 4)
+                    skinBrowsePath = "ms0:/";
+                else
+                    skinBrowsePath = path.substr(0, slash + 1);
+                skinMessage.clear();
+                ScanPackImport();
+            }
+            mSoundMgr->PlayMenuSound();
+        }
+        if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
+        {
+            if(skinBrowsePos >= 0 && skinBrowsePos < count)
+            {
+                if(skinBrowseDir[skinBrowsePos] == 2)
+                {
+                    // A folder with terrain.png in it is a pack: Cross installs it.
+                    mSoundMgr->PlayMenuSound2();
+                    ImportHighlightedPack();
+                }
+                else
+                {
+                    skinBrowsePath += skinBrowseNames[skinBrowsePos];
+                    skinBrowsePath += "/";
+                    skinMessage.clear();
+                    ScanPackImport();
+                    mSoundMgr->PlayMenuSound();
+                }
+            }
+        }
+    }
     break;
     case 1: //select world
     {
         if(saveSubmenu)
         {
-            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP) || mSystemMgr->KeyPressed(PSP_CTRL_LEFT))
             {
                 saveSubMenuSelect--;
                 if(saveSubMenuSelect < 1)
@@ -960,13 +1410,20 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 mSoundMgr->PlayMenuSound();
             }
 
-            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN) || mSystemMgr->KeyPressed(PSP_CTRL_RIGHT))
             {
                 saveSubMenuSelect++;
                 if(saveSubMenuSelect > 2)
                     saveSubMenuSelect = 1;
 
                 mSoundMgr->PlayMenuSound();
+            }
+
+            if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
+            {
+                saveSubmenu = false;
+                saveSubMenuSelect = 2;
+                mSoundMgr->PlayMenuSound3();
             }
 
             if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
@@ -979,19 +1436,21 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         if(saveFilesList[loadSavePos].compression)
                         {
                             //remove normal file
-                            remove(saveFilesList[loadSavePos].fileName.c_str());
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName));
 
                             //remove the streamed chunk folder Save/worldN.lmsd
                             CraftWorld::RemoveChunkDir(saveFilesList[loadSavePos].fileName);
 
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName + "t"));
+
                             //remove compressed one
                             saveFilesList[loadSavePos].fileName += "c";
-                            remove(saveFilesList[loadSavePos].fileName.c_str());
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName));
 
                         }
                         else
                         {
-                            remove(saveFilesList[loadSavePos].fileName.c_str());
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName));
                         }
 
                         ScanSaveFiles("Save/");
@@ -999,21 +1458,15 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         loadSavePos = 0;
                         loadSaveStart = 0;
                         loadSaveEnd = saveFilesList.size();
-                        loadSaveMax = 4;
+                        loadSaveMax = kWorldListRows;
                         if(loadSaveMax > loadSaveEnd)
                             loadSaveMax = loadSaveEnd;
 
                         saveSubmenu = false;
                         saveSubMenuSelect = 2;
 
-                        if(saveFilesList.empty() == false)
-                        {
-                            loadSelectPos = 0;
-                        }
-                        else
-                        {
-                            loadSelectPos = 2;
-                        }
+                        // Focus lands on the first world, or on "Create New World" when none are left.
+                        loadSelectPos = saveFilesList.empty() ? 3 : 0;
                     }
                 }
                 if(saveSubMenuSelect == 2)//return
@@ -1022,172 +1475,60 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     saveSubmenu = false;
                 }
             }
-        }
-        else
-        {
-			if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
-			{
-				if(selectPos == 0)
-				{
-					mSoundMgr->PlayMenuSound2();
-				}
-				if(selectPos == 1)
-				{
-					mSoundMgr->PlayMenuSound2();
-				}
-				if(selectPos == 2)
-				{
-					mSoundMgr->PlayMenuSound2();
-				}
-				if(selectPos == 3)
-				{
-					mSoundMgr->PlayMenuSound2();
-				}
-			}
-            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
-            {
-                if(loadSelectPos == 1 || loadSelectPos == 2)
-                {
-                    loadSelectPos = 0;
-                    mSoundMgr->PlayMenuSound();
-                }
-                if(loadSelectPos == 4)
-                {
-                    loadSelectPos = 3;
-                    mSoundMgr->PlayMenuSound();
-                }
-            }
-
-            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
-            {
-                if(loadSelectPos == 0 || loadSelectPos == 3)
-                {
-                    loadSelectPos++;
-                    mSoundMgr->PlayMenuSound();
-                }
-            }
-
-            if(mSystemMgr->KeyPressed(PSP_CTRL_LEFT))
-            {
-                if(saveFilesList.empty() == false)
-                {
-                    switch(loadSelectPos)
-                    {
-                        case 2:
-                        loadSelectPos = 1;
-                        mSoundMgr->PlayMenuSound();
-                        break;
-                        case 3:
-                        loadSelectPos = 0;
-                        mSoundMgr->PlayMenuSound();
-                        break;
-                        case 4:
-                        loadSelectPos = 2;
-                        mSoundMgr->PlayMenuSound();
-                        break;
                     }
-                }
-            }
+                    else
+                    {
+            // One list. Row 0 is "Create New World", rows 1.. are the saves, so there is no longer a
+            // second set of buttons to hop to: Up/Down walk the list, L/R page it, and the actions
+            // are Cross (open the row), Square (rename), Triangle (delete) and Circle (back), shown
+            // in the legend under the list. The old page had five buttons, a world picker that only
+            // went forward (L), and a Multiplayer shortcut on R that went to a screen that does not
+            // work yet.
+            const int worldCount = (int)saveFilesList.size();
+            const int rowCount = worldCount + 1;
+            const int visibleRows = 4;
+            int row = (loadSelectPos == 3 || worldCount == 0) ? 0 : loadSavePos + 1;
+            if(row > worldCount)
+                row = worldCount;
 
-            if(mSystemMgr->KeyPressed(PSP_CTRL_RIGHT))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP) && row > 0)
             {
-                switch(loadSelectPos)
-                {
-                    case 0:
-                    loadSelectPos = 3;
-                    mSoundMgr->PlayMenuSound();
-                    break;
-                    case 1:
-                    loadSelectPos = 2;
-                    mSoundMgr->PlayMenuSound();
-                    break;
-                    case 2:
-                    loadSelectPos = 4;
-                    mSoundMgr->PlayMenuSound();
-                    break;
-                }
+                row--;
+                mSoundMgr->PlayMenuSound();
             }
-
-            if(mSystemMgr->KeyPressed(PSP_CTRL_LTRIGGER))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN) && row < worldCount)
             {
-                if(saveFilesList.empty() == false)
-                {
-                    loadSavePos++;
-                    if(loadSavePos == loadSaveMax)
-                    {
-                        loadSaveStart++;
-                        loadSaveMax++;
-                        if(loadSaveMax > loadSaveEnd)
-                        {
-                            loadSaveStart = loadSaveEnd - 4;
-                            if(loadSaveStart < 0)
-                                loadSaveStart = 0;
-                            loadSaveMax = loadSaveEnd;
-                        }
-                    }
-                    if(loadSavePos >= saveFilesList.size())
-                    {
-                        loadSavePos = 0;
-                        loadSaveStart = 0;
-                        loadSaveMax = 4;
-                        if(loadSaveMax > loadSaveEnd)
-                            loadSaveMax = loadSaveEnd;
-                    }
-				}
+                row++;
+                mSoundMgr->PlayMenuSound();
             }
-
-            if(mSystemMgr->KeyPressed(PSP_CTRL_RTRIGGER))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_LTRIGGER) && row > 0)
             {
-                /*if(saveFilesList.empty() == false)
-                {
-                    loadSavePos++;
-                    if(loadSavePos == loadSaveMax)
-                    {
-                        loadSaveStart++;
-                        loadSaveMax++;
-                        if(loadSaveMax > loadSaveEnd)
-                        {
-                            loadSaveStart = loadSaveEnd - 4;
-                            if(loadSaveStart < 0)
-                                loadSaveStart = 0;
-                            loadSaveMax = loadSaveEnd;
-                        }
-                    }
-                    if(loadSavePos >= saveFilesList.size())
-                    {
-                        loadSavePos = 0;
-                        loadSaveStart = 0;
-                        loadSaveMax = 4;
-                        if(loadSaveMax > loadSaveEnd)
-                            loadSaveMax = loadSaveEnd;
-                    }
-                }*/
-				menuState = -2;
-				mSoundMgr->PlayMenuSound3();
-				//checking for new update
-                NetworkManager::Instance()->Init();
-                // The stack first, then a connection to an access point through the system's own
-                // dialog. Both branches here used to be reported backwards -- the success path printed
-                // "Failed to connect to network" and the failure path printed "Connected to Network" --
-                // which is worth naming, because it is exactly the kind of bug that gets a working
-                // feature reported as broken and a broken one reported as working.
-                if(!NetworkManager::Instance()->InitializeConnection())
-                {
-                    SystemManager::Instance()->ShowMessage("Could not start networking.");
-                }
-                else if(SystemManager::Instance()->ShowNetworkDialog())
-                {
-                    SystemManager::Instance()->ShowMessage("Connected to Network.");
-                }
-                else
-                {
-                    SystemManager::Instance()->ShowMessage("You must connect to an access point.");
-                }
-
-                // Deliberately left connected rather than torn down. The updater shares this stack and
-                // will not tear down what it did not bring up (see Update::NetShutdown), so a player
-                // who connects here is not asked to connect a second time in the update screen.
+                row -= visibleRows;
+                if(row < 0)
+                    row = 0;
+                mSoundMgr->PlayMenuSound();
             }
+            if(mSystemMgr->KeyPressed(PSP_CTRL_RTRIGGER) && row < worldCount)
+            {
+                row += visibleRows;
+                if(row > worldCount)
+                    row = worldCount;
+                mSoundMgr->PlayMenuSound();
+            }
+
+            loadSelectPos = (row == 0) ? 3 : 0;
+            if(row > 0)
+                loadSavePos = row - 1;
+
+            // The window follows the cursor and never shows empty rows below the last one.
+            if(row < loadSaveStart)
+                loadSaveStart = row;
+            if(row >= loadSaveStart + visibleRows)
+                loadSaveStart = row - visibleRows + 1;
+            if(loadSaveStart > rowCount - visibleRows)
+                loadSaveStart = rowCount - visibleRows;
+            if(loadSaveStart < 0)
+                loadSaveStart = 0;
 
             if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
             {
@@ -1197,10 +1538,24 @@ void StateMenu::HandleEvents(StateManager* sManager)
 
             if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
             {
-                if(loadSelectPos == 0)//play selected world
+                if(row == 0)//create new world
                 {
-                    if(saveFilesList.size() > 0)
-                    {
+                    mSoundMgr->PlayMenuSound2();
+                    generateSelectPose = 0;
+                    menuState = 5;
+
+                    makeTrees = true;
+                    makeWater = true;
+                    makeCaves = true;
+                    terrainBuilder = 0;
+                    worldType = 0;
+
+                    newWorldName = "New World";
+                    newWorldSeed = ""; seed_1=0;
+                }
+                else//play selected world
+                {
+                    mSoundMgr->PlayMenuSound2();
                         if(saveFilesList[loadSavePos].locked == false)
                         {
                             if(saveFilesList[loadSavePos].worldGameMode == SURVIVAL || saveFilesList[loadSavePos].worldGameMode == HARDCORE)
@@ -1220,90 +1575,19 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         }
                     }
                 }
-                if(loadSelectPos == 1)//rename world
+
+            if(row > 0 && mSystemMgr->KeyPressed(PSP_CTRL_SQUARE))//rename world
                 {
-                    if(saveFilesList.size() > 0)
-                    {
-                        char worldNameTemp[50];
-
-                        unsigned short test[128];
-                        unsigned short opis[10] = {'W','o','r','l','d',' ','N','a','m','e'};
-                        if(mSystemMgr->ShowOSK(opis,test,128) != -1)
-                        {
-                            std::string newWorldName = "";
-                            for(int j = 0; test[j]; j++)
-                            {
-                                unsigned c = test[j];
-
-                                if(32 <= c && c <= 127) // print ascii only
-                                    newWorldName += c;
-                            }
-
-                            sprintf(worldNameTemp,"%s",newWorldName.c_str());
-                        }
-
-                        int saveVersionTemp = 3;
-                        char worldGameModeTemp = saveFilesList[loadSavePos].worldGameMode;
-                        bool locked = saveFilesList[loadSavePos].locked;
-
-                        FILE * pFile;
-                        pFile = fopen(saveFilesList[loadSavePos].fileName.c_str(),"wb");
-
-                        if(pFile != NULL)
-                        {
-                            //version
-                            fwrite(&saveVersionTemp, sizeof(int),1,pFile);
-
-                            fwrite(&worldGameModeTemp, sizeof(char),1,pFile);
-
-                            fwrite(&locked, sizeof(bool),1,pFile);
-                            //name
-                            fwrite(worldNameTemp ,sizeof(char),50,pFile);
-
-                            fclose(pFile);
-                        }
-
-                        ScanSaveFiles("Save/");
-                    }
+                    field=Rename;
+                    keyboard.begin(saveFilesList[loadSavePos].worldName,49);
+                    return;
                 }
-                if(loadSelectPos == 2)//delete world
-                {
-                    if(saveFilesList.size() > 0)
+
+            if(row > 0 && mSystemMgr->KeyPressed(PSP_CTRL_TRIANGLE))//delete world
                     {
                         saveSubmenu = true;
                         saveSubMenuSelect = 2;
-
 						mSoundMgr->PlayMenuSound2();
-                    }
-                }
-                if(loadSelectPos == 3)//create new world
-                {
-                    generateSelectPose = 0;
-                    menuState = 5;
-
-                    makeTrees = true;
-                    makeWater = true;
-                    makeCaves = true;
-                    terrainBuilder = 0;
-                    worldType = 0;
-
-                    newWorldName = "New World";
-                    newWorldSeed = "";
-                }
-                if(loadSelectPos == 4)//cancel
-                {
-                    menuState = 0;
-                }
-				if(loadSelectPos == 2)//Multiplayer
-                {
-                    if(saveFilesList.size() > 0)
-                    {
-                        saveSubmenu = true;
-                        saveSubMenuSelect = 2;
-
-						mSoundMgr->PlayMenuSound2();
-                    }
-                }
             }
         }
     }
@@ -1322,17 +1606,17 @@ void StateMenu::HandleEvents(StateManager* sManager)
         // cursor left the box, and the only way back down to the buttons would be to scroll the whole
         // thing to the bottom first.
         if(aboutFocus == 2)
+    {
+        if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
         {
-            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
-            {
                 if(newsScroll > 0)
                     newsScroll--;
                 LogNewsState(aboutFocus, newsScroll, aboutPos);
-                mSoundMgr->PlayMenuSound();
-            }
+            mSoundMgr->PlayMenuSound();
+        }
 
-            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
-            {
+        if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
+        {
                 if(newsScroll < NewsMaxScroll())
                     newsScroll++;
                 LogNewsState(aboutFocus, newsScroll, aboutPos);
@@ -1345,15 +1629,15 @@ void StateMenu::HandleEvents(StateManager* sManager)
             {
                 aboutFocus = 1;
                 LogNewsState(aboutFocus, newsScroll, aboutPos);
-                mSoundMgr->PlayMenuSound();
+            mSoundMgr->PlayMenuSound();
             }
             break;
         }
 
         if(aboutFocus == 1)
         {
-            if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
-            {
+        if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
+        {
                 aboutFocus = 2;
                 LogNewsState(aboutFocus, newsScroll, aboutPos);
                 mSoundMgr->PlayMenuSound();
@@ -1375,48 +1659,17 @@ void StateMenu::HandleEvents(StateManager* sManager)
             break;
         }
 
+        // aboutFocus 0: single Done button (Converter lives under Help & Options).
         if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
         {
-            // Cancelling out of the box can land the cursor on either button, so only the topmost one
-            // hands over to the changelog; from the lower one, Up just moves up to the top.
-            if(aboutPos == 0)
-                aboutFocus = 1;
-            else
-                aboutPos = 0;
-
+            aboutFocus = 1;
             LogNewsState(aboutFocus, newsScroll, aboutPos);
             mSoundMgr->PlayMenuSound();
         }
 
-        if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
+        if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS) || mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
         {
-            aboutPos++;
-            if(aboutPos > 1)
-                aboutPos = 0;
-
-            LogNewsState(aboutFocus, newsScroll, aboutPos);
-            mSoundMgr->PlayMenuSound();
-        }
-
-        if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
-        {
-            if(aboutPos == 1)
-            {
-                menuState = 0;
-            }
-            if(aboutPos == 0)
-            {
-                menuState = 6;
-                converterPos = 0;
-
-                schematicExists = fileExists("Converter/world.schematic");
-                ScanSaveFiles("Save/");
-            }
-        }
-
-        if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
-        {
-            menuState = 0;
+            ReturnFromHelpSubpage(sManager);
 			mSoundMgr->PlayMenuSound();
         }
     }
@@ -1449,6 +1702,23 @@ void StateMenu::HandleEvents(StateManager* sManager)
 
         }
 
+        // Left/Right step the two option rows both ways. Cross still steps forward.
+        if(generateSelectPose == 2 &&
+           (mSystemMgr->KeyPressed(PSP_CTRL_LEFT) || mSystemMgr->KeyPressed(PSP_CTRL_RIGHT)))
+        {
+            gameMode += mSystemMgr->KeyPressed(PSP_CTRL_RIGHT) ? 1 : -1;
+            if(gameMode > 2) gameMode = 0;
+            if(gameMode < 0) gameMode = 2;
+            mSoundMgr->PlayMenuSound();
+        }
+        if(generateSelectPose == 3 &&
+           (mSystemMgr->KeyPressed(PSP_CTRL_LEFT) || mSystemMgr->KeyPressed(PSP_CTRL_RIGHT)))
+        {
+            // Standard and Superflat. The single-biome types are gone from this screen.
+            worldType = (worldType == 0) ? 1 : 0;
+            mSoundMgr->PlayMenuSound();
+        }
+
         if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
         {
             ScanSaveFiles("Save/");
@@ -1457,7 +1727,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
             loadSavePos = 0;
             loadSaveStart = 0;
             loadSaveEnd = saveFilesList.size();
-            loadSaveMax = 4;
+            loadSaveMax = kWorldListRows;
             if(loadSaveMax > loadSaveEnd)
             loadSaveMax = loadSaveEnd;
 
@@ -1470,45 +1740,15 @@ void StateMenu::HandleEvents(StateManager* sManager)
         {
             if(generateSelectPose == 0)
             {
-                newWorldName = "";
-
-                unsigned short test[128];
-                unsigned short opis[10] = {'W','o','r','l','d',' ','N','a','m','e'};
-                if(mSystemMgr->ShowOSK(opis,test,128) != -1)
-                {
-                    for(int j = 0; j < 14; j++)
-                    {
-                        unsigned c = test[j];
-
-                        if(32 <= c && c <= 127) // print ascii only
-                            newWorldName += c;
-                    }
-                }
-                newWorldNamestr = newWorldName.c_str();
+                field=WorldName;
+                keyboard.begin(newWorldName,14);
+                return;
             }
-
             if(generateSelectPose == 1)
             {
-                seed_1 = 0;
-                newWorldSeed = "";
-
-                unsigned short test[128];
-                unsigned short opis[10] = {'W','o','r','l','d',' ','s','e','e','d'};
-                if(mSystemMgr->ShowOSK(opis,test,128) != -1)
-                {
-
-                    for(int j = 0; j < 14; j++)
-                    {
-                        unsigned c = test[j];
-
-                        if(c >= 32 && c <= 127)
-                        {
-                            newWorldSeed += c;
-                        }
-                    }
-                    seed_1 = hash(newWorldSeed.c_str(),0);
-                    //seed_1 = std::atoi(newWorldSeed.c_str());
-                }
+                field=WorldSeed;
+                keyboard.begin(newWorldSeed,14,true);
+                return;
             }
 
             if(generateSelectPose == 2)
@@ -1522,14 +1762,10 @@ void StateMenu::HandleEvents(StateManager* sManager)
 
             if(generateSelectPose == 3)
             {
-                worldType += 1;
-                // The Nether is no longer a world you can create -- it is somewhere you travel to --
-                // so the cycle stops at Flat Ocean (7). World type 8 still loads a world that has it
-                // saved; it is only the create screen that no longer offers it.
-                if(worldType > 7)
-                {
-                    worldType = 0;
-                }
+                // Standard (0) and Superflat (1). Older single-biome numbers still load a world that
+                // was saved with one; this screen just no longer offers them. The Nether is not a
+                // world you create either.
+                worldType = (worldType == 0) ? 1 : 0;
             }
 
             if(generateSelectPose == 4)
@@ -2487,17 +2723,13 @@ void StateMenu::HandleEvents(StateManager* sManager)
             }
             if(converterPos == 2)
             {
-                menuState = 3;
-                aboutFocus = 0;
-                newsScroll = 0;
+                ReturnFromHelpSubpage(sManager);
             }
         }
 
         if(mSystemMgr->KeyPressed(PSP_CTRL_CIRCLE))
         {
-            menuState = 3;
-            aboutFocus = 0;
-            newsScroll = 0;
+            ReturnFromHelpSubpage(sManager);
 			mSoundMgr->PlayMenuSound3();
         }
     }
@@ -2528,9 +2760,10 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     tpCurrent = tpPos;
                 }
             }
-            if(tpSelectPos == 1)//delete save
+            if(tpSelectPos == 1)//import a pack from the memory stick
             {
-                menuState = 0;
+                mSoundMgr->PlayMenuSound2();
+                OpenPackImport();
             }
         }
 
@@ -2547,7 +2780,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
             bool locked = saveFilesList[loadSavePos].locked;
 
             FILE * pFile;
-            pFile = fopen(saveFilesList[loadSavePos].fileName.c_str(),"wb");
+            pFile = fopen(SaveIoPath(saveFilesList[loadSavePos].fileName),"wb");
 
             if(pFile != NULL)
             {
@@ -2664,9 +2897,10 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     tpCurrent = tpPos;
                 }
             }
-            if(tpSelectPos == 1)//delete save
+            if(tpSelectPos == 1)//import a pack from the memory stick
             {
-                menuState = 0;
+                mSoundMgr->PlayMenuSound2();
+                OpenPackImport();
             }
         }
     }
@@ -2675,7 +2909,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
     {
         if(saveSubmenu)
         {
-            if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_UP) || mSystemMgr->KeyPressed(PSP_CTRL_LEFT))
             {
                 saveSubMenuSelect--;
                 if(saveSubMenuSelect < 1)
@@ -2684,7 +2918,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 mSoundMgr->PlayMenuSound();
             }
 
-            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN))
+            if(mSystemMgr->KeyPressed(PSP_CTRL_DOWN) || mSystemMgr->KeyPressed(PSP_CTRL_RIGHT))
             {
                 saveSubMenuSelect++;
                 if(saveSubMenuSelect > 2)
@@ -2703,19 +2937,21 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         if(saveFilesList[loadSavePos].compression)
                         {
                             //remove normal file
-                            remove(saveFilesList[loadSavePos].fileName.c_str());
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName));
 
                             //remove the streamed chunk folder Save/worldN.lmsd
                             CraftWorld::RemoveChunkDir(saveFilesList[loadSavePos].fileName);
 
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName + "t"));
+
                             //remove compressed one
                             saveFilesList[loadSavePos].fileName += "c";
-                            remove(saveFilesList[loadSavePos].fileName.c_str());
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName));
 
                         }
                         else
                         {
-                            remove(saveFilesList[loadSavePos].fileName.c_str());
+                            remove(SaveIoPath(saveFilesList[loadSavePos].fileName));
                         }
 
                         ScanSaveFiles("Save/");
@@ -2723,7 +2959,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         loadSavePos = 0;
                         loadSaveStart = 0;
                         loadSaveEnd = saveFilesList.size();
-                        loadSaveMax = 4;
+                        loadSaveMax = kWorldListRows;
                         if(loadSaveMax > loadSaveEnd)
                             loadSaveMax = loadSaveEnd;
 
@@ -2843,10 +3079,10 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         loadSaveStart--;
                         loadSaveMax--;
 
-                        if(loadSaveMax < 4)
+                        if(loadSaveMax < kWorldListRows)
                         {
                             loadSaveStart = 0;
-                            loadSaveMax = 4;
+                            loadSaveMax = kWorldListRows;
                         }
                     }
 
@@ -2854,7 +3090,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     {
                         loadSavePos = saveFilesList.size() - 1;
                         loadSaveMax = loadSaveEnd;
-                        loadSaveStart = loadSaveEnd - 4;
+                        loadSaveStart = loadSaveEnd - kWorldListRows;
                         if(loadSaveStart < 0)
                             loadSaveStart = 0;
                     }
@@ -2872,7 +3108,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                         loadSaveMax++;
                         if(loadSaveMax > loadSaveEnd)
                         {
-                            loadSaveStart = loadSaveEnd - 4;
+                            loadSaveStart = loadSaveEnd - kWorldListRows;
                             if(loadSaveStart < 0)
                                 loadSaveStart = 0;
                             loadSaveMax = loadSaveEnd;
@@ -2882,7 +3118,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     {
                         loadSavePos = 0;
                         loadSaveStart = 0;
-                        loadSaveMax = 4;
+                        loadSaveMax = kWorldListRows;
                         if(loadSaveMax > loadSaveEnd)
                             loadSaveMax = loadSaveEnd;
                     }
@@ -2926,46 +3162,9 @@ void StateMenu::HandleEvents(StateManager* sManager)
                 {
                     if(saveFilesList.size() > 0)
                     {
-                        char worldNameTemp[50];
-
-                        unsigned short test[128];
-                        unsigned short opis[10] = {'W','o','r','l','d',' ','N','a','m','e'};
-                        if(mSystemMgr->ShowOSK(opis,test,128) != -1)
-                        {
-                            std::string newWorldName = "";
-                            for(int j = 0; test[j]; j++)
-                            {
-                                unsigned c = test[j];
-
-                                if(32 <= c && c <= 127) // print ascii only
-                                    newWorldName += c;
-                            }
-
-                            sprintf(worldNameTemp,"%s",newWorldName.c_str());
-                        }
-
-                        int saveVersionTemp = 3;
-                        char worldGameModeTemp = saveFilesList[loadSavePos].worldGameMode;
-                        bool locked = saveFilesList[loadSavePos].locked;
-
-                        FILE * pFile;
-                        pFile = fopen(saveFilesList[loadSavePos].fileName.c_str(),"wb");
-
-                        if(pFile != NULL)
-                        {
-                            //version
-                            fwrite(&saveVersionTemp, sizeof(int),1,pFile);
-
-                            fwrite(&worldGameModeTemp, sizeof(char),1,pFile);
-
-                            fwrite(&locked, sizeof(bool),1,pFile);
-                            //name
-                            fwrite(worldNameTemp ,sizeof(char),50,pFile);
-
-                            fclose(pFile);
-                        }
-
-                        ScanSaveFiles("Save/");
+                        field=Rename;
+                        keyboard.begin(saveFilesList[loadSavePos].worldName,49);
+                        return;
                     }
                 }
                 if(loadSelectPos == 2)//delete world
@@ -2990,7 +3189,7 @@ void StateMenu::HandleEvents(StateManager* sManager)
                     worldType = 0;
 
                     newWorldName = "New World";
-                    newWorldSeed = "";
+                    newWorldSeed = ""; seed_1=0;
                 }
                 if(loadSelectPos == 4)//cancel
                 {
@@ -3020,6 +3219,56 @@ void StateMenu::Update(StateManager* sManager)
     }
 }
 
+// Splits `text` into at most two lines that fit `maxW`, breaking at the last space that fits.
+//
+// The texture-pack rows have room for two lines of description and used to scroll one, so a
+// description that already fitted still slid out from under the pack's name on every frame. If
+// the whole string fits, the second line comes back empty.
+static void SplitTwoLines(Aurora::Graphics::RenderManager* render, float size, int maxW,
+    const std::string& text, std::string* out)
+{
+    render->SetFontStyle(size, 0xFFFFFFFF, 0xFF1A1A1A, 0x00000200);
+
+    out[0] = text;
+    out[1].clear();
+    if(render->GetTextWidth(out[0].c_str()) <= maxW)
+        return;
+
+    std::string first;
+    size_t i = 0;
+    while(i < text.size())
+    {
+        while(i < text.size() && text[i] == ' ')
+            i++;
+        if(i >= text.size())
+            break;
+
+        size_t j = text.find(' ', i);
+        if(j == std::string::npos)
+            j = text.size();
+        const std::string word = text.substr(i, j - i);
+        i = j;
+
+        const std::string candidate = first.empty() ? word : (first + " " + word);
+        if(first.empty() || render->GetTextWidth(candidate.c_str()) <= maxW)
+        {
+            first = candidate;
+        }
+        else
+        {
+            // Everything after the word that did not fit goes on the second line; its leading
+            // spaces are the break point, not part of the sentence.
+            size_t k = i;
+            while(k < text.size() && text[k] == ' ')
+                k++;
+            out[1] = text.substr(k);
+            break;
+        }
+    }
+
+    out[0] = first;
+}
+
 void StateMenu::Draw(StateManager* sManager)
 {
     // One line in Log.txt, on the first frame only: BootTrace::Stage ignores a name that is already
@@ -3027,8 +3276,15 @@ void StateMenu::Draw(StateManager* sManager)
     BootTrace::Stage("menu drawing its first frame");
 
     //start rendering
+    // StartFrame first: if a leftover world camera is still attached it would otherwise
+    // overwrite the ortho set above it. Then force 2D + identity texture transform so
+    // weather/star leftovers cannot zoom the dirt/panorama.
+    // Sky clear matched to captured panorama sky so any residual seam is not a white/alien flash.
+    mRender->StartFrame(0.54f, 0.67f, 1.0f);
     mRender->SetOrtho(0,0,0,0,0,0);
-    mRender->StartFrame(1,1,1);
+    TextureManager::Instance()->InvalidateCurrentTexture();
+    sceGuTexScale(1.0f, 1.0f);
+    sceGuTexOffset(0.0f, 0.0f);
 
     switch(menuState)
     {
@@ -3070,18 +3326,7 @@ void StateMenu::Draw(StateManager* sManager)
 
 	case -3://Join Game
     {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
 
         // Join
         buttonSprite->SetPosition(240,130);
@@ -3107,21 +3352,7 @@ void StateMenu::Draw(StateManager* sManager)
 
 	case -2://Multiplayer menu
     {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
         // Host
         buttonSprite->SetPosition(240,130);
         buttonSprite->Draw();
@@ -3150,71 +3381,13 @@ void StateMenu::Draw(StateManager* sManager)
         sceGuEnable(GU_BLEND);
         sceGuColor(GU_COLOR(1,1,1,1.0f));
 
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
-
-        if(bx >= 360)
-        {
-            directionx = false;
-        }
-        if(bx <= 120)
-        {
-            directionx = true;
-        }
-
-        if(by >= 272-68)
-        {
-            directiony = false;
-        }
-        if(by <= 68)
-        {
-            directiony = true;
-        }
-
-        if(directionx == true)
-        {
-            bx += 1/6.0f;
-        }
-        else
-        {
-            bx -= 1/6.0f;
-        }
-
-        if(directiony == true)
-        {
-            by += 272.0f/960.0f/6.0f;
-        }
-        else
-        {
-            by -= 272.0f/960.0f/6.0f;
-        }
-
-		/*screen1Sprite->SetPosition(-480+(-920 + (10)),136);
-        screen1Sprite->Draw();
-        screen2Sprite->SetPosition(0+(-920 + (10)),136);
-        screen2Sprite->Draw();
-        screen3Sprite->SetPosition(480+(-920 + (10)),136);
-        screen3Sprite->Draw();
-        screen4Sprite->SetPosition(960+(-920 + (10)),136);
-        screen4Sprite->Draw();*/
-
-
-        backgroundSprite->SetPosition(bx,by);
-        backgroundSprite->DrawLinear();
-        //logo
-        lamecraftSprite->Draw();
+        DrawMenuPanorama(backSprite, lamecraftSprite, panoramaYaw, mRender);
 
         //Play Game
         buttonSprite->SetPosition(240,90);
         buttonSprite->Draw();
 
-        //News & Converter
+        //Achievements
         buttonSprite->SetPosition(240,120);
         buttonSprite->Draw();
 
@@ -3245,11 +3418,11 @@ void StateMenu::Draw(StateManager* sManager)
 
         if(RenderManager::InstancePtr()->GetFontLanguage() == ENGLISH)
         {
-            selectPos == 0 ? DrawText(240,99,GU_COLOR(1,1,0.25,1) ,default_size,"Play Game") : DrawText(240,99,GU_COLOR(1,1,1,1) ,default_size,"Play Game");
-            selectPos == 1 ? DrawText(240,129,GU_COLOR(1,1,0.25,1) ,default_size,"Help & Options") : DrawText(240,129,GU_COLOR(1,1,1,1) ,default_size,"Help & Options");
-			selectPos == 2 ? DrawText(240,159,GU_COLOR(1,1,0.25,1) ,default_size,"News & Converter") : DrawText(240,159,GU_COLOR(1,1,1,1) ,default_size,"News & Converter");
-            selectPos == 3 ? DrawText(240,189,GU_COLOR(1,1,0.25,1) ,default_size,"Texture Packs") : DrawText(240,189,GU_COLOR(1,1,1,1) ,default_size,"Texture Packs");
-            selectPos == 4 ? DrawText(240,219,GU_COLOR(1,1,0.25,1) ,default_size,"Skins") : DrawText(240,219,GU_COLOR(1,1,1,1) ,default_size,"Skins");
+            selectPos == 0 ? DrawText(240,98,GU_COLOR(1,1,0.25,1) ,default_size,"Play Game") : DrawText(240,98,GU_COLOR(1,1,1,1) ,default_size,"Play Game");
+            selectPos == 1 ? DrawText(240,128,GU_COLOR(1,1,0.25,1) ,default_size,"Achievements") : DrawText(240,128,GU_COLOR(1,1,1,1) ,default_size,"Achievements");
+			selectPos == 2 ? DrawText(240,158,GU_COLOR(1,1,0.25,1) ,default_size,"Help & Options") : DrawText(240,158,GU_COLOR(1,1,1,1) ,default_size,"Help & Options");
+            selectPos == 3 ? DrawText(240,188,GU_COLOR(1,1,0.25,1) ,default_size,"Texture Packs") : DrawText(240,188,GU_COLOR(1,1,1,1) ,default_size,"Texture Packs");
+            selectPos == 4 ? DrawText(240,218,GU_COLOR(1,1,0.25,1) ,default_size,"Skins") : DrawText(240,218,GU_COLOR(1,1,1,1) ,default_size,"Skins");
 			DrawText(50,260,GU_COLOR(1,1,1,1) ,default_small_size,MC_VERSION_TITLE);
 			DrawText(350,260,GU_COLOR(1,1,1,1) ,default_small_size,"Copyright Mojang AB. Do not distribute!");
 
@@ -3326,58 +3499,13 @@ void StateMenu::Draw(StateManager* sManager)
         sceGuEnable(GU_BLEND);
         sceGuColor(GU_COLOR(1,1,1,1.0f));
 
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 0; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
-
-        if(bx >= 360)
-        {
-			directionx = true; 
-        }
-        if(bx <= 120)
-        {
-			directionx = false;
-        }
-
-        if(by >= 272-68)
-        {
-        }
-        if(by <= 68)
-        {
-        }
-
-        if(directionx == true)
-        {
-            bx -= 1/6.0f;
-        }
-        else
-        {
-            bx += 1/6.0f;
-        }
-
-        if(directiony == true)
-        {
-        }
-        else
-        {
-        }
-
-
-        backgroundSprite->SetPosition(bx,by);
-        backgroundSprite->DrawLinear();
-        //logo
-        lamecraftSprite->Draw();
+        DrawMenuPanorama(backSprite, lamecraftSprite, panoramaYaw, mRender);
 
         //Play Game
         buttonSprite->SetPosition(240,90);
         buttonSprite->Draw();
 
-        //News & Converter
+        //Achievements
         buttonSprite->SetPosition(240,120);
         buttonSprite->Draw();
 
@@ -3408,11 +3536,11 @@ void StateMenu::Draw(StateManager* sManager)
 
         if(RenderManager::InstancePtr()->GetFontLanguage() == ENGLISH)
         {
-			selectPos == 0 ? DrawText(240, 99, GU_COLOR(1, 1, 0.25, 1), default_size, "Play Game") : DrawText(240, 99, GU_COLOR(1, 1, 1, 1), default_size, "Play Game");
-			selectPos == 1 ? DrawText(240, 129, GU_COLOR(1, 1, 0.25, 1), default_size, "Help & Options") : DrawText(240, 129, GU_COLOR(1, 1, 1, 1), default_size, "Help & Options");
-			selectPos == 2 ? DrawText(240, 159, GU_COLOR(1, 1, 0.25, 1), default_size, "News & Converter") : DrawText(240, 159, GU_COLOR(1, 1, 1, 1), default_size, "News & Converter");
-			selectPos == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Texture Packs") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Texture Packs");
-			selectPos == 4 ? DrawText(240, 219, GU_COLOR(1, 1, 0.25, 1), default_size, "Skins") : DrawText(240, 219, GU_COLOR(1, 1, 1, 1), default_size, "Skins");
+			selectPos == 0 ? DrawText(240, 98, GU_COLOR(1, 1, 0.25, 1), default_size, "Play Game") : DrawText(240, 98, GU_COLOR(1, 1, 1, 1), default_size, "Play Game");
+			selectPos == 1 ? DrawText(240, 128, GU_COLOR(1, 1, 0.25, 1), default_size, "Achievements") : DrawText(240, 128, GU_COLOR(1, 1, 1, 1), default_size, "Achievements");
+			selectPos == 2 ? DrawText(240, 158, GU_COLOR(1, 1, 0.25, 1), default_size, "Help & Options") : DrawText(240, 158, GU_COLOR(1, 1, 1, 1), default_size, "Help & Options");
+			selectPos == 3 ? DrawText(240, 188, GU_COLOR(1, 1, 0.25, 1), default_size, "Texture Packs") : DrawText(240, 188, GU_COLOR(1, 1, 1, 1), default_size, "Texture Packs");
+			selectPos == 4 ? DrawText(240, 218, GU_COLOR(1, 1, 0.25, 1), default_size, "Skins") : DrawText(240, 218, GU_COLOR(1, 1, 1, 1), default_size, "Skins");
 			DrawText(50, 260, GU_COLOR(1, 1, 1, 1), default_small_size, MC_VERSION_TITLE);
 			DrawText(350, 260, GU_COLOR(1, 1, 1, 1), default_small_size, "Copyright Mojang AB. Do not distribute!");
 
@@ -3494,273 +3622,40 @@ void StateMenu::Draw(StateManager* sManager)
         DrawSkinImport();
     }
     break;
+    case 15://import a texture pack
+    {
+        DrawPackImport();
+    }
+    break;
     case 1://select world
     {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
-
-        if(saveSubmenu) // delete world
-        {
-            buttonSprite->SetPosition(240,235);
-            buttonSprite->Draw();
-
-            buttonSprite->SetPosition(240,260);
-            buttonSprite->Draw();
-        }
-        else
-        {
-            /// left part
-            if(saveFilesList.empty() == false)
-            {
-                buttonSprite->SetPosition(120,222); // play selected world
-                buttonSprite->Draw();
-
-                buttonSmallSprite->SetPosition(67,255); // rename
-                buttonSmallSprite->Draw();
-
-                buttonSmallSprite->SetPosition(172,255); // delete
-                buttonSmallSprite->Draw();
-            }
-            else
-            {
-                nbuttonSprite->SetPosition(120,222); // play selected world
-                nbuttonSprite->Draw();
-
-                nbuttonSmallSprite->SetPosition(66,255); // rename
-                nbuttonSmallSprite->Draw();
-
-                nbuttonSmallSprite->SetPosition(173,255); // delete
-                nbuttonSmallSprite->Draw();
-            }
-
-            ///right part
-            buttonSprite->SetPosition(360,222); // create new world
-            buttonSprite->Draw();
-
-            buttonSprite->SetPosition(360,255); // cancel
-            buttonSprite->Draw();
-        }
-
-
-        bool smallButton = false;
-        if(saveSubmenu)
-        {
-            sbuttonSprite->SetPosition(240,(saveSubMenuSelect * 25) + 210);
-        }
-        else
-        {
-            switch(loadSelectPos)
-            {
-                case 0:
-                sbuttonSprite->SetPosition(120,222);// play selected world
-                break;
-                case 1:
-                sbuttonSmallSprite->SetPosition(66,255);//rename
-                smallButton = true;
-                break;
-                case 2:
-                sbuttonSmallSprite->SetPosition(173,255);//delete
-                smallButton = true;
-                break;
-                case 3:
-                sbuttonSprite->SetPosition(360,222);
-                break;
-				case 4:
-                sbuttonSprite->SetPosition(360,255);// Create new world
-                break;
-            }
-        }
-        smallButton == true ? sbuttonSmallSprite->Draw() : sbuttonSprite->Draw();
-
-        blackBackground->Draw();
-
-        //select sprite
-        if(saveFilesList.size() > 0)
-        {
-            //save files
-            for(int i = loadSaveStart; i <loadSaveMax; i++)
-            {
-                if(loadSavePos == i)
-                {
-                    mRender->SetFont(ENGLISH);
-                    if(saveFilesList[i].worldName[0] != '\0')
-                    {
-                        mRender->SetFontStyle(0.8f,GU_COLOR(1,1,0,1),0,0x00000000);
-                        mRender->DebugPrint(30,54 + (i * 41) - (loadSaveStart * 41),"%s",saveFilesList[i].worldName);
-                    }
-                    else
-                    {
-                        mRender->SetFontStyle(0.8f,GU_COLOR(0.6,0.6,0,1),0,0x00000000);
-                        mRender->DebugPrint(30,54 + (i * 41) - (loadSaveStart * 41),"New World");
-                    }
-
-                    mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                    mRender->DebugPrint(30,66 + (i * 41) - (loadSaveStart * 41),"%s",saveFilesList[i].fileName.c_str());
-
-                    mRender->SetDefaultFont();
-
-                    if(mRender->GetFontLanguage() == ENGLISH)
-                    {
-                        switch(saveFilesList[i].worldGameMode)
-                        {
-                            case 0:
-                            mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Survival mode (%i KB)",saveFilesList[i].saveSize/1024);
-                            break;
-                            case 1:
-                            mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Creative mode (%i KB)",saveFilesList[i].saveSize/1024);
-                            break;
-                            case 2:
-                            mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Hardcore mode (%i KB)",saveFilesList[i].saveSize/1024);
-                            break;
-                        }
-                    }
-                }
-                else
-                {
-                    mRender->SetFont(ENGLISH);
-
-                    if(saveFilesList[i].worldName[0] != '\0')
-                    {
-                        mRender->SetFontStyle(0.8f,GU_COLOR(1,1,1,1),0,0x00000000);
-                        mRender->DebugPrint(30,54 + (i * 41) - (loadSaveStart * 41),"%s",saveFilesList[i].worldName);
-                    }
-                    else
-                    {
-                        mRender->SetFontStyle(0.8f,GU_COLOR(0.6,0.6,0.6,1),0,0x00000000);
-                        mRender->DebugPrint(30,54 + (i * 41) - (loadSaveStart * 41),"New World");
-                    }
-
-                    mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                    mRender->DebugPrint(30,66 + (i * 41) - (loadSaveStart * 41),"%s",saveFilesList[i].fileName.c_str());
-
-                    mRender->SetDefaultFont();
-
-                    if(mRender->GetFontLanguage() == ENGLISH)
-                    {
-                        switch(saveFilesList[i].worldGameMode)
-                        {
-                            case 0:
-                            mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Survival mode (%i KB)",saveFilesList[i].saveSize/1024);
-                            break;
-                            case 1:
-                            mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Creative mode (%i KB)",saveFilesList[i].saveSize/1024);
-                            break;
-                            case 2:
-                            mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                            mRender->DebugPrint(30,78  + (i * 41) - (loadSaveStart * 41),"Hardcore mode (%i KB)",saveFilesList[i].saveSize/1024);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        sceGuDisable(GU_BLEND);
-        sceGuEnable(GU_DEPTH_TEST);
-
-        if(mRender->GetFontLanguage() == ENGLISH)
-        {
-            if(saveSubmenu)
-            {
-                saveSubMenuSelect == 0 ? DrawText(240,219,GU_COLOR(1,1,0.25,1) ,default_size,"Are you sure?") : DrawText(240,219,GU_COLOR(1,1,1,1) ,default_size,"Are you sure?");
-                saveSubMenuSelect == 1 ? DrawText(240,244,GU_COLOR(1,1,0.25,1) ,default_size,"Yes") : DrawText(240,244,GU_COLOR(1,1,1,1) ,default_size,"Yes");
-                saveSubMenuSelect == 2 ? DrawText(240,269,GU_COLOR(1,1,0.25,1) ,default_size,"No") : DrawText(240,269,GU_COLOR(1,1,1,1) ,default_size,"No");
-            }
-            else
-            {
-                float buttonTextColor = 1.0f; // for left part
-                if(saveFilesList.empty() == true)
-                {
-                    buttonTextColor = 0.5f;
-                }
-
-                loadSelectPos == 0 ? DrawText(120,231,GU_COLOR(1,1,0.25,1),default_size,"Play Selected World") : DrawText(120,231,GU_COLOR(buttonTextColor,buttonTextColor,buttonTextColor,1),default_size,"Play Selected World");
-                loadSelectPos == 1 ? DrawText(67,264,GU_COLOR(1,1,0.25,1) ,default_size,"Rename") : DrawText(67,264,GU_COLOR(buttonTextColor,buttonTextColor,buttonTextColor,1) ,default_size,"Rename");
-                loadSelectPos == 2 ? DrawText(172,264,GU_COLOR(1,1,0.25,1) ,default_size,"Delete") : DrawText(172,264,GU_COLOR(buttonTextColor,buttonTextColor,buttonTextColor,1) ,default_size,"Delete");
-                loadSelectPos == 3 ? DrawText(360,231,GU_COLOR(1,1,0.25,1) ,default_size,"Create New World") : DrawText(360,231,GU_COLOR(1.0f,1.0f,1.0f,1) ,default_size,"Create New World");
-                loadSelectPos == 4 ? DrawText(360,264,GU_COLOR(1,1,0.25,1) ,default_size,"Cancel") : DrawText(360,264,GU_COLOR(1.0f,1.0f,1.0f,1) ,default_size,"Cancel");
-            }
-            DrawText(240,24,GU_COLOR(1,1,1,1) ,default_size,"Select World");
-			DrawText(240,14,GU_COLOR(1,1,1,1) ,default_size,"                                                (Multiplayer)");
-			DrawText(240,24,GU_COLOR(1,1,1,1) ,default_size,"                                                R Trigger");
-			DrawText(240,14,GU_COLOR(1,1,1,1) ,default_size,"(Scroll Worlds)                                              ");
-			DrawText(240,24,GU_COLOR(1,1,1,1) ,default_size," L Trigger                                                ");
-			
-        }
+        DrawSelectWorld();
     }
     break;
     case 3://about
     {
 
 
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
 
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
-
-        //check for update
-        buttonSprite->SetPosition(240,225);
-        buttonSprite->Draw();
+        // Changelog panel only (not a full-screen plate).
+        MenuChrome::DrawListWell(blackBackground, 240.0f, 116.0f);
 
         buttonSprite->SetPosition(240,255);
         buttonSprite->Draw();
 
-        //back
-        //
-        // Only while the cursor is actually on the buttons. The blue selection sprite stays on the
-        // Converter button otherwise, which reads as "still selected" while the cursor is up in the
-        // changelog -- the same thing the yellow label used to do, and it made the Up out of the buttons
-        // look like it had not taken effect. Clearing it is what leaves the box as the only highlighted
-        // thing on the screen once the cursor is up there.
+        // Selection chrome only while the Done button has focus; cleared when the cursor
+        // is up in the changelog so the yellow title is the only selected cue.
         if(aboutFocus == 0)
         {
-            sbuttonSprite->SetPosition(240,(aboutPos * 30) + 225);
+            sbuttonSprite->SetPosition(240,255);
             sbuttonSprite->Draw();
         }
 
-        blackBackground->Draw();
-
-        // The d-pad hints, in the changelog box's top-right and bottom-right corners. Drawn after the
-        // panel so they sit on top of it, and before blend is switched off so they keep their alpha.
-        // NULL when the pack has no title/dpad.png; see Init.
-        //
-        // They light up with the box, which is what makes them read as an instruction rather than as
-        // decoration: while the cursor is still on the buttons the text is dim and the hints are faint,
-        // and the Up that lifts the cursor onto the box brightens both at once. Unselected they are
-        // dimmed rather than hidden, so it is clear that the box scrolls before the cursor gets there.
-        const float hintAlpha = (aboutFocus >= 1) ? 1.0f : 0.4f;
-        if(dpadUpSprite != NULL)
+        if(aboutFocus >= 1)
         {
-            dpadUpSprite->Alpha(hintAlpha);
-            dpadUpSprite->Draw();
-        }
-        if(dpadDownSprite != NULL)
-        {
-            dpadDownSprite->Alpha(hintAlpha);
-            dpadDownSprite->Draw();
+            ButtonHints::DrawIcon(ButtonHints::Up, 450.0f, 36.0f);
+            ButtonHints::DrawIcon(ButtonHints::Down, 450.0f, 180.0f);
         }
 
         sceGuDisable(GU_BLEND);
@@ -3768,11 +3663,6 @@ void StateMenu::Draw(StateManager* sManager)
 
         if(mRender->GetFontLanguage() == ENGLISH)
         {
-            // The changelog, kNewsVisibleLines lines at a time from newsScroll. The loop replaced a
-            // run of DebugPrint calls, two of which shared a row and so hid one another.
-            //
-            // The shading is the "there is more above and below" cue: dim while the cursor is on the
-            // buttons, full white once Up has lifted it onto the box, matching the hints in the corners.
             const float textShade = (aboutFocus >= 1) ? 1.0f : 0.58f;
             for(int i = 0; i < kNewsVisibleLines; i++)
             {
@@ -3784,243 +3674,155 @@ void StateMenu::Draw(StateManager* sManager)
                 mRender->DebugPrint(40, (int)(kNewsLineTop + i * kNewsLineStep), kNewsLines[line]);
             }
 
-            // The yellow label marks the focused button, and it has to go with the blue sprite above:
-            // both are cleared while the cursor is up in the changelog, so no button is left looking
-            // selected. aboutPos is deliberately kept, so Down returns to the same button that Up left.
-            const bool onButtons = (aboutFocus == 0);
-            (onButtons && aboutPos == 0) ? DrawText(240,234,GU_COLOR(1,1,0.25,1) ,default_size,"Converter") : DrawText(240,234,GU_COLOR(1,1,1,1) ,default_size,"Converter");
-            (onButtons && aboutPos == 1) ? DrawText(240,264,GU_COLOR(1,1,0.25,1) ,default_size,"Cancel") : DrawText(240,264,GU_COLOR(1,1,1,1) ,default_size,"Cancel");
+            aboutFocus == 0
+                ? DrawText(240,264,GU_COLOR(1,1,0.25,1),default_size,"Done")
+                : DrawText(240,264,GU_COLOR(1,1,1,1),default_size,"Done");
 
-            // Selecting the box uses the menu's own idiom for "this is the selected thing": the yellow
-            // every other selected button uses. It is the only cue that Up has lifted the cursor off
-            // the buttons, so it has to read the same way as the rest of the menu does.
             if(aboutFocus >= 1)
-                DrawText(240,29,GU_COLOR(1,1,0.25,1) ,default_size,"UPDATE NEWS " MC_VERSION_STRING);
+                DrawText(240,29,GU_COLOR(1,1,0.25,1),default_size,"UPDATE NEWS " MC_VERSION_STRING);
             else
-                DrawText(240,29,GU_COLOR(1,1,1,1) ,default_size,"UPDATE NEWS " MC_VERSION_STRING);
+                DrawText(240,29,GU_COLOR(1,1,1,1),default_size,"UPDATE NEWS " MC_VERSION_STRING);
         }
+    }
+    break;
+    case 4://achievements
+    {
+        // LCE layout: a light dialog window with one row per achievement, each row carrying
+        // its icon, name and requirement. Dark text on the light face, white on the blue
+        // selected row -- the console reads as a list of things you did, not as a button stack.
+        const int count = Achievements::EntryCount();
+        const int visible = 5;
+        const float rowX = MenuChrome::kColX;
+        const float rowW = MenuChrome::kColW;
+        const float rowH = 32.0f;
+        const float rowStep = 34.0f;
+        const float rowTop = 46.0f;
+        const int iconTex = TextureHelper::Instance()->GetTexture(TextureHelper::AchievementIcons);
+
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+
+        // LCE header band with the page title inside it, rather than a title floating on the
+        // sky above the window where the old baseline put it.
+        MenuChrome::DrawHeader();
+
+        // Light LCE dialog. Only the focused row is filled, so the eye goes straight to the
+        // selection and the rest of the list reads as dark text on the console's light face.
+        // 16px of margin each side rather than 8: the scrollbar lives in that margin, and the
+        // old 8px left it with under a pixel of air on either side of the track.
+        const float winX = rowX - 16.0f;
+        const float winW = rowW + 32.0f;
+        MenuChrome::DrawPatch(MenuChrome::Window, winX, rowTop - 10.0f,
+            winW, visible * rowStep + 14.0f);
+
+        MenuChrome::DrawPatch(MenuChrome::BtnBlue, rowX, rowTop + (achievementPos - achievementScroll) * rowStep,
+            rowW, rowH);
+
+        // Scrollbar centred in the gutter between the rows and the window's inner face, so
+        // the gap either side of it is even. The 3px is the window's 1px black + 2px white
+        // border, which the 9-patch draws inside the rect it is given.
+        MenuChrome::DrawScrollbar(
+            MenuChrome::CenteredScrollX(rowX + rowW + 1.0f, winX + winW - 3.0f),
+            rowTop, visible * rowStep - 2.0f, achievementScroll, visible, count);
+
+        MenuChrome::DrawFooter(true);
+
+        sceGuDisable(GU_BLEND);
+        sceGuEnable(GU_DEPTH_TEST);
+
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+            GU_COLOR(0.12f,0.12f,0.14f,1), default_size, "Achievements");
+
+        for(int i = 0; i < visible; i++)
+        {
+            int id = achievementScroll + i;
+            if(id >= count)
+                break;
+
+            const float y = rowTop + i * rowStep;
+            const bool unlocked = Achievements::IsUnlocked(id);
+            const bool focused = (id == achievementPos);
+            const Achievements::Entry& e = Achievements::GetEntry(id);
+
+            // Icon: 32x32 cells, 8 per row, generated by tools/make-achievement-icons.py.
+            // A locked entry shows the grey question-mark box (cell 12), not its real icon --
+            // the console does not give an unearned achievement's artwork away.
+            if(iconTex >= 0)
+            {
+                const int kLockedIconCell = 12;
+                int cell = unlocked ? Achievements::IconIndex(id) : kLockedIconCell;
+                int cu = (cell % 8) * 32;
+                int cv = (cell / 8) * 32;
+                MenuChrome::DrawTexCell(iconTex, cu, cv, 32, 32, rowX + 4.0f, y, 32.0f, 32.0f);
+            }
+
+            const int textX = (int)rowX + 42;
+            const char* name = unlocked ? e.name : "Locked";
+            const char* desc = unlocked ? e.description : "Keep playing to unlock this.";
+
+            // Tops, not baselines: name at row+6, description at row+19.
+            const int nameY = MenuChrome::BaselineFromTop((int)y + 6, 0.44f);
+            const int descY = MenuChrome::BaselineFromTop((int)y + 19, 0.40f);
+
+            // Bounded by the row, not by the text: the requirement lines are longer than the row
+            // ("Fly a pig off a cliff (or take a hard fall yourself)."), so they scroll inside it
+            // instead of running out over the window edge.
+            const int textW = (int)rowW - 48;
+
+            unsigned int nameCol = GU_COLOR(0.45f,0.45f,0.45f,1);
+            unsigned int descCol = GU_COLOR(0.55f,0.55f,0.55f,1);
+            if(focused)
+            {
+                nameCol = GU_COLOR(1,1,1,1);
+                descCol = GU_COLOR(0.86f,0.89f,1.0f,1);
+            }
+            else if(unlocked)
+            {
+                nameCol = GU_COLOR(0.10f,0.10f,0.10f,1);
+                descCol = GU_COLOR(0.30f,0.30f,0.30f,1);
+            }
+
+            // Only the row under the cursor scrolls. Every other row is a label to skim, not one
+            // to wait out, so it ends in "..." at the box edge instead of animating -- a list
+            // where five lines are in five different scroll phases is unreadable at a glance.
+            if(focused)
+            {
+                TextScroll::Drawf(mRender, kScrollAchName + i, textX, nameY, textW, 0.44f, nameCol,
+                    TextScroll::kLeft, "%s", name);
+                TextScroll::Drawf(mRender, kScrollAchDesc + i, textX, descY, textW, 0.40f, descCol,
+                    TextScroll::kLeft, "%s", desc);
+            }
+            else
+            {
+                TextScroll::DrawEllipsis(mRender, textX, nameY, textW, 0.44f, nameCol,
+                    TextScroll::kLeft, name);
+                TextScroll::DrawEllipsis(mRender, textX, descY, textW, 0.40f, descCol,
+                    TextScroll::kLeft, desc);
+            }
+        }
+
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+            GU_COLOR(1,1,1,1), default_size, "Done");
     }
     break;
     case 5://paramateric view
-	{
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
-
-        //name
-        mbuttonSprite->SetPosition(240,70);
-        mbuttonSprite->Draw();
-        //seed
-        mbuttonSprite->SetPosition(240,110);
-        mbuttonSprite->Draw();
-
-        buttonSprite->SetPosition(240,150);
-        buttonSprite->Draw();
-
-        buttonSprite->SetPosition(240,180);
-        buttonSprite->Draw();
-
-        buttonSprite->SetPosition(240,210);
-        buttonSprite->Draw();
-
-        if(generateSelectPose > 1)
-        {
-            sbuttonSprite->SetPosition(240,150+(generateSelectPose-2)*30);
-            sbuttonSprite->Draw();
-        }
-        if(generateSelectPose <= 1)
-        {
-            smbuttonSprite->SetPosition(240,70+generateSelectPose*40);
-            smbuttonSprite->Draw();
-        }
-
-        sceGuDisable(GU_BLEND);
-        sceGuEnable(GU_DEPTH_TEST);
-
-        if(mRender->GetFontLanguage() == ENGLISH)
-        {
-            DrawText(240,29,GU_COLOR(1,1,1,1) ,default_size,"Create New World");
-            DrawText(240,58,GU_COLOR(0.5,0.5,0.5,1) ,default_size,"World Name");
-            DrawText(240,98,GU_COLOR(0.5,0.5,0.5,1) ,default_small_size,"Seed for the World Generator");
-			DrawText(240,138,GU_COLOR(0.5,0.5,0.5,1) ,default_size,"World Options");
-
-            //draw subtitles on buttons
-            if(gameMode == SURVIVAL)
-            {
-                generateSelectPose == 2 ? DrawText(240,159,GU_COLOR(1,1,0.25,1) ,default_size,"Game Mode: Survival") : DrawText(240,159,GU_COLOR(1,1,1,1) ,default_size,"Game Mode: Survival");
-            }
-            if(gameMode == CREATIVE)
-            {
-                generateSelectPose == 2 ? DrawText(240,159,GU_COLOR(1,1,0.25,1) ,default_size,"Game Mode: Creative") : DrawText(240,159,GU_COLOR(1,1,1,1) ,default_size,"Game Mode: Creative");
-            }
-            if(gameMode == HARDCORE)
-            {
-                generateSelectPose == 2 ? DrawText(240,159,GU_COLOR(1,1,0.25,1) ,default_size,"Game Mode: Hardcore") : DrawText(240,159,GU_COLOR(1,1,1,1) ,default_size,"Game Mode: Hardcore");
-            }
-
-            if(worldType == 0)
-            {
-                generateSelectPose == 3 ? DrawText(240,189,GU_COLOR(1,1,0.25,1) ,default_size,"World Type: Old") : DrawText(240,189,GU_COLOR(1,1,1,1) ,default_size,"World Type: Old");
-            }
-            if(worldType == 1)
-            {
-                generateSelectPose == 3 ? DrawText(240,189,GU_COLOR(1,1,0.25,1) ,default_size,"World Type: Superflat") : DrawText(240,189,GU_COLOR(1,1,1,1) ,default_size,"World Type: Superflat");
-            }
-			if (worldType == 2)
-			{
-				generateSelectPose == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Biome: Forest") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Biome: Forest");
-			}
-			if (worldType == 3)
-			{
-				generateSelectPose == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Biome: Desert Lakes") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Biome: Desert Lakes");
-			}
-			if (worldType == 4)
-			{
-				generateSelectPose == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Biome: Snowy Taiga") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Biome: Snowy Taiga");
-			}
-			if (worldType == 5)
-			{
-				generateSelectPose == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Biome: Flat Desert") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Biome: Flat Desert");
-			}
-			if (worldType == 6)
-			{
-				generateSelectPose == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Biome: Flat Snow") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Biome: Flat Snow");
-			}
-			if (worldType == 7)
-			{
-				generateSelectPose == 3 ? DrawText(240, 189, GU_COLOR(1, 1, 0.25, 1), default_size, "Biome: Flat Ocean") : DrawText(240, 189, GU_COLOR(1, 1, 1, 1), default_size, "Biome: Flat Ocean");
-			}
-
-            generateSelectPose == 4 ? DrawText(240,219,GU_COLOR(1,1,0.25,1) ,default_size,"Create New World") : DrawText(240,219,GU_COLOR(1,1,1,1) ,default_size,"Create New World");
-        }
-
-        mRender->SetFont(ENGLISH);
-        mRender->SetFontStyle(default_size ,GU_COLOR(1,1,1,1),0,0x00000000|0x00004000);
-        mRender->DebugPrint(159,79,"%s",newWorldName.c_str());
-        if(seed_1 == 0)
-        {
-            mRender->SetFontStyle(default_size ,GU_COLOR(0.65,0.65,0.65,1),999,0x00000200|0x00004000);
-            if(mRender->GetFontLanguage() == ENGLISH)
-            {
-                mRender->DebugPrint(240,119,"random");
-            }
-        }
-        else
-        {
-            mRender->DebugPrint(159,119,"%s",newWorldSeed.c_str());
-        }
-        mRender->SetDefaultFont();
+    {
+        DrawNewWorld();
     }
     break;
-    case 6://about
+    case 6://converter
     {
-
-
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
-
-        //check for update
-        buttonSprite->SetPosition(240,165);
-        buttonSprite->Draw();
-
-        buttonSprite->SetPosition(240,200);
-        buttonSprite->Draw();
-
-        buttonSprite->SetPosition(240,245);
-        buttonSprite->Draw();
-
-        //back
-        int y_pos = 165;
-        if(converterPos == 1)
-        {
-            y_pos = 200;
-        }
-        if(converterPos == 2)
-        {
-            y_pos = 245;
-        }
-        sbuttonSprite->SetPosition(240,y_pos);
-        sbuttonSprite->Draw();
-
-        sceGuDisable(GU_BLEND);
-        sceGuEnable(GU_DEPTH_TEST);
-
-        if(mRender->GetFontLanguage() == ENGLISH)
-        {
-            if(schematicExists)
-            {
-                DrawText(240,80,GU_COLOR(0.1,0.9,0.1,1),default_big_size,"world.schematic exists!");
-            }
-            else
-            {
-                DrawText(240,80,GU_COLOR(0.9,0.1,0.1,1),default_big_size,"world.schematic doesn't exist!");
-            }
-            if(errorType == 1)
-            {
-                DrawText(240,100,GU_COLOR(0.9,0.1,0.1,1),default_big_size,"invalid schematic size");
-            }
-            else
-            {
-                DrawText(240,100,GU_COLOR(0.9,0.1,0.1,1),default_size,"This may take a while!");
-            }
-
-            if(newW_gameMode == SURVIVAL)
-            {
-                converterPos == 0 ? DrawText(240,174,GU_COLOR(1,1,0.25,1) ,default_size,"Game Mode: Survival") : DrawText(240,174,GU_COLOR(1,1,1,1) ,default_size,"Game Mode: Survival");
-            }
-            if(newW_gameMode == CREATIVE)
-            {
-                converterPos == 0 ? DrawText(240,174,GU_COLOR(1,1,0.25,1) ,default_size,"Game Mode: Creative") : DrawText(240,174,GU_COLOR(1,1,1,1) ,default_size,"Game Mode: Creative");
-            }
-			if(newW_gameMode == HARDCORE)
-            {
-                converterPos == 0 ? DrawText(240,174,GU_COLOR(1,1,0.25,1) ,default_size,"Game Mode: Hardcore") : DrawText(240,174,GU_COLOR(1,1,1,1) ,default_size,"Game Mode: Hardcore");
-            }
-            converterPos == 1 ? DrawText(240,209,GU_COLOR(1,1,0.25,1) ,default_size,"Try to convert") : DrawText(240,209,GU_COLOR(1,1,1,1) ,default_size,"Try to convert");
-            converterPos == 2 ? DrawText(240,254,GU_COLOR(1,1,0.25,1) ,default_size,"Cancel") : DrawText(240,254,GU_COLOR(1,1,1,1) ,default_size,"Cancel");
-
-            DrawText(240,29,GU_COLOR(1,1,1,1) ,default_size,"Converter");
-        }
+        DrawConverter();
     }
     break;
     case 10://New or load map
     {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
 
         buttonSprite->SetPosition(240,100);
         buttonSprite->Draw();
-
         buttonSprite->SetPosition(240,140);
+        buttonSprite->Draw();
+        buttonSprite->SetPosition(240,180);
         buttonSprite->Draw();
 
         sbuttonSprite->SetPosition(240,100+saveSubMenuSelect*40);
@@ -4034,122 +3836,119 @@ void StateMenu::Draw(StateManager* sManager)
             DrawText(240,64,GU_COLOR(1,1,1,1) ,default_size,"Choose Game Mode");
 
             saveSubMenuSelect == 0 ? DrawText(240,109,GU_COLOR(1,1,0.25,1) ,default_size,"Survival") : DrawText(240,109,GU_COLOR(1,1,1,1) ,default_size,"Survival");
-            saveSubMenuSelect == 1 ? DrawText(240,139,GU_COLOR(1,1,0.25,1) ,default_size,"Creative") : DrawText(240,139,GU_COLOR(1,1,1,1) ,default_size,"Creative");
-			saveSubMenuSelect == 2 ? DrawText(240,169,GU_COLOR(1,1,0.25,1) ,default_size,"Hardcore") : DrawText(240,169,GU_COLOR(1,1,1,1) ,default_size,"Hardcore");
+            saveSubMenuSelect == 1 ? DrawText(240,149,GU_COLOR(1,1,0.25,1) ,default_size,"Creative") : DrawText(240,149,GU_COLOR(1,1,1,1) ,default_size,"Creative");
+            saveSubMenuSelect == 2 ? DrawText(240,188,GU_COLOR(1,1,0.25,1) ,default_size,"Hardcore") : DrawText(240,188,GU_COLOR(1,1,1,1) ,default_size,"Hardcore");
         }
     }
     break;
     case 11://textures
     {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
+        // LCE texture pack screen: one full-width list with each pack's own thumbnail, and the
+        // two actions as column-aligned footer buttons. The old version drew 408-wide rows from
+        // x=36 (almost edge to edge) with Select/Cancel centred at x=120/360, which lined up with
+        // nothing -- not the rows, not the plate, not each other.
+        const float btnW = (MenuChrome::kColW - 8.0f) * 0.5f;
+        // Rows end short of the plate's right edge so the scrollbar has a gutter of its own. They
+        // used to run the full column, and the bar was drawn on top of the last 8px of every row.
+        const float listW = MenuChrome::kColW - 14.0f;
+        const float plateRight = MenuChrome::kColX + MenuChrome::kColW + 6.0f;
 
-        for(int x = 0; x < 8; x++)
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+        MenuChrome::DrawHeader();
+        MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX - 6.0f, 38.0f,
+            MenuChrome::kColW + 12.0f, 186.0f);
+
+        // Reported once per entry, not per frame: the window is the only thing that says why this
+        // page can be blank, because "no rows" is otherwise indistinguishable from "the row art
+        // failed to draw".
         {
-            for(int y = 0; y < 5; y++)
+            static int lastStart = -2, lastMax = -2, lastSize = -2;
+            const int size = (int)texturePackList.size();
+            if(tpStart != lastStart || tpMax != lastMax || size != lastSize)
             {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
+                lastStart = tpStart; lastMax = tpMax; lastSize = size;
+                MC_DEBUG_LOG("texture pack page: rows %d..%d of %d\n", tpStart, tpMax, size);
             }
-        }
-
-        //select sprite
-        if(texturePackList.size() > 0)
-        {
-
         }
 
         for(int i = tpStart; i < tpMax; i++)
         {
-            if(i < texturePackList.size())
+            if(i < (int)texturePackList.size())
             {
-                sceGuEnable(GU_BLEND);
+                const float rowY = 46.0f + (float)(i - tpStart) * 60.0f;
+                MenuChrome::DrawPatch(i == tpPos ? MenuChrome::BtnBlue : MenuChrome::RowDark,
+                    MenuChrome::kColX, rowY, listW, 54.0f);
 
-                rectFilledSprite->SetPosition(240,56 - 8 + (tpCurrent * 72) - (tpStart * 72));
-
-                if(i == tpCurrent)
+                // Thumbnail in a recessed slot so the preview does not look pasted on.
+                MenuChrome::DrawPatch(MenuChrome::Slot, MenuChrome::kColX + 4.0f, rowY + 5.0f, 44.0f, 44.0f);
+                Sprite* packSprite = texturePackList[i].packSprite;
+                if(packSprite != NULL)
                 {
-                    rectFilledSprite->Draw();
+                    // pack.png is usually 64x64 while the slot is 44x44, and the sprite drew at
+                    // its native size centred on the slot -- so a thumbnail overhung its recess
+                    // on every side. Fit keeps the aspect and never exceeds the 40px inner face.
+                    packSprite->Fit(40.0f, 40.0f);
+                    sceGuEnable(GU_BLEND);
+                    packSprite->SetPosition(MenuChrome::kColX + 26.0f, rowY + 27.0f);
+                    packSprite->ConstDraw();
+                    sceGuDisable(GU_BLEND);
                 }
 
-                rectEmptySprite->SetPosition(240,56 - 8 + (tpPos * 72) - (tpStart * 72));
-                if(i == tpPos)
-                {
-                    sceGuBlendFunc(GU_ADD, GU_FIX,GU_FIX, 0xFFFFFFFF, 0xFFFFFFFF);
-                    rectEmptySprite->Draw();
-                    sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
-                }
+                const bool active = (i == tpCurrent);
+                // Nudged right of the thumbnail's recess: at +56 the first glyph sat against the
+                // slot's inner edge, so the name looked glued to the picture.
+                const int textX = (int)MenuChrome::kColX + 64;
+                // "Active" lives in the row's top-right, so the name and description stop short of
+                // it; whatever is longer than that is cut with an ellipsis rather than sliding.
+                const int textW = (int)listW - 64 - 54;
+                TextScroll::DrawEllipsis(mRender, textX,
+                    MenuChrome::BaselineFromTop((int)rowY + 8), textW, default_size,
+                    i == tpPos ? GU_COLOR(1,1,1,1) : GU_COLOR(0.95f,0.95f,0.95f,1),
+                    TextScroll::kLeft, texturePackList[i].name.c_str());
+                // The description gets the row's second and third lines, split to fit. It used to
+                // share one scrolling line, which meant a description that fitted was still being
+                // scrolled out from under the name.
+                std::string desc[2];
+                SplitTwoLines(mRender, default_small_size, textW, texturePackList[i].description, desc);
+                const unsigned int descCol = (i == tpPos)
+                    ? GU_COLOR(0.88f,0.90f,1.0f,1) : GU_COLOR(0.66f,0.66f,0.66f,1);
+                TextScroll::DrawStatic(mRender, textX,
+                    MenuChrome::BaselineFromTop((int)rowY + 24, default_small_size), textW,
+                    default_small_size, descCol, TextScroll::kLeft, desc[0].c_str());
+                if(!desc[1].empty())
+                    TextScroll::DrawStatic(mRender, textX,
+                        MenuChrome::BaselineFromTop((int)rowY + 36, default_small_size), textW,
+                        default_small_size, descCol, TextScroll::kLeft, desc[1].c_str());
 
-                Sprite* DrawSprite = texturePackList[i].packSprite;
-                DrawSprite->SetPosition(46,56 - 8 + (i * 72) - (tpStart * 72));
-                DrawSprite->ConstDraw();
-
-                sceGuDisable(GU_BLEND);
-
-                mRender->SetFont(ENGLISH);
-                if(i == tpPos)
-                {
-                    mRender->SetFontStyle(default_big_size,GU_COLOR(0.25,0.25,0,1),0,0x00000000);
-                    mRender->DebugPrint(94,52 - 8 + (i * 72) - (tpStart * 72),"%s",texturePackList[i].name.c_str());
-
-                    mRender->SetFontStyle(default_big_size,GU_COLOR(1,1,0,1),0,0x00000000);
-                    mRender->DebugPrint(92,50 - 8 + (i * 72) - (tpStart * 72),"%s",texturePackList[i].name.c_str());
-
-                    mRender->SetFontStyle(default_size,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                    mRender->DebugPrint(92,50 - 8 + (i * 72) - (tpStart * 72) + 18,"%s",texturePackList[i].description.c_str());
-                }
-                else
-                {
-                    mRender->SetFontStyle(default_big_size,GU_COLOR(0.25,0.25,0.25,1),0,0x00000000);
-                    mRender->DebugPrint(94,52 - 8 + (i * 72) - (tpStart * 72),"%s",texturePackList[i].name.c_str());
-
-                    mRender->SetFontStyle(default_big_size,GU_COLOR(1,1,1,1),0,0x00000000);
-                    mRender->DebugPrint(92,50 - 8 + (i * 72) - (tpStart * 72),"%s",texturePackList[i].name.c_str());
-
-                    mRender->SetFontStyle(default_size,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                    mRender->DebugPrint(92,50 - 8 + (i * 72) - (tpStart * 72) + 18,"%s",texturePackList[i].description.c_str());
-                }
-                mRender->SetDefaultFont();
+                if(active)
+                    DrawTextRight((int)(MenuChrome::kColX + listW - 8.0f),
+                        MenuChrome::BaselineFromTop((int)rowY + 8, default_small_size),
+                        GU_COLOR(1,1,0.45f,1), default_small_size, "Active");
             }
         }
 
+        MenuChrome::DrawScrollbar(MenuChrome::CenteredScrollX(MenuChrome::kColX + listW, plateRight),
+            46.0f, 172.0f, tpStart, tpMax - tpStart, (int)texturePackList.size());
 
-
-        buttonSprite->SetPosition(120,254);
-        buttonSprite->Draw();
-
-        buttonSprite->SetPosition(360,254);
-        buttonSprite->Draw();
-
-
-        sbuttonSprite->SetPosition(120+(tpSelectPos * 240),254);
-        sbuttonSprite->Draw();
+        MenuChrome::DrawPatch(tpSelectPos == 0 ? MenuChrome::BtnBlue : MenuChrome::BtnGray,
+            MenuChrome::kColX, MenuChrome::kFooterY, btnW, MenuChrome::kFooterH);
+        MenuChrome::DrawPatch(tpSelectPos == 1 ? MenuChrome::BtnBlue : MenuChrome::BtnGray,
+            MenuChrome::kColX + btnW + 8.0f, MenuChrome::kFooterY, btnW, MenuChrome::kFooterH);
 
         sceGuDisable(GU_BLEND);
         sceGuEnable(GU_DEPTH_TEST);
 
-        if(mRender->GetFontLanguage() == ENGLISH)
-        {
-            tpSelectPos == 0 ? DrawText(120,263,GU_COLOR(1,1,0.25,1),default_size,"Select") : DrawText(120,263,GU_COLOR(1,1,1,1),default_size,"Select");
-            tpSelectPos == 1 ? DrawText(360,263,GU_COLOR(1,1,0.25,1) ,default_size,"Cancel") : DrawText(360,263,GU_COLOR(1,1,1,1) ,default_size,"Cancel");
-        }
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+            GU_COLOR(0.12f,0.12f,0.14f,1), default_size, "Texture Packs");
+        DrawText((int)(MenuChrome::kColX + btnW * 0.5f), MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+            tpSelectPos == 0 ? GU_COLOR(1,1,1,1) : GU_COLOR(0.14f,0.14f,0.16f,1), default_size, "Select");
+        DrawText((int)(MenuChrome::kColX + btnW + 8.0f + btnW * 0.5f), MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+            tpSelectPos == 1 ? GU_COLOR(1,1,1,1) : GU_COLOR(0.14f,0.14f,0.16f,1), default_size, "Import");
     }
 	break;
 	case 12://select world HOST
     {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        for(int x = 0; x < 8; x++)
-        {
-            for(int y = 0; y < 5; y++)
-            {
-                backSprite->SetPosition(x*64,y*64);
-                backSprite->Draw();
-            }
-        }
+        MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
 
         if(saveSubmenu) // delete world
         {
@@ -4224,7 +4023,7 @@ void StateMenu::Draw(StateManager* sManager)
         }
         smallButton == true ? sbuttonSmallSprite->Draw() : sbuttonSprite->Draw();
 
-        blackBackground->Draw();
+        MenuChrome::DrawListWell(blackBackground, 240.0f, 116.0f);
 
         //select sprite
         if(saveFilesList.size() > 0)
@@ -4257,15 +4056,15 @@ void StateMenu::Draw(StateManager* sManager)
                         {
                             case 0:
                             mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Survival mode (%i KB)",saveFilesList[i].saveSize/1024);
+                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Survival mode (%i KB)",StoredKB(saveFilesList[i].saveSize));
                             break;
                             case 1:
                             mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Creative mode (%i KB)",saveFilesList[i].saveSize/1024);
+                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Creative mode (%i KB)",StoredKB(saveFilesList[i].saveSize));
                             break;
                             case 2:
                             mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Hardcore mode (%i KB)",saveFilesList[i].saveSize/1024);
+                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Hardcore mode (%i KB)",StoredKB(saveFilesList[i].saveSize));
                             break;
                         }
                     }
@@ -4296,15 +4095,15 @@ void StateMenu::Draw(StateManager* sManager)
                         {
                             case 0:
                             mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Survival mode (%i KB)",saveFilesList[i].saveSize/1024);
+                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Survival mode (%i KB)",StoredKB(saveFilesList[i].saveSize));
                             break;
                             case 1:
                             mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Creative mode (%i KB)",saveFilesList[i].saveSize/1024);
+                            mRender->DebugPrint(30,78 + (i * 41) - (loadSaveStart * 41),"Creative mode (%i KB)",StoredKB(saveFilesList[i].saveSize));
                             break;
                             case 2:
                             mRender->SetFontStyle(0.5f,GU_COLOR(0.5,0.5,0.5,1),0,0x00000000);
-                            mRender->DebugPrint(30,78  + (i * 41) - (loadSaveStart * 41),"Hardcore mode (%i KB)",saveFilesList[i].saveSize/1024);
+                            mRender->DebugPrint(30,78  + (i * 41) - (loadSaveStart * 41),"Hardcore mode (%i KB)",StoredKB(saveFilesList[i].saveSize));
                             break;
                         }
                     }
@@ -4319,7 +4118,7 @@ void StateMenu::Draw(StateManager* sManager)
         {
             if(saveSubmenu)
             {
-                saveSubMenuSelect == 0 ? DrawText(240,219,GU_COLOR(1,1,0.25,1) ,default_size,"Are you sure?") : DrawText(240,219,GU_COLOR(1,1,1,1) ,default_size,"Are you sure?");
+                saveSubMenuSelect == 0 ? DrawText(240,218,GU_COLOR(1,1,0.25,1) ,default_size,"Are you sure?") : DrawText(240,218,GU_COLOR(1,1,1,1) ,default_size,"Are you sure?");
                 saveSubMenuSelect == 1 ? DrawText(240,244,GU_COLOR(1,1,0.25,1) ,default_size,"Yes") : DrawText(240,244,GU_COLOR(1,1,1,1) ,default_size,"Yes");
                 saveSubMenuSelect == 2 ? DrawText(240,269,GU_COLOR(1,1,0.25,1) ,default_size,"No") : DrawText(240,269,GU_COLOR(1,1,1,1) ,default_size,"No");
             }
@@ -4342,73 +4141,221 @@ void StateMenu::Draw(StateManager* sManager)
     }
     break;
     }
+
+    // Button hints on the launcher pages the in-game bar cannot reach. Menu input is
+    // the raw pad (not the settings' keybinds, which only apply in game), so these
+    // icons name the physical buttons the menu code actually tests. The news page
+    // (menuState 3) is deliberately absent: its only in-focus controls are the
+    // Up/Down hints drawn inside the changelog box itself, and only while focused.
+    if(menuState == 6)
+    {
+        const ButtonHints::Item hints[] = {
+            {ButtonHints::Dpad, -1, "MOVE"},
+            {ButtonHints::Cross, -1, "SELECT"},
+        };
+        ButtonHints::DrawHintBar(6.0f, 240.0f, hints, 2);
+    }
+
+    if(keyboard.active) keyboard.draw(mRender,field==WorldSeed ? "Seed" : field==Rename ? "Rename" : "Name");
     mRender->EndFrame();
+}
+
+// Is this path a world save?
+//
+// A world is identified on the card by ONE file: the tiny uncompressed header `Save/worldN.lms`
+// (four bytes of version, the game mode, the locked flag, then the 50-byte name). Everything else
+// that belongs to it hangs off that name -- `worldN.lmsc` is the gzipped world data and
+// `worldN.lmsd/` is the streamed column directory.
+//
+// The test is the suffix, not a substring, and that distinction is the whole reason this function
+// exists. The scanner used to reject only names containing ".lmsc" and accept everything else, so
+// `Save/achievements.dat` -- which Achievements writes into the same folder -- went into the world
+// list. It then got read as a header: its first bytes became a "version", the bytes after them a
+// "name", and the select-world screen offered a world entry pointing at an achievements file.
+// Selecting it loaded nothing recognisable. A file is a world when its name ENDS in ".lms" and not
+// otherwise; `.lmsd` (a directory, already excluded by the regular-file check) and `.lmsc` do not
+// end in it, and neither do any of the game's other `.dat` files.
+static bool IsWorldSavePath(const std::string& path)
+{
+    // Shortest possible name is "x.lms".
+    if(path.size() < 5)
+        return false;
+
+    std::string ext = path.substr(path.size() - 4);
+    for(size_t i = 0; i < ext.size(); i++)
+    {
+        if(ext[i] >= 'A' && ext[i] <= 'Z')
+            ext[i] = (char)(ext[i] - 'A' + 'a');
+    }
+    return ext == ".lms";
+}
+
+// Bytes on the card for one world: the header, the player file, the snapshot and every
+// column. The player file alone is often under a kilobyte, which the old "/ 1024" showed as 0.
+static int SaveBytes(const std::string& path)
+{
+    SceIoStat st;
+    if(sceIoGetstat(SaveIoPath(path), &st) < 0 || st.st_size <= 0)
+        return 0;
+    return (int)st.st_size;
+}
+
+static int WorldStoredBytes(const std::string& lmsPath)
+{
+    int total = SaveBytes(lmsPath) + SaveBytes(lmsPath + "c") + SaveBytes(lmsPath + "t");
+
+    char dir[512];
+    std::string dname = lmsPath + "d";
+    MC_ResolvePath(dname.c_str(), dir, (int)sizeof(dir));
+    SceUID fd = sceIoDopen(dir);
+    if(fd >= 0)
+    {
+        SceIoDirent ent;
+        memset(&ent, 0, sizeof(ent));
+        while(sceIoDread(fd, &ent) > 0)
+        {
+            if(ent.d_name[0] != '\0' && ent.d_name[0] != '.')
+            {
+                const bool isReg = FIO_S_ISREG(ent.d_stat.st_mode) || (ent.d_stat.st_attr & FIO_SO_IFREG) != 0;
+                if(isReg && ent.d_stat.st_size > 0)
+                    total += (int)ent.d_stat.st_size;
+            }
+            memset(&ent, 0, sizeof(ent));
+        }
+        sceIoDclose(fd);
+    }
+    return total;
+}
+
+static int StoredKB(int bytes)
+{
+    if(bytes <= 0)
+        return 0;
+    return (bytes + 1023) / 1024;
 }
 
 //additional functions
 void StateMenu::ScanSaveFiles(const char* dirName)
 {
+    WorldThumbReleaseLoaded();
     //clear list with save files
     saveFilesList.clear();
 
-    DIR *Dir = opendir(dirName);
-    if (Dir == NULL)
-        return;
-
-    struct dirent *DirEntry;
-    while((DirEntry = readdir(Dir)) != NULL)
+    char dirPath[512];
+    MC_ResolvePath(dirName, dirPath, (int)sizeof(dirPath));
+    SceUID dir = sceIoDopen(dirPath);
+    if (dir < 0)
     {
-        SaveFile newSaveFile;
-        std::string plik = dirName;
-        plik += DirEntry->d_name;
-
-        struct stat st;
-        if (stat(plik.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
-            continue;
-
-        //dont load lmsc files
-        size_t found = plik.find(".lmsc");
-        size_t found2 = plik.find(".LMSc");
-        if(found==std::string::npos && found2==std::string::npos)
-        {
-            newSaveFile.fileName = plik;
-            saveFilesList.push_back(newSaveFile);
-        }
+        // A new install has no Save folder. Returning here left nextSaveFileName
+        // empty, so the world never got a place to write chunks, and walking away
+        // deleted them. The folder is created when the world starts.
+        nextSaveFileNumber = 1;
+        nextSaveFileName = std::string(dirName) + "world1.lms";
+        MC_DEBUG_LOG("save scan %s: folder missing (%08x), next=%s\n", dirPath, (unsigned)dir, nextSaveFileName.c_str());
+        return;
     }
 
-    closedir(Dir);
+    SceIoDirent ent;
+    memset(&ent, 0, sizeof(ent));
+    while(sceIoDread(dir, &ent) > 0)
+    {
+        if(ent.d_name[0] == '\0' || ent.d_name[0] == '.')
+        {
+            memset(&ent, 0, sizeof(ent));
+            continue;
+        }
+
+        // newlib stat() reports a mode sceIo did not fill the POSIX way, and S_ISREG then
+        // rejected every real save. The kernel's own flags are what this walk trusts.
+        const bool isDir = FIO_S_ISDIR(ent.d_stat.st_mode) || (ent.d_stat.st_attr & FIO_SO_IFDIR) != 0;
+        const bool isReg = FIO_S_ISREG(ent.d_stat.st_mode) || (ent.d_stat.st_attr & FIO_SO_IFREG) != 0;
+        if(isDir || !isReg)
+        {
+            memset(&ent, 0, sizeof(ent));
+            continue;
+        }
+
+        std::string plik = dirName;
+        plik += ent.d_name;
+
+        if(!IsWorldSavePath(plik))
+        {
+            MC_DEBUG_LOG("save scan skip '%s': not a .lms name\n", plik.c_str());
+            memset(&ent, 0, sizeof(ent));
+            continue;
+        }
+
+        SaveFile newSaveFile;
+        newSaveFile.fileName = plik;
+        newSaveFile.saveVersion = 0;
+        newSaveFile.compression = false;
+        newSaveFile.worldGameMode = 0;
+        newSaveFile.worldName[0] = '\0';
+        newSaveFile.locked = false;
+        newSaveFile.saveSize = 0;
+        saveFilesList.push_back(newSaveFile);
+        memset(&ent, 0, sizeof(ent));
+    }
+
+    sceIoDclose(dir);
 
 
     //now update all info in save files
-    for(unsigned int i = 0; i < saveFilesList.size(); i++)
+    //
+    // A header that cannot be read in full is not a world, so the entry is dropped rather than left
+    // half-filled. That matters past the list itself: rename, delete and play all act on
+    // saveFilesList[loadSavePos], and they read worldName/worldGameMode/locked straight out of it --
+    // acting on uninitialised fields is how a broken list turns into a rename that writes rubbish
+    // over a real save.
+    for(unsigned int i = 0; i < saveFilesList.size(); )
     {
+        bool headerOk = false;
         FILE * pFile;
-        pFile = fopen(saveFilesList[i].fileName.c_str(),"rb");
+        pFile = fopen(SaveIoPath(saveFilesList[i].fileName),"rb");
 
         if(pFile != NULL)
         {
-            //version
-            fread(&saveFilesList[i].saveVersion,sizeof(int),1,pFile);
-
-            fread(&saveFilesList[i].worldGameMode,sizeof(char),1,pFile);
-
-            fread(&saveFilesList[i].locked,sizeof(bool),1,pFile);
-            //name
-            fread(saveFilesList[i].worldName,sizeof(char),50,pFile);
-
-            if(saveFilesList[i].saveVersion >= 2)
-                saveFilesList[i].compression = true;
-            else
-                saveFilesList[i].compression = false;
+            // The name is 50 bytes, so a full read returns 50, not 1. Comparing it with 1
+            // dropped every real world and left the select screen empty.
+            if(fread(&saveFilesList[i].saveVersion,sizeof(int),1,pFile) == 1 &&
+               fread(&saveFilesList[i].worldGameMode,sizeof(char),1,pFile) == 1 &&
+               fread(&saveFilesList[i].locked,sizeof(bool),1,pFile) == 1 &&
+               fread(saveFilesList[i].worldName,sizeof(char),50,pFile) == 50)
+            {
+                // Version 1 is the oldest format still readable; anything below it is a file that
+                // happened to end in ".lms" rather than a save.
+                headerOk = (saveFilesList[i].saveVersion >= 1);
+                saveFilesList[i].worldName[49] = '\0';
+            }
 
             fclose(pFile);
         }
 
-        saveFilesList[i].saveSize = fileSize(saveFilesList[i].fileName+"c");
+        if(!headerOk)
+        {
+            MC_DEBUG_LOG("save scan drop '%s': header unreadable\n", saveFilesList[i].fileName.c_str());
+            saveFilesList.erase(saveFilesList.begin() + i);
+            continue;
+        }
+
+        if(saveFilesList[i].saveVersion >= 2)
+            saveFilesList[i].compression = true;
+        else
+            saveFilesList[i].compression = false;
+
+        saveFilesList[i].saveSize = WorldStoredBytes(saveFilesList[i].fileName);
+        i++;
     }
 
     //set next save name and numer
     nextSaveFileNumber = saveFilesList.size() + 1;
+    {
+        MC_DEBUG_LOG("save scan %s: %d world(s)\n", dirName, (int)saveFilesList.size());
+        for(unsigned int i = 0; i < saveFilesList.size(); i++)
+            MC_DEBUG_LOG("  world %d: %s version=%d name='%s'\n", (int)i,
+                         saveFilesList[i].fileName.c_str(), saveFilesList[i].saveVersion,
+                         saveFilesList[i].worldName);
+    }
     {
         //ride thru all saves and check if i can use new name
         char liczba[3];
@@ -4624,7 +4571,26 @@ static void BindSheet(Aurora::Graphics::Image* sheet)
     sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGBA);
     sceGuTexFilter(GU_NEAREST, GU_NEAREST);
     sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+    // texture-manager default: UVs are normalised, so the scale must be 1. Leaving whatever
+    // the previous draw left here is what made a skin icon sample one texel and stretch it.
+    sceGuTexScale(1.0f, 1.0f);
+    sceGuTexOffset(0.0f, 0.0f);
     sceGuTexImage(0, sheet->power2Width, sheet->power2Height, sheet->power2Width, sheet->ImageData);
+
+	// These draws use sceGuDrawArray, which does not upload sceGum's matrices to the GE the way
+	// sceGumDrawArray would. Skin previews leave a perspective view behind, so restate 2D and
+	// flush it here or the icons land wherever the last 3D projection put them. Depth and cull
+	// have to go too: the panorama leaves both on, and either one hides the quad completely.
+	sceGuDisable(GU_DEPTH_TEST);
+	sceGuDisable(GU_CULL_FACE);
+	sceGumMatrixMode(GU_PROJECTION);
+	sceGumLoadIdentity();
+	sceGumOrtho(0, 480, 272, 0, -30, 30);
+	sceGumMatrixMode(GU_VIEW);
+	sceGumLoadIdentity();
+	sceGumMatrixMode(GU_MODEL);
+	sceGumLoadIdentity();
+	sceGumUpdateMatrix();
 }
 
 static void DrawIconQuad(Aurora::Graphics::Image* icon, float x, float y, float w, float h)
@@ -4632,10 +4598,15 @@ static void DrawIconQuad(Aurora::Graphics::Image* icon, float x, float y, float 
     if(icon == NULL || icon->ImageData == NULL)
         return;
     BindSheet(icon);
+    // Normalised over the POWER-OF-TWO allocation, which is what the GE samples. Passing
+    // icon->Width here (the old code) asked for 16 whole textures across the quad, which
+    // CLAMP resolved into a single stretched texel column -- the "blurry skin" tiles.
     SkinVert* v = (SkinVert*)sceGuGetMemory(2 * sizeof(SkinVert));
-    v[0].u = 0;                  v[0].v = 0;                   v[0].x = x;     v[0].y = y;     v[0].z = 0;
-    v[1].u = (float)icon->Width; v[1].v = (float)icon->Height; v[1].x = x + w; v[1].y = y + h; v[1].z = 0;
-    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, 0, v);
+    v[0].u = 0; v[0].v = 0; v[0].x = x; v[0].y = y; v[0].z = 0;
+    v[1].u = (float)icon->Width / (float)icon->power2Width;
+    v[1].v = (float)icon->Height / (float)icon->power2Height;
+    v[1].x = x + w; v[1].y = y + h; v[1].z = 0;
+    sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, 2, 0, v);
     TextureManager::Instance()->InvalidateCurrentTexture();
 }
 
@@ -4655,8 +4626,14 @@ static void DrawSheetCell(int texture, int cellU, int cellV, float cx, float cy,
     float y0 = floorf(cy + 0.5f) - 8.0f;
     float sx[4] = {x0, x0 + 16, x0 + 16, x0};
     float sy[4] = {y0, y0, y0 + 16, y0 + 16};
-    float su[4] = {(float)cellU, (float)cellU + 16, (float)cellU + 16, (float)cellU};
-    float sv[4] = {(float)cellV, (float)cellV, (float)cellV + 16, (float)cellV + 16};
+    // Normalised over the power-of-two allocation: texScale is 1 and the GE samples the padded
+    // texture, so raw sheet pixels would clamp to a single texel.
+    const float iw = (float)sheet->power2Width;
+    const float ih = (float)sheet->power2Height;
+    float su[4] = {(float)cellU / iw, (float)(cellU + 16) / iw,
+                   (float)(cellU + 16) / iw, (float)cellU / iw};
+    float sv[4] = {(float)cellV / ih, (float)cellV / ih,
+                   (float)(cellV + 16) / ih, (float)(cellV + 16) / ih};
     int order[6] = {0, 1, 2, 0, 2, 3};
     SkinVert* v = (SkinVert*)sceGuGetMemory(6 * sizeof(SkinVert));
     for(int i = 0; i < 6; i++)
@@ -4669,7 +4646,7 @@ static void DrawSheetCell(int texture, int cellU, int cellV, float cx, float cy,
     sceGuEnable(GU_BLEND);
     sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
     sceGuDisable(GU_CULL_FACE);
-    sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 6, 0, v);
+    sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, 6, 0, v);
     sceGuEnable(GU_CULL_FACE);
     sceGuDisable(GU_BLEND);
     TextureManager::Instance()->InvalidateCurrentTexture();
@@ -4719,33 +4696,26 @@ void StateMenu::BuildSkinIcons()
 
 void StateMenu::DrawSkinStage()
 {
+    // LCE two-pane layout, inside the shared column: skin grid on the left, the live model
+    // on the right, and the two actions as column-aligned footer buttons. Every edge below
+    // comes from kColX/kColW or from the grid arithmetic, so nothing floats out of its plate
+    // the way the old 0.45-scaled sprite buttons did.
     const int columns = 4;
     const int rows = 3;
-    const float gridX = 42.0f;
-    const float gridY = 36.0f;
-    const float tileW = 52.0f;
-    const float tileH = 72.0f;
-    const float stepX = 56.0f;
-    const float stepY = 76.0f;
-    const float viewX = 276.0f;
-    const float viewY = 32.0f;
-    const float viewW = 196.0f;
-    const float viewH = 162.0f;
-    const unsigned int accent = GU_RGBA(96, 214, 72, 255);
+    const float gridX = 64.0f;
+    const float gridY = 48.0f;
+    const float tileW = 44.0f;
+    const float tileH = 56.0f;
+    const float stepX = 50.0f;
+    const float stepY = 62.0f;
+    const float viewX = 274.0f;
+    const float viewY = 44.0f;
+    const float viewW = 148.0f;
+    const float viewH = 148.0f;
+    const float btnW = (MenuChrome::kColW - 8.0f) * 0.5f;
 
-    sceGuDisable(GU_DEPTH_TEST);
-    sceGuEnable(GU_BLEND);
-    sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
-    sceGuColor(GU_COLOR(1, 1, 1, 1.0f));
-
-    for(int x = 0; x < 8; x++)
-    {
-        for(int y = 0; y < 5; y++)
-        {
-            backSprite->SetPosition(x * 64, y * 64);
-            backSprite->Draw();
-        }
-    }
+    MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+    MenuChrome::DrawHeader();
 
     sceGumMatrixMode(GU_MODEL);
     sceGumLoadIdentity();
@@ -4755,60 +4725,56 @@ void StateMenu::DrawSkinStage()
     int count = (int)skinList.size();
     const char* equipped = TextureHelper::Instance()->PlayerSkinName();
 
-    // Title bar, body, side tabs, grid well, preview stage, info panel.
-    DrawScreenRect(4, 4, 472, 22, GU_RGBA(198, 198, 198, 255));
-    DrawScreenRect(4, 24, 472, 2, GU_RGBA(120, 120, 120, 255));
-    DrawScreenRect(396, 8, 76, 14, GU_RGBA(70, 70, 74, 255));
-    DrawScreenRect(4, 26, 472, 242, GU_RGBA(44, 44, 48, 240));
-    DrawScreenRect(8, 32, 28, 232, GU_RGBA(58, 58, 64, 255));
-    DrawScreenRect(40, 32, 232, 232, GU_RGBA(26, 26, 30, 255));
-    DrawScreenRect(viewX, viewY, viewW, viewH, GU_RGBA(14, 16, 14, 255));
-    DrawScreenRect(viewX, 198, viewW, 66, GU_RGBA(30, 30, 34, 255));
-    DrawFrame(viewX, 198, viewW, 66, 1, GU_RGBA(80, 80, 86, 255));
+    // Grid plate and preview plate, sized from the tile arithmetic rather than guessed.
+    // The grid ends at 230 so it stops clear of the footer buttons at 232 instead of running 4px
+    // under them.
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, gridX - 8.0f, gridY - 8.0f,
+        columns * stepX - (stepX - tileW) + 16.0f, rows * stepY - (stepY - tileH) + 10.0f);
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, viewX - 6.0f, viewY - 6.0f,
+        viewW + 12.0f, 192.0f);
+    DrawScreenRect(viewX, viewY, viewW, viewH, GU_RGBA(14, 16, 14, 230));
 
-    for(int tab = 0; tab < 2; tab++)
-    {
-        float ty = 38.0f + tab * 30.0f;
-        unsigned int fill = (tab == 0) ? GU_RGBA(96, 96, 104, 255) : GU_RGBA(72, 72, 78, 255);
-        DrawScreenRect(10, ty, 24, 24, fill);
-        if(skinFocus == 2 && skinTab == tab)
-            DrawFrame(9, ty - 1, 26, 26, 2, accent);
-    }
     int equippedIndex = 0;
     for(int i = 0; i < count; i++)
     {
         if(equipped != NULL && skinList[i] == equipped)
             equippedIndex = i;
     }
-    if(equippedIndex < (int)sSkinIcons.size())
-        DrawIconQuad(sSkinIcons[equippedIndex], 16, 40, 10, 20);
 
     for(int shown = 0; shown < columns * rows; shown++)
     {
         int index = skinStart * columns + shown;
         if(index >= count)
-            break;
-        float x = gridX + (shown % columns) * stepX;
-        float y = gridY + (shown / columns) * stepY;
-        DrawScreenRect(x, y, tileW, tileH, GU_RGBA(72, 72, 78, 255));
-        DrawScreenRect(x + 2, y + 2, tileW - 4, tileH - 4, GU_RGBA(92, 92, 98, 255));
+    break;
+        const float x = gridX + (shown % columns) * stepX;
+        const float y = gridY + (shown / columns) * stepY;
+
+        // Recessed LCE slot, then the focused/equipped state drawn ON the slot rather than
+        // as a loose yellow rectangle around it.
+        MenuChrome::DrawPatch(index == skinPos ? MenuChrome::BtnBlue : MenuChrome::Slot,
+            x, y, tileW, tileH);
+
         if(index < (int)sSkinIcons.size())
-            DrawIconQuad(sSkinIcons[index], x + 10, y + 4, 32, 64);
-        if(index == equippedIndex)
-            DrawScreenRect(x + tileW - 9, y + 3, 6, 6, accent);
-        if(index == skinPos)
         {
-            unsigned int ring = (skinFocus == 0) ? accent : GU_RGBA(60, 130, 50, 255);
-            DrawFrame(x - 1, y - 1, tileW + 2, tileH + 2, 3, ring);
+            // Body icon is 16x32 pixels; drawn at 2x, centred in the slot with room for the
+            // equipped tick under it.
+            DrawIconQuad(sSkinIcons[index], x + (tileW - 24.0f) * 0.5f, y + 3.0f, 24.0f, 48.0f);
         }
+
+        if(index == equippedIndex)
+            MenuChrome::DrawPatch(MenuChrome::Check, x + tileW - 15.0f, y + tileH - 15.0f, 12.0f, 12.0f);
     }
 
-    if(skinFocus == 1)
-        DrawFrame(viewX, viewY, viewW, viewH, 2, accent);
+    // The preview pane has no focus ring any more: it is always showing the highlighted skin, and
+    // turning the figure works from the grid too. A ring here only made it look selectable.
 
-    unsigned int equipFill = (skinFocus == 1) ? accent : GU_RGBA(70, 70, 76, 255);
-    DrawScreenRect(viewX + 4, 238, 94, 22, equipFill);
-    DrawScreenRect(viewX + 102, 238, 90, 22, GU_RGBA(200, 200, 200, 255));
+    // Actions: two column-aligned footer buttons, exactly like every other screen's footer,
+    // instead of the 0.45-scaled sprites that used to sit under the preview. skinFocus == 1 is
+    // the footer row now (skinTab picks which of the two is lit); the preview is not a stop.
+    MenuChrome::DrawPatch(skinFocus == 1 && skinTab == 0 ? MenuChrome::BtnBlue : MenuChrome::BtnGray,
+        MenuChrome::kColX, MenuChrome::kFooterY, btnW, MenuChrome::kFooterH);
+    MenuChrome::DrawPatch(skinFocus == 1 && skinTab == 1 ? MenuChrome::BtnBlue : MenuChrome::BtnGray,
+        MenuChrome::kColX + btnW + 8.0f, MenuChrome::kFooterY, btnW, MenuChrome::kFooterH);
 
     if(skinPos != sSkinPreviewFor)
     {
@@ -4843,7 +4809,11 @@ void StateMenu::DrawSkinStage()
             sceGuTexWrap(GU_CLAMP, GU_CLAMP);
             sceGuTexImage(0, sSkinPreview->power2Width, sSkinPreview->power2Height, sSkinPreview->power2Width, sSkinPreview->ImageData);
             sceGuColor(0xFFFFFFFF);
-            sceGuScissor((int)viewX + 2, (int)viewY + 2, (int)(viewX + viewW) - 2, (int)(viewY + viewH) - 2);
+            // sceGuScissor takes x, y, WIDTH, HEIGHT (not right/bottom), so the preview's box is
+            // its size less the 2px inset on each side. Passing the right edge as the width made
+            // the clip start at viewX and run to viewX + (viewX + viewW), i.e. past the slot.
+            sceGuScissor((int)viewX + 2, (int)viewY + 2,
+                (int)viewW - 4, (int)viewH - 4);
 
             // About 125 px tall, raised clear of the hint line, looking slightly down at it.
             sceGumMatrixMode(GU_PROJECTION);
@@ -4853,7 +4823,9 @@ void StateMenu::DrawSkinStage()
             sceGumLoadIdentity();
             sceGumMatrixMode(GU_MODEL);
             sceGumLoadIdentity();
-            ScePspFVector3 place = {2.2f, 0.49f, -9.0f};
+            // Smaller framing than before: the preview pane is now 148 wide inside the shared
+            // column rather than 200, so the camera is pulled back to keep the whole figure in it.
+            ScePspFVector3 place = {2.2f, 0.49f, -10.4f};
             sceGumTranslate(&place);
             sceGumRotateX(0.14f);
             sceGumRotateY(skinSpin);
@@ -4872,40 +4844,103 @@ void StateMenu::DrawSkinStage()
         }
     }
 
+    // L and R beside the figure: they are what turns it, and nothing on screen said so. Each sits in
+    // the empty margin between the pane's edge and the figure (which is ~58px wide at its widest),
+    // level with its middle, so neither can cover it.
+    sceGuEnable(GU_BLEND);
+    sceGuColor(GU_COLOR(1, 1, 1, 1));
+    {
+        const float iconY = viewY + viewH * 0.5f - 8.0f;
+        ButtonHints::DrawIcon(ButtonHints::L, viewX + 10.0f, iconY);
+        ButtonHints::DrawIcon(ButtonHints::R, viewX + viewW - 26.0f, iconY);
+    }
+
     // Text over the stage would fail the depth test against the figure.
-    sceGuDisable(GU_BLEND);
+        sceGuDisable(GU_BLEND);
     sceGuDisable(GU_DEPTH_TEST);
 
-    // Each label's y is its box's centre plus 9 (0.5 text) or 7 (0.35 text); see DrawPrompt.
-    const int stageX = (int)(viewX + viewW / 2);
-    DrawText(64, 24, GU_COLOR(0.2f, 0.2f, 0.2f, 1), default_size, "Skins");
-    DrawText(434, 22, GU_COLOR(1, 1, 1, 1), default_small_size, "%d skin%s", count, count == 1 ? "" : "s");
-    DrawText(22, 88, GU_COLOR(1, 1, 1, 1), default_size, "+");
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+        GU_COLOR(0.12f, 0.12f, 0.14f, 1), default_size, "Skins");
 
+    // Row counter in the header band, right-aligned. It used to sit at y=202 inside the band
+    // below the preview, which is where the name and status now go, and three lines in 38px
+    // is not a fit. The header has the room and it is where a page indicator belongs anyway.
     int totalRows = (count + columns - 1) / columns;
     if(totalRows > rows)
-        DrawText(240, 22, GU_COLOR(0.25f, 0.25f, 0.25f, 1), default_small_size, "row %d of %d", skinStart + 1, totalRows - rows + 1);
+        DrawTextRight((int)(MenuChrome::kColX + MenuChrome::kColW - 10.0f),
+            MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7, default_small_size),
+            GU_COLOR(0.30f, 0.30f, 0.32f, 1), default_small_size,
+            "%d/%d", skinStart + 1, totalRows - rows + 1);
 
     if(skinPos >= 0 && skinPos < count)
     {
-        std::string name = SkinShortName(skinList[skinPos], 16, true);
-        DrawText(stageX, 217, GU_COLOR(1, 1, 1, 1), default_size, "%s", name.c_str());
-        if(skinMessage.size() > 0)
-            DrawText(stageX, 231, GU_COLOR(1, 0.8f, 0.4f, 1), default_small_size, "%s", skinMessage.c_str());
-        else if(equipped != NULL && skinList[skinPos] == equipped)
-            DrawText(stageX, 231, GU_COLOR(0.45f, 0.9f, 0.35f, 1), default_small_size, "Equipped");
-        else if(skinList[skinPos] == "Steve")
-            DrawText(stageX, 231, GU_COLOR(0.8f, 0.8f, 0.8f, 1), default_small_size, "Built in");
-        else
-            DrawText(stageX, 231, GU_COLOR(0.8f, 0.8f, 0.8f, 1), default_small_size, "From your Skins folder");
-    }
-    DrawPrompt((int)viewX + 51, 258, GU_COLOR(1, 1, 1, 1), default_size, "{X} Equip");
-    DrawPrompt((int)viewX + 147, 258, GU_COLOR(0.2f, 0.2f, 0.2f, 1), default_size, "{S} Import");
+        // The whole name, not a 16-character stub; the caption scrolls if a long file name does
+        // not fit the pane.
+        std::string name = SkinShortName(skinList[skinPos], 48, true);
 
-    if(skinFocus == 1)
-        DrawPrompt(stageX, (int)(viewY + viewH) - 3, GU_COLOR(0.85f, 0.85f, 0.85f, 1), default_size, "{<}{>} Turn      {O} Back");
-    else if(skinFocus == 0)
-        DrawPrompt(stageX, (int)(viewY + viewH) - 3, GU_COLOR(0.7f, 0.7f, 0.7f, 1), default_size, "{X} View");
+        std::string status;
+        unsigned int statusCol = GU_COLOR(0.82f, 0.82f, 0.82f, 1);
+        if(skinMessage.size() > 0)
+        {
+            status = skinMessage;
+            statusCol = GU_COLOR(1, 0.8f, 0.4f, 1);
+        }
+        else if(equipped != NULL && skinList[skinPos] == equipped)
+        {
+            status = "Equipped";
+            statusCol = GU_COLOR(1, 1, 0.35f, 1);
+        }
+        else if(skinList[skinPos] == "Steve")
+            status = "Built in";
+        else
+            status = "Skins folder";
+
+        // One caption, centred in the band between the bottom of the player cut (viewY + viewH)
+        // and the bottom edge of the main panel: that is the gap the console puts "STEVE
+        // Equipped" in. Name and status are measured as a pair and placed around the pane's
+        // centre, so the composite reads as a single centred line rather than two stacked ones
+        // straddling the panel border the way the old 213/223 pair did.
+        const float panelBottom = viewY - 6.0f + 192.0f;
+        const int bandTop = (int)(viewY + viewH);
+        const int bandH = (int)panelBottom - bandTop;
+        const int capTop = bandTop + (bandH - 10) / 2;
+        const int capY = MenuChrome::BaselineFromTop(capTop, default_small_size);
+
+        mRender->SetFontStyle(default_small_size, GU_COLOR(1, 1, 1, 1), 0, 0x00000200);
+        const int nameW = mRender->GetTextWidth(name.c_str());
+        mRender->SetFontStyle(default_small_size, statusCol, 0, 0x00000200);
+        const int statusW = mRender->GetTextWidth(status.c_str());
+
+        const int gap = 7;
+        const int total = nameW + gap + statusW;
+        const int innerW = (int)viewW - 8;
+
+        if(total <= innerW)
+        {
+            const int startX = (int)viewX + ((int)viewW - total) / 2;
+            TextScroll::Draw(mRender, kScrollSkinName, startX, capY, nameW + 1,
+                default_small_size, GU_COLOR(1, 1, 1, 1), TextScroll::kLeft, name.c_str());
+            TextScroll::Draw(mRender, kScrollSkinStatus, startX + nameW + gap, capY, statusW + 1,
+                default_small_size, statusCol, TextScroll::kLeft, status.c_str());
+            }
+            else
+            {
+            // Does not fit: scroll the whole caption as one line so the status is never cut off
+            // entirely, and keep the status colour for the whole line.
+            std::string caption = name + "  " + status;
+            TextScroll::Draw(mRender, kScrollSkinName, (int)viewX, capY, innerW,
+                default_small_size, statusCol, TextScroll::kCenter, caption.c_str());
+        }
+    }
+
+    // Label colour follows the plate: white on the focused blue button, dark on the grey one.
+    // Both used to be white, which made the unfocused button's label vanish into the light face.
+    const bool equipLit = (skinFocus == 1 && skinTab == 0);
+    const bool importLit = (skinFocus == 1 && skinTab == 1);
+    DrawText((int)(MenuChrome::kColX + btnW * 0.5f), MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+        equipLit ? GU_COLOR(1, 1, 1, 1) : GU_COLOR(0.14f, 0.14f, 0.16f, 1), default_size, "Equip");
+    DrawText((int)(MenuChrome::kColX + btnW + 8.0f + btnW * 0.5f), MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+        importLit ? GU_COLOR(1, 1, 1, 1) : GU_COLOR(0.14f, 0.14f, 0.16f, 1), default_size, "Import");
 
     sceGuEnable(GU_DEPTH_TEST);
 }
@@ -5051,65 +5086,731 @@ void StateMenu::ImportHighlightedSkin()
     menuState = 13;
 }
 
+// A footer made of button prompts instead of two plates that look pressable and are not: the
+// console's browse screens end in a legend, and "Open / Back" plates on a page where Left and Right
+// do nothing promised a choice that was never there.
+static void DrawFooterHints(const ButtonHints::Item* items, int count)
+{
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX, MenuChrome::kFooterY,
+        MenuChrome::kColW, MenuChrome::kFooterH);
+    sceGuEnable(GU_BLEND);
+    sceGuColor(GU_COLOR(1, 1, 1, 1));
+    const float w = (float)ButtonHints::HintBarWidth(items, count);
+    // DrawHintBar drops the icons 4px below the y it is given. The footer passes the top of
+    // the 16px icon, so that drop has to be taken back out or the prompts sit on the bottom edge.
+    ButtonHints::DrawHintBar(MenuChrome::kColCX - w * 0.5f,
+        MenuChrome::kFooterY + (MenuChrome::kFooterH - 16.0f) * 0.5f - 4.0f, items, count);
+                sceGuDisable(GU_BLEND);
+}
+
 void StateMenu::DrawSkinImport()
 {
-    sceGuDisable(GU_DEPTH_TEST);
-    sceGuEnable(GU_BLEND);
-    sceGuColor(GU_COLOR(1, 1, 1, 1.0f));
+    // Same column and same footer geometry as the skins grid, so stepping between the two
+    // screens does not shift a single edge.
+    const float btnW = (MenuChrome::kColW - 8.0f) * 0.5f;
 
-    for(int x = 0; x < 8; x++)
-    {
-        for(int y = 0; y < 5; y++)
-        {
-            backSprite->SetPosition(x * 64, y * 64);
-            backSprite->Draw();
-        }
-    }
+    MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+    MenuChrome::DrawHeader();
 
     sceGumMatrixMode(GU_MODEL);
     sceGumLoadIdentity();
     sceGumMatrixMode(GU_VIEW);
     sceGumLoadIdentity();
 
-    const unsigned int accent = GU_RGBA(96, 214, 72, 255);
-    DrawScreenRect(4, 4, 472, 22, GU_RGBA(198, 198, 198, 255));
-    DrawScreenRect(4, 24, 472, 2, GU_RGBA(120, 120, 120, 255));
-    DrawScreenRect(4, 26, 472, 242, GU_RGBA(44, 44, 48, 240));
-    DrawScreenRect(12, 32, 456, 18, GU_RGBA(26, 26, 30, 255));
-    DrawScreenRect(12, 54, 456, 186, GU_RGBA(26, 26, 30, 255));
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX - 6.0f, 38.0f,
+        MenuChrome::kColW + 12.0f, 186.0f);
 
+    const float rowTop = 60.0f;
+    const float rowH = 26.0f;
+    const float rowStep = 28.0f;
+    const int visible = 5;
     int shown = 0;
-    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < 6; i++, shown++)
+    const float listW = MenuChrome::kColW - 14.0f;
+    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < visible; i++, shown++)
     {
-        float rowY = 58.0f + shown * 30.0f;
-        DrawScreenRect(16, rowY, 448, 26, (i == skinBrowsePos) ? GU_RGBA(92, 92, 98, 255) : GU_RGBA(60, 60, 66, 255));
-        if(i == skinBrowsePos)
-            DrawFrame(15, rowY - 1, 450, 28, 2, accent);
+        const float rowY = rowTop + shown * rowStep;
+        MenuChrome::DrawRowAt(i == skinBrowsePos, MenuChrome::kColX, rowY, listW, rowH);
+    }
+
+    MenuChrome::DrawScrollbar(MenuChrome::CenteredScrollX(MenuChrome::kColX + listW, MenuChrome::kColX + MenuChrome::kColW + 6.0f),
+        rowTop, visible * rowStep - 2.0f, skinBrowseStart, visible, (int)skinBrowseNames.size());
+
+    {
+        const bool onDir = skinBrowsePos >= 0 && skinBrowsePos < (int)skinBrowseNames.size() &&
+                           skinBrowseDir[skinBrowsePos];
+        ButtonHints::Item hints[2] = {
+            { ButtonHints::Cross,  -1, onDir ? "OPEN" : "IMPORT" },
+            { ButtonHints::Circle, -1, "BACK" } };
+        DrawFooterHints(hints, 2);
     }
 
     sceGuDisable(GU_BLEND);
 
-    DrawText(120, 24, GU_COLOR(0.2f, 0.2f, 0.2f, 1), default_size, "Import from memory stick");
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+        GU_COLOR(0.12f, 0.12f, 0.14f, 1), default_size, "Import Skin");
+
     const char* path = skinBrowsePath.c_str();
-    if(skinBrowsePath.size() > 60)
-        path = skinBrowsePath.c_str() + skinBrowsePath.size() - 60;
-    DrawText(240, 48, GU_COLOR(0.8f, 0.8f, 0.8f, 1), default_small_size, "%s", path);
+    if(skinBrowsePath.size() > 52)
+        path = skinBrowsePath.c_str() + skinBrowsePath.size() - 52;
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(44, default_small_size),
+        GU_COLOR(0.72f, 0.72f, 0.72f, 1), default_small_size, "%s", path);
 
     shown = 0;
-    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < 6; i++, shown++)
+    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < visible; i++, shown++)
     {
-        int rowY = 80 + shown * 30;
-        unsigned int color = (i == skinBrowsePos) ? GU_COLOR(1, 1, 1, 1) : GU_COLOR(0.8f, 0.8f, 0.8f, 1);
+        const int rowY = (int)(rowTop + shown * rowStep + 8.0f);
+        unsigned int color = (i == skinBrowsePos) ? GU_COLOR(1, 1, 1, 1) : GU_COLOR(0.86f, 0.86f, 0.86f, 1);
         std::string label = skinBrowseNames[i];
         if(skinBrowseDir[i])
             label += "/";
-        if(label.size() > 40)
-            label = label.substr(0, 40);
-        DrawText(240, rowY, color, default_size, "%s", label.c_str());
+        // No truncation: a long file name scrolls inside the row. Cutting it at 30 characters
+        // made two different skins look like the same file.
+        const int labelW = (int)listW - 10 - 24;
+        TextScroll::Draw(mRender, kScrollBrowse + shown, (int)MenuChrome::kColX + 10,
+            MenuChrome::BaselineFromTop(rowY, default_small_size), labelW, default_small_size,
+            color, TextScroll::kLeft, label.c_str());
+        if(skinBrowseDir[i])
+            MenuChrome::DrawPatch(MenuChrome::ArrowRight,
+                MenuChrome::kColX + listW - 16.0f, rowTop + shown * rowStep + 7.0f,
+                10.0f, 10.0f);
     }
     if(skinBrowseNames.empty())
-        DrawText(240, 140, GU_COLOR(1, 1, 1, 1), default_size, "No skins in this folder");
-    DrawPrompt(240, 263, GU_COLOR(1, 1, 1, 1), default_size, "{X} Open or import      {O} Up a folder");
+        DrawText(MenuChrome::kColCX, 140, GU_COLOR(0.8f, 0.8f, 0.8f, 1), default_size,
+            "No skins in this folder");
+
+        sceGuEnable(GU_DEPTH_TEST);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Texture pack import. A pack is a folder under Assets/Textures with terrain.png at its root and
+// whatever else it overrides below it (gui/, item/, ...); anything it leaves out falls back to the
+// default pack (TextureHelper::PackArtPath), so a partial pack is a valid pack.
+// ---------------------------------------------------------------------------------------------
+static bool PackIsDir(const std::string& path)
+{
+    SceUID d = sceIoDopen(path.c_str());
+    if(d < 0)
+        return false;
+    sceIoDclose(d);
+    return true;
+}
+
+static bool PackFileExists(const std::string& path)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    return sceIoGetstat(path.c_str(), &st) >= 0;
+}
+
+static void PackListDir(const std::string& dir, std::vector<std::string>& names)
+{
+    names.clear();
+    SceUID d = sceIoDopen(dir.c_str());
+    if(d < 0)
+        return;
+    SceIoDirent e;
+    for(;;)
+    {
+        memset(&e, 0, sizeof(e));
+        if(sceIoDread(d, &e) <= 0)
+            break;
+        if(e.d_name[0] == '.')
+            continue;
+        names.push_back(e.d_name);
+    }
+    sceIoDclose(d);
+}
+
+static void PackRemoveTree(const std::string& dir)
+{
+    std::vector<std::string> names;
+    PackListDir(dir, names);
+    for(size_t i = 0; i < names.size(); i++)
+    {
+        const std::string child = dir + "/" + names[i];
+        if(PackIsDir(child))
+            PackRemoveTree(child);
+        else
+            sceIoRemove(child.c_str());
+    }
+    sceIoRmdir(dir.c_str());
+}
+
+struct PackCopyBudget
+{
+    int bytes;
+    int files;
+};
+static const int kPackMaxBytes = 24 * 1024 * 1024;   // the biggest bundled pack is a fraction of this
+static const int kPackMaxFiles = 800;
+static const int kPackMaxDepth = 4;
+
+static bool PackCopyFile(const std::string& src, const std::string& dst, PackCopyBudget& budget)
+{
+    static char block[16384];
+    SceUID in = sceIoOpen(src.c_str(), PSP_O_RDONLY, 0);
+    if(in < 0)
+        return false;
+    SceUID out = sceIoOpen(dst.c_str(), PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if(out < 0)
+    {
+        sceIoClose(in);
+        return false;
+    }
+    bool ok = true;
+    for(;;)
+    {
+        int got = sceIoRead(in, block, sizeof(block));
+        if(got < 0) { ok = false; break; }
+        if(got == 0) break;
+        budget.bytes += got;
+        if(budget.bytes > kPackMaxBytes) { ok = false; break; }
+        if(sceIoWrite(out, block, got) != got) { ok = false; break; }
+    }
+    sceIoClose(in);
+    sceIoClose(out);
+    return ok;
+}
+
+static bool PackCopyTree(const std::string& src, const std::string& dst, int depth, PackCopyBudget& budget)
+{
+    if(depth > kPackMaxDepth)
+        return false;
+    sceIoMkdir(dst.c_str(), 0777);
+    std::vector<std::string> names;
+    PackListDir(src, names);
+    for(size_t i = 0; i < names.size(); i++)
+    {
+        const std::string from = src + "/" + names[i];
+        const std::string to = dst + "/" + names[i];
+        if(PackIsDir(from))
+        {
+            if(!PackCopyTree(from, to, depth + 1, budget))
+                return false;
+            }
+            else
+            {
+            if(++budget.files > kPackMaxFiles)
+                return false;
+            if(!PackCopyFile(from, to, budget))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Both doors into the page (the title menu has two handlers for it) land here. The page used to
+// read the pack count into tpEnd BEFORE scanning, so on a first visit tpEnd was 0 and the list
+// could not scroll; it is taken after the scan now, and the window never claims more rows than
+// there are packs.
+void StateMenu::OpenTexturePacks()
+{
+    tpCurrent = 0;
+    tpPos = 0;
+    tpStart = 0;
+    tpSelectPos = 0;
+    ScanTexturePacks("Assets/Textures/");
+    tpEnd = (int)texturePackList.size();
+    tpMax = tpEnd < 3 ? tpEnd : 3;
+    menuState = 11;
+}
+
+void StateMenu::OpenPackImport()
+{
+    skinMessage.clear();
+    skinBrowsePath = "ms0:/";
+    ScanPackImport();
+    if(skinBrowseNames.empty())
+    {
+        skinBrowsePath = "ef0:/";
+        ScanPackImport();
+        if(skinBrowseNames.empty())
+        {
+            skinBrowsePath = "ms0:/";
+            skinMessage = "Nothing on the memory stick";
+        }
+    }
+    skinBrowsePos = 0;
+    skinBrowseStart = 0;
+    menuState = 15;
+}
+
+// Folders only. skinBrowseDir carries 1 for a plain folder and 2 for a folder that is a pack
+// (terrain.png at its root), which is what lets Cross mean "install" on one and "open" on the other.
+void StateMenu::ScanPackImport()
+{
+    skinBrowseNames.clear();
+    skinBrowseDir.clear();
+    skinBrowsePos = 0;
+    skinBrowseStart = 0;
+
+    std::vector<std::string> names;
+    PackListDir(skinBrowsePath, names);
+    int kept = 0;
+    for(size_t i = 0; i < names.size() && kept < 180; i++)
+    {
+        const std::string child = skinBrowsePath + names[i];
+        if(!PackIsDir(child))
+            continue;
+        skinBrowseNames.push_back(names[i]);
+        skinBrowseDir.push_back(PackFileExists(child + "/terrain.png") ? 2 : 1);
+        kept++;
+    }
+}
+
+void StateMenu::ImportHighlightedPack()
+{
+    if(skinBrowsePos < 0 || skinBrowsePos >= (int)skinBrowseNames.size())
+        return;
+    if(skinBrowseDir[skinBrowsePos] != 2)
+        return;
+
+    const std::string& folder = skinBrowseNames[skinBrowsePos];
+    // The pack scan skips any name containing a dot, so a pack called "My.Pack" would install
+    // and then never appear. Keep the name readable and take the dots out.
+    std::string name = folder;
+    for(size_t i = 0; i < name.size(); i++)
+    {
+        if(name[i] == '.')
+            name[i] = '_';
+    }
+
+    const std::string src = skinBrowsePath + folder;
+    const std::string dst = std::string("Assets/Textures/") + name;
+
+    if(PackIsDir(dst))
+    {
+        skinMessage = "A pack named " + name + " is already installed";
+        return;
+    }
+
+    PackCopyBudget budget = { 0, 0 };
+    if(!PackCopyTree(src, dst, 0, budget))
+    {
+        PackRemoveTree(dst);    // never leave half a pack behind: it would show up in the list
+        skinMessage = (budget.bytes > kPackMaxBytes || budget.files > kPackMaxFiles)
+            ? "That pack is too large to import" : "Could not copy that pack";
+        return;
+    }
+
+    // Back to the list with the new pack under the cursor.
+    ScanTexturePacks("Assets/Textures/");
+    tpEnd = (int)texturePackList.size();
+    tpPos = 0;
+    for(int i = 0; i < (int)texturePackList.size(); i++)
+    {
+        if(texturePackList[i].name == name)
+            tpPos = i;
+    }
+    tpStart = tpPos - 2;
+    if(tpStart > tpEnd - 3) tpStart = tpEnd - 3;
+    if(tpStart < 0) tpStart = 0;
+    tpMax = tpStart + 3;
+    if(tpMax > tpEnd) tpMax = tpEnd;
+    tpSelectPos = 0;
+    skinMessage.clear();
+    menuState = 11;
+}
+
+void StateMenu::DrawPackImport()
+{
+    MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+    MenuChrome::DrawHeader();
+
+    sceGumMatrixMode(GU_MODEL);
+    sceGumLoadIdentity();
+    sceGumMatrixMode(GU_VIEW);
+    sceGumLoadIdentity();
+
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX - 6.0f, 38.0f,
+        MenuChrome::kColW + 12.0f, 186.0f);
+
+    const float listW = MenuChrome::kColW - 14.0f;
+    const float rowTop = 60.0f;
+    const float rowH = 26.0f;
+    const float rowStep = 28.0f;
+    const int visible = 5;
+    int shown = 0;
+    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < visible; i++, shown++)
+    {
+        MenuChrome::DrawRowAt(i == skinBrowsePos, MenuChrome::kColX, rowTop + shown * rowStep, listW, rowH);
+    }
+    MenuChrome::DrawScrollbar(MenuChrome::CenteredScrollX(MenuChrome::kColX + listW, MenuChrome::kColX + MenuChrome::kColW + 6.0f),
+        rowTop, visible * rowStep - 2.0f, skinBrowseStart, visible, (int)skinBrowseNames.size());
+
+    {
+        const bool onPack = skinBrowsePos >= 0 && skinBrowsePos < (int)skinBrowseNames.size() &&
+                            skinBrowseDir[skinBrowsePos] == 2;
+        ButtonHints::Item hints[2] = {
+            { ButtonHints::Cross,  -1, onPack ? "IMPORT" : "OPEN" },
+            { ButtonHints::Circle, -1, "BACK" } };
+        DrawFooterHints(hints, 2);
+    }
+
+    // Packs get the Check mark: the one thing on this page the player is looking for.
+    sceGuEnable(GU_BLEND);
+    shown = 0;
+    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < visible; i++, shown++)
+    {
+        const float rowY = rowTop + shown * rowStep;
+        if(skinBrowseDir[i] == 2)
+            MenuChrome::DrawPatch(MenuChrome::Check, MenuChrome::kColX + listW - 20.0f, rowY + 7.0f, 12.0f, 12.0f);
+        else
+            MenuChrome::DrawPatch(MenuChrome::ArrowRight, MenuChrome::kColX + listW - 18.0f, rowY + 8.0f, 10.0f, 10.0f);
+    }
+    sceGuDisable(GU_BLEND);
+
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+        GU_COLOR(0.12f, 0.12f, 0.14f, 1), default_size, "Import Texture Pack");
+
+    const char* path = skinBrowsePath.c_str();
+    if(skinBrowsePath.size() > 52)
+        path = skinBrowsePath.c_str() + skinBrowsePath.size() - 52;
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(44, default_small_size),
+        GU_COLOR(0.72f, 0.72f, 0.72f, 1), default_small_size, "%s", path);
+
+    shown = 0;
+    for(int i = skinBrowseStart; i < (int)skinBrowseNames.size() && shown < visible; i++, shown++)
+    {
+        const int rowY = (int)(rowTop + shown * rowStep + 8.0f);
+        const unsigned int color = (i == skinBrowsePos) ? GU_COLOR(1, 1, 1, 1) : GU_COLOR(0.14f, 0.14f, 0.16f, 1);
+        TextScroll::Draw(mRender, kScrollBrowse + shown, (int)MenuChrome::kColX + 10,
+            MenuChrome::BaselineFromTop(rowY, default_small_size), (int)listW - 10 - 28,
+            default_small_size, color, TextScroll::kLeft, skinBrowseNames[i].c_str());
+    }
+    if(skinBrowseNames.empty())
+        DrawText(MenuChrome::kColCX, 140, GU_COLOR(0.8f, 0.8f, 0.8f, 1), default_size,
+            "No folders here");
+
+    // The one-line reason an import did not happen, or the hint for what a tick means.
+    if(skinMessage.size() > 0)
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(207, default_small_size),
+            GU_COLOR(1, 0.8f, 0.4f, 1), default_small_size, "%s", skinMessage.c_str());
+    else
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(207, default_small_size),
+            GU_COLOR(0.62f, 0.62f, 0.62f, 1), default_small_size, "A tick marks a texture pack folder");
+
+    sceGuEnable(GU_DEPTH_TEST);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Select World, Create New World, Converter
+//
+// All three are drawn from the same chrome as the rest of the title screens -- a header band, one
+// dark plate, plates for rows, a legend or one footer plate -- in place of the Java-style stack of
+// full-width sprite buttons they had.
+// ---------------------------------------------------------------------------------------------
+static unsigned int WorldModeColour(int mode, float shade)
+{
+    // Survival green, creative blue, hardcore red: the tile on a world's row, so the mode reads at
+    // a glance before the small print does.
+    switch(mode)
+    {
+        case 1:  return GU_COLOR(0.30f * shade, 0.50f * shade, 0.85f * shade, 1.0f);
+        case 2:  return GU_COLOR(0.78f * shade, 0.20f * shade, 0.20f * shade, 1.0f);
+        default: return GU_COLOR(0.36f * shade, 0.64f * shade, 0.26f * shade, 1.0f);
+    }
+}
+
+static const char* WorldModeName(int mode)
+{
+    return mode == 1 ? "Creative" : (mode == 2 ? "Hardcore" : "Survival");
+}
+
+void StateMenu::DrawSelectWorld()
+{
+    const float listW = MenuChrome::kColW - 14.0f;
+    const float plateRight = MenuChrome::kColX + MenuChrome::kColW + 6.0f;
+    const float rowTop = 44.0f;
+    const float rowStep = 58.0f;
+    const float rowH = 54.0f;
+    const int visibleRows = kWorldListRows;
+
+    const int worldCount = (int)saveFilesList.size();
+    const int rowCount = worldCount + 1;
+    const int focusRow = (loadSelectPos == 3 || worldCount == 0) ? 0 : loadSavePos + 1;
+
+    MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+    MenuChrome::DrawHeader();
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX - 6.0f, 38.0f,
+        MenuChrome::kColW + 12.0f, 186.0f);
+
+    sceGuEnable(GU_BLEND);
+    for(int r = loadSaveStart; r < rowCount && r < loadSaveStart + visibleRows; r++)
+    {
+        const float y = rowTop + (float)(r - loadSaveStart) * rowStep;
+        const bool focus = (r == focusRow) && !saveSubmenu;
+        MenuChrome::DrawPatch(focus ? MenuChrome::BtnBlue : MenuChrome::RowDark,
+            MenuChrome::kColX, y, listW, rowH);
+
+        // Snapshot slot. Create gets a plus. A world gets the picture taken when it was last
+        // saved, or its mode colour when it has no picture yet.
+        const float tx = MenuChrome::kColX + 4.0f;
+        const float ty = y + 4.0f;
+        const float slotW = 66.0f;
+        const float slotH = 46.0f;
+        MenuChrome::DrawPatch(MenuChrome::Slot, tx, ty, slotW, slotH);
+        if(r == 0)
+        {
+            const unsigned int plus = GU_COLOR(0.92f, 0.92f, 0.92f, 1.0f);
+            MenuChrome::DrawSolidRect(tx + slotW * 0.5f - 2.0f, ty + 10.0f, 4.0f, slotH - 20.0f, plus);
+            MenuChrome::DrawSolidRect(tx + 14.0f, ty + slotH * 0.5f - 2.0f, slotW - 28.0f, 4.0f, plus);
+        }
+        else if(!WorldThumbDraw(saveFilesList[r - 1].fileName.c_str(), tx + 1.0f, ty + 1.0f, slotW - 2.0f, slotH - 2.0f))
+        {
+            const int mode = saveFilesList[r - 1].worldGameMode;
+            MenuChrome::DrawSolidRect(tx + 3.0f, ty + 3.0f, slotW - 6.0f, slotH - 6.0f, WorldModeColour(mode, 1.0f));
+            MenuChrome::DrawSolidRect(tx + 3.0f, ty + 3.0f, slotW - 6.0f, 6.0f,  WorldModeColour(mode, 1.25f));
+            MenuChrome::DrawSolidRect(tx + 3.0f, ty + slotH - 9.0f, slotW - 6.0f, 6.0f, WorldModeColour(mode, 0.70f));
+        }
+    }
+    MenuChrome::DrawScrollbar(MenuChrome::CenteredScrollX(MenuChrome::kColX + listW, plateRight),
+        rowTop, visibleRows * rowStep - 4.0f, loadSaveStart, visibleRows, rowCount);
+
+    // The legend: what the buttons do for the row under the cursor.
+    {
+        ButtonHints::Item hints[4];
+        int n = 0;
+        if(saveSubmenu)
+        {
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Cross,  -1, "CHOOSE" };
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Circle, -1, "CANCEL" };
+        }
+        else if(focusRow == 0)
+        {
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Cross,  -1, "CREATE" };
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Circle, -1, "BACK" };
+        }
+        else
+        {
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Cross,    -1, "PLAY" };
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Square,   -1, "RENAME" };
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Triangle, -1, "DELETE" };
+            hints[n++] = (ButtonHints::Item){ ButtonHints::Circle,   -1, "BACK" };
+        }
+        DrawFooterHints(hints, n);
+    }
+        sceGuDisable(GU_BLEND);
+
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+        GU_COLOR(0.12f,0.12f,0.14f,1), default_size, "Select World");
+
+    for(int r = loadSaveStart; r < rowCount && r < loadSaveStart + visibleRows; r++)
+    {
+        const float y = rowTop + (float)(r - loadSaveStart) * rowStep;
+        const bool focus = (r == focusRow) && !saveSubmenu;
+        const int textX = (int)MenuChrome::kColX + 78;
+        const int textW = (int)listW - 78 - 8;
+        const unsigned int subCol = focus ? GU_COLOR(0.88f,0.90f,1.0f,1) : GU_COLOR(0.66f,0.66f,0.66f,1);
+
+        if(r == 0)
+        {
+            TextScroll::DrawEllipsis(mRender, textX, MenuChrome::BaselineFromTop((int)y + 12), textW,
+                default_size, GU_COLOR(1,1,1,1), TextScroll::kLeft, "Create New World");
+            TextScroll::DrawEllipsis(mRender, textX, MenuChrome::BaselineFromTop((int)y + 32, default_small_size), textW,
+                default_small_size, subCol, TextScroll::kLeft, "Start a fresh world");
+            }
+            else
+            {
+            const SaveFile& sf = saveFilesList[r - 1];
+            TextScroll::DrawEllipsis(mRender, textX, MenuChrome::BaselineFromTop((int)y + 12), textW,
+                default_size, sf.worldName[0] != '\0' ? GU_COLOR(1,1,1,1) : GU_COLOR(0.75f,0.75f,0.75f,1),
+                TextScroll::kLeft, sf.worldName[0] != '\0' ? sf.worldName : "New World");
+            char sub[48];
+            snprintf(sub, sizeof(sub), "%s mode  -  %i KB%s", WorldModeName(sf.worldGameMode),
+                StoredKB(sf.saveSize), sf.locked ? "  -  Locked" : "");
+            TextScroll::DrawEllipsis(mRender, textX, MenuChrome::BaselineFromTop((int)y + 32, default_small_size), textW,
+                default_small_size, subCol, TextScroll::kLeft, sub);
+        }
+    }
+
+    if(worldCount == 0)
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(142, default_small_size),
+            GU_COLOR(0.66f,0.66f,0.66f,1), default_small_size, "No saved worlds yet");
+
+    // Delete confirmation: a dialog over the list, not a second page.
+    if(saveSubmenu)
+    {
+        MenuChrome::DrawScrim(0.55f);
+        const float dw = 250.0f, dh = 98.0f;
+        const float dx = 240.0f - dw * 0.5f, dy = 86.0f;
+        MenuChrome::DrawPatch(MenuChrome::Window, dx, dy, dw, dh);
+
+        const float bw = 104.0f, bh = 24.0f, by = dy + dh - bh - 12.0f;
+        MenuChrome::DrawPatch(saveSubMenuSelect == 1 ? MenuChrome::BtnBlue : MenuChrome::BtnGray, dx + 12.0f, by, bw, bh);
+        MenuChrome::DrawPatch(saveSubMenuSelect == 2 ? MenuChrome::BtnBlue : MenuChrome::BtnGray, dx + dw - 12.0f - bw, by, bw, bh);
+        sceGuDisable(GU_BLEND);
+
+        const unsigned int ink = GU_COLOR(0.12f,0.12f,0.14f,1);
+        DrawText(240, MenuChrome::BaselineFromTop((int)dy + 12), ink, default_size, "Delete this world?");
+        if(loadSavePos >= 0 && loadSavePos < worldCount)
+        {
+            const char* nm = saveFilesList[loadSavePos].worldName[0] != '\0' ? saveFilesList[loadSavePos].worldName : "New World";
+            TextScroll::DrawEllipsis(mRender, (int)dx + 14, MenuChrome::BaselineFromTop((int)dy + 32, default_small_size),
+                (int)dw - 28, default_small_size, GU_COLOR(0.25f,0.25f,0.28f,1), TextScroll::kCenter, nm);
+        }
+        DrawText((int)(dx + 12.0f + bw * 0.5f), MenuChrome::BaselineFromTop((int)by + 7),
+            saveSubMenuSelect == 1 ? GU_COLOR(1,1,1,1) : ink, default_size, "Delete");
+        DrawText((int)(dx + dw - 12.0f - bw * 0.5f), MenuChrome::BaselineFromTop((int)by + 7),
+            saveSubMenuSelect == 2 ? GU_COLOR(1,1,1,1) : ink, default_size, "Cancel");
+    }
+
+    sceGuEnable(GU_DEPTH_TEST);
+}
+
+static const char* NewWorldTypeName(int type)
+{
+    switch(type)
+    {
+        case 0:  return "Standard";
+        case 1:  return "Superflat";
+        default: return "Standard";
+    }
+}
+
+void StateMenu::DrawNewWorld()
+{
+    const float rowTop = 46.0f;
+    const float rowH = 30.0f;
+    const float rowStep = 34.0f;
+    const float rowX = MenuChrome::kColX;
+    const float rowW = MenuChrome::kColW;
+
+    MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+    MenuChrome::DrawHeader();
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX - 6.0f, 38.0f,
+        MenuChrome::kColW + 12.0f, 186.0f);
+
+    sceGuEnable(GU_BLEND);
+    for(int i = 0; i < 4; i++)
+        MenuChrome::DrawPatch(generateSelectPose == i ? MenuChrome::BtnBlue : MenuChrome::BtnGray,
+            rowX, rowTop + i * rowStep, rowW, rowH);
+    MenuChrome::DrawFooter(generateSelectPose == 4);
+
+    // Arrows on the two rows that Left/Right step, only while they are the focused row.
+    const int valueRight = (int)(rowX + rowW - 12.0f);
+    int valueW[4] = { 0, 0, 0, 0 };
+    const char* modeText = WorldModeName(gameMode);
+    const char* typeText = NewWorldTypeName(worldType);
+    valueW[2] = TextWidth(default_size, "%s", modeText);
+    valueW[3] = TextWidth(default_size, "%s", typeText);
+    for(int i = 2; i <= 3; i++)
+    {
+        if(generateSelectPose != i)
+            continue;
+        const float y = rowTop + i * rowStep + (rowH - 10.0f) * 0.5f;
+        // The arrow cells are a glyph in the middle of the 16px tile. DrawPatch is a nine-patch,
+        // and at 10px the centre band collapses, so the glyph never reached the screen.
+        const int sheet = TextureHelper::Instance()->GetTexture(TextureHelper::LceWidgets);
+        const int left = (int)MenuChrome::ArrowLeft;
+        const int right = (int)MenuChrome::ArrowRight;
+        MenuChrome::DrawTexCell(sheet, (left % 8) * 16, (left / 8) * 16, 16, 16,
+            (float)(valueRight - valueW[i] - 20), y, 10.0f, 10.0f);
+        MenuChrome::DrawTexCell(sheet, (right % 8) * 16, (right / 8) * 16, 16, 16,
+            (float)(valueRight + 2), y, 10.0f, 10.0f);
+    }
+    sceGuDisable(GU_BLEND);
+
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+        GU_COLOR(0.12f,0.12f,0.14f,1), default_size, "Create New World");
+
+    const char* labels[4] = { "World Name", "Seed", "Game Mode", "World Type" };
+    for(int i = 0; i < 4; i++)
+    {
+        const bool lit = (generateSelectPose == i);
+        const int y = (int)(rowTop + i * rowStep);
+        const unsigned int ink = lit ? GU_COLOR(1,1,1,1) : GU_COLOR(0.14f,0.14f,0.16f,1);
+        const unsigned int quiet = lit ? GU_COLOR(0.88f,0.90f,1.0f,1) : GU_COLOR(0.34f,0.34f,0.38f,1);
+        DrawTextLeft((int)rowX + 12, MenuChrome::BaselineFromTop(y + 10), ink, default_size, "%s", labels[i]);
+
+        // Values sit right-aligned in a box that leaves the label its room and the arrows theirs.
+        const int boxX = (int)rowX + 120;
+        const int boxW = (int)rowW - 120 - 30;
+        if(i == 0)
+        {
+            const bool empty = newWorldName.empty();
+            TextScroll::DrawEllipsis(mRender, boxX, MenuChrome::BaselineFromTop(y + 10), boxW + 18, default_size,
+                empty ? quiet : ink, TextScroll::kRight, empty ? "New World" : newWorldName.c_str());
+        }
+        else if(i == 1)
+        {
+            const bool random = (seed_1 == 0);
+            TextScroll::DrawEllipsis(mRender, boxX, MenuChrome::BaselineFromTop(y + 10), boxW + 18, default_size,
+                random ? quiet : ink, TextScroll::kRight, random ? "Random" : newWorldSeed.c_str());
+        }
+        else
+        {
+            DrawTextRight(valueRight, MenuChrome::BaselineFromTop(y + 10), ink, default_size, "%s",
+                i == 2 ? modeText : typeText);
+        }
+    }
+
+    // One line about whatever is under the cursor, where the console puts its tooltip.
+    const char* tip = "";
+    switch(generateSelectPose)
+    {
+        case 0: tip = "The name shown in the world list."; break;
+        case 1: tip = "Type a seed to repeat a world. Empty gives a random one."; break;
+        case 2: tip = gameMode == 1 ? "Unlimited blocks and flight." :
+                      (gameMode == 2 ? "Survival, with a single life." : "Gather resources, craft and survive."); break;
+        case 3: tip = worldType == 1 ? "A flat world, ready to build on." :
+                      "Hills, oceans, forests and deserts, all in one world."; break;
+        default: tip = "Generate the world and start playing."; break;
+    }
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(196, default_small_size),
+        GU_COLOR(0.72f,0.72f,0.74f,1), default_small_size, "%s", tip);
+
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+        generateSelectPose == 4 ? GU_COLOR(1,1,1,1) : GU_COLOR(0.14f,0.14f,0.16f,1), default_size, "Create New World");
+
+    sceGuEnable(GU_DEPTH_TEST);
+}
+
+void StateMenu::DrawConverter()
+{
+    const float rowTop = 108.0f;
+    const float rowH = 30.0f;
+    const float rowStep = 34.0f;
+
+    MenuChrome::BeginSubmenu(backSprite, panoramaYaw, mRender);
+    MenuChrome::DrawHeader();
+    MenuChrome::DrawPatch(MenuChrome::PanelDark, MenuChrome::kColX - 6.0f, 38.0f,
+        MenuChrome::kColW + 12.0f, 186.0f);
+
+    sceGuEnable(GU_BLEND);
+    for(int i = 0; i < 2; i++)
+        MenuChrome::DrawPatch(converterPos == i ? MenuChrome::BtnBlue : MenuChrome::BtnGray,
+            MenuChrome::kColX, rowTop + i * rowStep, MenuChrome::kColW, rowH);
+    MenuChrome::DrawFooter(converterPos == 2);
+    sceGuDisable(GU_BLEND);
+
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kHeaderY + 7),
+        GU_COLOR(0.12f,0.12f,0.14f,1), default_size, "Converter");
+
+    // What the converter found, and why it might refuse.
+    if(schematicExists)
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(56), GU_COLOR(0.35f,0.95f,0.35f,1),
+            default_size, "world.schematic found");
+    else
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(56), GU_COLOR(0.95f,0.35f,0.35f,1),
+            default_size, "world.schematic not found");
+    if(errorType == 1)
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(76), GU_COLOR(0.95f,0.35f,0.35f,1),
+            default_small_size, "That schematic is the wrong size");
+    else
+        DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop(76), GU_COLOR(0.72f,0.72f,0.74f,1),
+            default_small_size, "Put it in the Converter folder. Converting may take a while.");
+
+    const bool l0 = (converterPos == 0), l1 = (converterPos == 1), l2 = (converterPos == 2);
+    const unsigned int dark = GU_COLOR(0.14f,0.14f,0.16f,1);
+    DrawTextLeft((int)MenuChrome::kColX + 12, MenuChrome::BaselineFromTop((int)rowTop + 10),
+        l0 ? GU_COLOR(1,1,1,1) : dark, default_size, "Game Mode");
+    DrawTextRight((int)(MenuChrome::kColX + MenuChrome::kColW - 12.0f), MenuChrome::BaselineFromTop((int)rowTop + 10),
+        l0 ? GU_COLOR(1,1,1,1) : dark, default_size, "%s", WorldModeName(newW_gameMode));
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)(rowTop + rowStep) + 10),
+        l1 ? GU_COLOR(1,1,1,1) : dark, default_size, "Convert");
+    DrawText(MenuChrome::kColCX, MenuChrome::BaselineFromTop((int)MenuChrome::kFooterY + 9),
+        l2 ? GU_COLOR(1,1,1,1) : dark, default_size, "Done");
 
     sceGuEnable(GU_DEPTH_TEST);
 }
@@ -5164,7 +5865,11 @@ void StateMenu::ScanSkins()
 
 void StateMenu::ScanTexturePacks(const char* dirName)
 {
-    if(texturePackList.empty() != false)
+    // `empty() != false` meant "the list is empty", so this block never ran once the page had been
+    // opened before: the previous pack sprites were dropped on the floor and the pack thumbnails
+    // were loaded into TextureManager's const list again on every visit, without limit. Clearing
+    // only when there IS something to clear is what it was always meant to do.
+    if(texturePackList.empty() == false)
     {
         TextureHelper::Instance()->RemoveConstTextures();
         for(int j = 0; j < texturePackList.size(); j++)
@@ -5172,11 +5877,11 @@ void StateMenu::ScanTexturePacks(const char* dirName)
             if (texturePackList[j].packSprite != NULL)
             {
                 delete texturePackList[j].packSprite;
+                texturePackList[j].packSprite = NULL;
             }
         }
         texturePackList.clear();
     }
-    texturePackList.clear();
 
     TextureManager::Instance()->LoadConstTexture("Assets/unknown_pack.png");
 
@@ -5184,7 +5889,13 @@ void StateMenu::ScanTexturePacks(const char* dirName)
 
     DIR *dir = opendir(dirName);
     if (dir == NULL)
+    {
+        // The list has already been cleared above, so failing here leaves the page with no rows at
+        // all -- which reads as "the UI textures broke" rather than "the folder could not be read".
+        MC_DEBUG_LOG("texture pack scan: opendir('%s') failed, %d pack(s) known\n",
+                     dirName, (int)texturePackList.size());
         return;
+    }
 
     struct dirent *entry;
     while((entry = readdir(dir)) != NULL)
@@ -5219,6 +5930,9 @@ void StateMenu::ScanTexturePacks(const char* dirName)
     }
 
     closedir(dir);
+
+    MC_DEBUG_LOG("texture pack scan('%s'): %d pack(s), current=%d\n",
+                 dirName, (int)texturePackList.size(), tpCurrent);
 
     for(int j = 0; j < texturePackList.size(); j++)
     {
@@ -5275,9 +5989,10 @@ unsigned int StateMenu::hash(const char* s, unsigned int seed)
 
 int StateMenu::fileSize (const std::string& name)
 {
-    struct stat stat_buf;
-    int rc = stat(name.c_str(), &stat_buf);
-    return rc == 0 ? (int)stat_buf.st_size : -1;
+    SceIoStat stat_buf;
+    if(sceIoGetstat(SaveIoPath(name), &stat_buf) < 0)
+        return -1;
+    return (int)stat_buf.st_size;
 }
 
 void StateMenu::DrawPrompt(int cx, int y, unsigned int color, float size, const char* spec)
@@ -5382,4 +6097,52 @@ void StateMenu::DrawText(int x,int y, unsigned int color, float size, const char
     mRender->DebugPrint(x+1,y+1,"%s",cbuffer);
     mRender->SetFontStyle(size,color,0,0x00000200|0x00000000);
     mRender->DebugPrint(x,y,"%s",cbuffer);
+}
+
+// intraFont centres the string on x, so aligning to an edge means measuring first. The style
+// must be set before GetTextWidth or the width comes back for the previous size.
+int StateMenu::TextWidth(float size, const char *message, ...)
+{
+    va_list argList;
+    char cbuffer[512];
+    va_start(argList, message);
+    vsnprintf(cbuffer, 512, message, argList);
+    va_end(argList);
+
+    mRender->SetFontStyle(size,GU_COLOR(1,1,1,1),0,0x00000200|0x00000000);
+    return mRender->GetTextWidth(cbuffer);
+}
+
+void StateMenu::DrawTextLeft(int x, int y, unsigned int color, float size, const char *message, ...)
+{
+    va_list argList;
+    char cbuffer[512];
+    va_start(argList, message);
+    vsnprintf(cbuffer, 512, message, argList);
+    va_end(argList);
+
+    mRender->SetFontStyle(size,GU_COLOR(1,1,1,1),0,0x00000200|0x00000000);
+    int cx = x + mRender->GetTextWidth(cbuffer) / 2;
+
+    mRender->SetFontStyle(size,GU_COLOR(0.1f,0.1f,0.1f,1),0,0x00000200|0x00000000);
+    mRender->DebugPrint(cx+1,y+1,"%s",cbuffer);
+    mRender->SetFontStyle(size,color,0,0x00000200|0x00000000);
+    mRender->DebugPrint(cx,y,"%s",cbuffer);
+}
+
+void StateMenu::DrawTextRight(int x, int y, unsigned int color, float size, const char *message, ...)
+{
+    va_list argList;
+    char cbuffer[512];
+    va_start(argList, message);
+    vsnprintf(cbuffer, 512, message, argList);
+    va_end(argList);
+
+    mRender->SetFontStyle(size,GU_COLOR(1,1,1,1),0,0x00000200|0x00000000);
+    int cx = x - mRender->GetTextWidth(cbuffer) / 2;
+
+    mRender->SetFontStyle(size,GU_COLOR(0.1f,0.1f,0.1f,1),0,0x00000200|0x00000000);
+    mRender->DebugPrint(cx+1,y+1,"%s",cbuffer);
+    mRender->SetFontStyle(size,color,0,0x00000200|0x00000000);
+    mRender->DebugPrint(cx,y,"%s",cbuffer);
 }

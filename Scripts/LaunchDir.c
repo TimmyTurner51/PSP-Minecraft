@@ -22,6 +22,7 @@
 
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "InitTrace.h"
@@ -29,6 +30,36 @@
 // Long enough for a full ms0: path plus a deep install folder. A longer one is truncated rather than
 // overrunning, and a truncated path simply fails the chdir below.
 #define LAUNCH_DIR_SIZE 192
+
+static char gAppliedDir[LAUNCH_DIR_SIZE];
+
+const char* MC_AppliedLaunchDir(void)
+{
+	return gAppliedDir;
+}
+
+void MC_ResolvePath(const char* path, char* out, int outLen)
+{
+	const char* rel;
+
+	if(out == NULL || outLen <= 0)
+		return;
+	out[0] = '\0';
+	if(path == NULL || path[0] == '\0')
+		return;
+
+	if(strchr(path, ':') != NULL || gAppliedDir[0] == '\0' || strchr(gAppliedDir, ':') == NULL)
+	{
+		strncpy(out, path, outLen - 1);
+		out[outLen - 1] = '\0';
+		return;
+	}
+
+	rel = path;
+	while(*rel == '/' || *rel == '\\')
+		rel++;
+	snprintf(out, outLen, "%s/%s", gAppliedDir, rel);
+}
 
 static void StripTrailingSpace(char* text)
 {
@@ -79,6 +110,14 @@ void MC_ApplyLaunchDir(void)
 		}
 
 		result = sceIoChdir(dir);
+		if(result >= 0)
+		{
+			int n = (int)strlen(dir);
+			while(n > 1 && (dir[n - 1] == '/' || dir[n - 1] == '\\'))
+				dir[--n] = '\0';
+			strncpy(gAppliedDir, dir, LAUNCH_DIR_SIZE - 1);
+			gAppliedDir[LAUNCH_DIR_SIZE - 1] = '\0';
+		}
 
 		// Consumed on use, whatever the outcome. A launch file that survives a failed chdir would
 		// silently redirect the NEXT run -- including one started from the XMB, which already has the

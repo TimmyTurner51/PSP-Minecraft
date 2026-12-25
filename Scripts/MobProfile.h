@@ -77,7 +77,9 @@ namespace MobProfiles
         /*sun*/false, /*cactus*/false, /*hostile*/false,
         /*wander*/6.0f, /*freeze*/500.0f,
         /*leg*/1.6f, 0.8f, 6.0f, 1.1f,
-        /*panic*/1.25f, 5.0f, /*tempt*/1.2f, 4.0f, 2.3f
+        // Panic at twice the walk, same as the cow: a pig that a player hits should visibly bolt,
+        // and 1.25 did not read as running at all at this engine's walk speed.
+        /*panic*/2.0f, 5.0f, /*tempt*/1.2f, 4.0f, 2.3f
     };
 
     static const MobProfile Sheep = {
@@ -88,7 +90,7 @@ namespace MobProfiles
         /*sun*/false, /*cactus*/false, /*hostile*/false,
         /*wander*/6.0f, /*freeze*/500.0f,
         /*leg*/1.5f, 0.655f, 6.0f, 0.95f,
-        /*panic*/1.25f, 5.0f, /*tempt*/1.1f, 4.0f, 2.3f
+        /*panic*/2.0f, 5.0f, /*tempt*/1.1f, 4.0f, 2.3f
     };
 
     static const MobProfile Chicken = {
@@ -159,6 +161,36 @@ namespace MobProfiles
         /*ranged*/15.0f, 1.0f, 3.0f
     };
 
+    // Vanilla EntityIronGolem: setSize(1.4, 2.9), maxHealth 100, movementSpeed 0.25
+    // (1.2 on the zombie scale), attack 7-21 with a launch. It is not hostile toward
+    // the player by profile: the golem's own AI only retaliates when a village
+    // golem is hit, and a player-built one never turns on its builder.
+    static const MobProfile IronGolem = {
+        /*hp*/100, /*spd*/1.2f,
+        /*fire*/1.4f, 2.9f,
+        /*aggro*/0, 0, /*atk*/2.6f, /*dmg*/12.0f, /*cd*/1.0f,
+        /*bump*/2.6f, /*kbEnd*/0.17f,
+        /*sun*/false, /*cactus*/false, /*hostile*/false,
+        /*wander*/6.0f, /*freeze*/500.0f,
+        /*leg*/1.1f, 0.55f, 6.0f, 1.0f,
+        /*panic*/0, 0, /*tempt*/0, 0, 0
+    };
+
+    // Vanilla EntityVillager: setSize(0.6, 1.8), maxHealth 20, movementSpeed 0.5 and every task
+    // walks at 0.6 of it. 0.3 on the zombie's 0.23 = 1.1 scale is 1.43. 1.7.3 has no
+    // EntityAIPanic for villagers, so a hit only knocks them back.
+    static const MobProfile Villager = {
+        /*hp*/20, /*spd*/1.43f,
+        /*fire*/0.6f, 1.8f,
+        /*aggro*/0, 0, 0, 0, 0,
+        /*bump*/1.5f, /*kbEnd*/0.17f,
+        /*sun*/false, /*cactus*/false, /*hostile*/false,
+        /*wander*/6.0f, /*freeze*/500.0f,
+        // 1.7.3 bjf.setRotationAngles: leg swing is biped * 0.5 so the robe covers it. The swing
+        // follows distance walked, like the zombie's (1.6 at 1.1 blocks/s), so 1.43 blocks/s is 2.1.
+        /*leg*/2.1f, 0.35f, 6.0f, 0.5f,
+        /*panic*/0, 0, /*tempt*/0, 0, 0
+    };
 }
 
 #endif

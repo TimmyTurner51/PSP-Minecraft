@@ -5,6 +5,7 @@
 #include <Aurora/Utils/GameState.h>
 
 #include <math.h>
+#include "HeldMotion.h"
 #include <psptypes.h>
 #include <vector>
 
@@ -38,7 +39,10 @@
 #include "CraftWorld2.h"
 #include "InputHelper.h"
 #include "ChatSystem.h"
+#include "DebugConfig.h"
 #include "DebugMenu.h"
+#include "PanoramaCapture.h"
+#include "TradeScreen.h"
 #include "SoundManager.h"
 #include "Chest2.h"
 #include "Furnace2.h"
@@ -255,6 +259,10 @@ private:
     float creativeMouseX;
     float creativeMouseY;
     bool creativeMouseFree;
+    // True while the pointer is inside a slot box. False once it has been dragged off every slot --
+    // past the panel edge, or into a gap between slots -- and then the highlight is hidden and CROSS
+    // drops the carried stack instead of using a slot.
+    bool creativeOnSlot;
 
 	bool showSlotName;
 	float showSlotTimer;
@@ -334,7 +342,8 @@ private:
 
     Sprite *invCellSprite;
 	Sprite *invSprite;
-	Sprite *creativeTabSelSprite[5];
+	Sprite *creativeTabSelSprite[kCreativeTabCount];
+    Sprite *extraTabSprite;
 	Sprite *sliderSprite;
 	Sprite *sliderLightedSprite;
     Sprite *crtSprite;
@@ -368,8 +377,23 @@ private:
 	// menu that outlived a state change would be pointing at a dead world.
 	DebugMenu debugMenu;
 	LameMob* debugTarget;
+	bool debugWorldMenu;
 	void CheckDebugStickUse();
 	void ApplyDebugMenuResult();
+	void TeleportPlayer(float x, float y, float z);
+	void ApplyPendingDebugTeleport();
+	void OpenWorldDebugMenu();
+	void StartPanoramaCapture();
+	void FinishPanoramaCapture();
+
+	// The villager trade GUI. The world keeps running behind it, as in Java.
+	TradeScreen tradeScreen;
+
+	PanoramaCapture panoramaCapture;
+#if MC_PANO_PROBE
+	float panoramaProbeDelay;
+	bool panoramaProbeStarted;
+#endif
 
 	// The purple wash drawn over the screen while a portal pulls the player through. Built on first use
 	// rather than in the constructor, for the same reason the debug menu builds its sprites lazily: the
@@ -409,16 +433,14 @@ private:
 	float bobWalk;
 	float camFollowY;
 	bool camFollowYInit;
-	float lookDt;
+	float aimDistance;
 	float cubeLight;
 
     float shift_x;
     float shift_y;
     float changeY;
 
-    float animDest;
-    float animSpeed;
-    bool animGo;
+    HeldMotion handMotion;
 
     bool anim[3];
 
@@ -433,6 +455,12 @@ private:
 	float angleFactor;
 
     void SetCreativePage(char page);
+    GameKeyboard searchKeys;
+    int priorTab, priorPage, priorX, priorY;
+    void BeginSearch();
+    void SearchInput(CompactKeyboard::Result result);
+    void FilterCreative();
+    void DrawCatalogHeader();
     void InitCreativeInventory();
     void SetCreativeTab(int tab);
     void RefreshCreativePageMax();
@@ -442,11 +470,16 @@ private:
     void DrawText2(int x,int y, unsigned int color, float size, const char *message, ...);
     void DrawAmount(int x,int y, int amount);
     void UpdateInvCursorPos();
+    // Centre of the slot the stepped cursor is on, for the panel that is open. One place, so the
+    // highlight box, the carried stack and the pointer cannot disagree about where a slot is.
+    void CreativeSlotCentre(float& x, float& y) const;
     void CreativeUpdateAnalogMouse();
     void CreativePickSlotFromMouse();
+    void CreativeUpdateContainerMouse();
+    void CreativePickContainerSlotFromMouse();
 
 	std::vector<SnowBall2*> mSnowBalls;
-	std::vector<int> creativeTabItems[5];
+	std::vector<int> creativeTabItems[kCreativeTabCount];
 
     int creativePage;
     int creativePageMax;

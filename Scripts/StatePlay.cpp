@@ -1,8 +1,25 @@
  #include "StatePlay.h"
+#include "CameraLook.h"
+#include "HeldItemPose.h"
+#include "HeldModel.h"
 #include <Aurora/Graphics/Effects/Arrow2.h>
 #include "TextureHelper.h"
+#include "ButtonHints.h"
+#include "MenuChrome.h"
+#include "TextScroll.h"
+#include "Achievements.h"
 #include "DebugConfig.h"
 #include "PerfCounters.h"
+#include "LaunchDir.h"
+#include "WorldThumb.h"
+#include "CraftRecipes.h"
+
+// 1 = save and keep playing, 2 = save and exit. The pause menu and the HUD stay
+// hidden while sShotLeft counts down, so the world can finish the frame it was
+// on. The snapshot is the last of those still frames, then the save runs.
+static int sShotMode = 0;
+static bool sSavedGui = true;
+static float sShotLeft = 0.0f;
 #include <stdio.h>
 #include <stdarg.h>
 #include <pspkernel.h>
@@ -10,6 +27,7 @@
 #include "WorldGenerator.h"
 #include "LoadingScreen.h"
 #include "LameFunctions.h"
+#include "InventoryGui.h"
 
 #define PI 3.14159265f
 #define DEG_TO_RAD (PI / 180.0f)
@@ -29,6 +47,33 @@
 // enough for a deliberate double tap, and the only cost of a single press is this much delay
 // before the keyboard appears.
 #define CHAT_DOUBLE_TAP_WINDOW 0.3f
+
+// The first editable cell the look hits, the same march the break and the outline use.
+// False when the look is on air or past the reach.
+static bool AimedEditableCell(CraftWorld* world, const Vector3& eye, const Vector3& view, float maxDist, int* ox, int* oy, int* oz)
+{
+    Vector3 rayDir = view - eye;
+    rayDir.normalize();
+    Ray ray(eye, rayDir);
+    for(float i = 0.0f; i < maxDist; i = CraftWorld::NextCellDistance(eye, rayDir, i))
+    {
+        Vector3 testPos = eye + (rayDir * i);
+        block_t id = world->GetBlock(testPos.x, testPos.y, testPos.z);
+        BoundingBox collider = world->GetBlockSelectionBox(testPos.x, testPos.y, testPos.z, id);
+        BoundingBox testBox(floorf(testPos.x)+0.5f+collider.min.x, floorf(testPos.y)+0.5f+collider.min.y, floorf(testPos.z)+0.5f+collider.min.z,
+                            floorf(testPos.x)+0.5f+collider.max.x, floorf(testPos.y)+0.5f+collider.max.y, floorf(testPos.z)+0.5f+collider.max.z);
+        float dist = -1.0f;
+        world->SelectionRayHit(ray, testPos.x, testPos.y, testPos.z, dist);
+        if(world->BlockEditable(testPos.x, testPos.y, testPos.z) && dist != -1.0f)
+        {
+            *ox = (int)testPos.x;
+            *oy = (int)testPos.y;
+            *oz = (int)testPos.z;
+            return true;
+        }
+    }
+    return false;
+}
 
 // Third person. The boom length is walked in whole steps from the eye towards the back of the
 // player and stops at the last step that is still clear, which is what keeps the camera outside
@@ -54,13 +99,14 @@
 #define SPRINT_TAP_WINDOW 0.35f
 #define SPRINT_TAP_MIN_GAP 0.04f
 
-// Camera bob is *not* scaled or suppressed in third person. It was tempting -- the dip is authored at
-// the eye, and in third person the nearest thing on screen is the player one boom length away, so the
-// same world-space dip reads as the model hopping against the ground more than as scenery sway. But
-// Java applies view bobbing identically in every perspective (setupViewBobbing has no thirdPersonView
-// test, only the View Bobbing option), so scaling it here would be a deviation, not a correction. The
-// correction was in the bob itself: cameraYaw is speed-proportional and ground-gated, so a walk is the
-// only thing that bobs at full strength, and the amplitude is Java's.
+// Camera bob is first-person only. The dip is authored at the eye, and in third person the nearest
+// thing on screen is the player one boom length away, so the same world-space dip reads as the model
+// hopping against the ground rather than as scenery sway -- and it fights the third-person walk swing
+// the model is already playing. Java's FPP camera code does not test thirdPersonView, so this is a
+// deliberate departure: walking in third person leaves the camera level. The bob is cleared through
+// ApplyWalkBob rather than skipped, so leaving first person cannot freeze a half-finished dip.
+// What does not change is the bob itself: cameraYaw is speed-proportional and ground-gated, so a walk
+// is the only thing that bobs at full strength, and the amplitude is Java's.
 
 // Hunger exhaustion. These are Java's own numbers, from EntityPlayer.addMovementStat / jump /
 // attackTargetEntityWithCurrentItem, and they are per *metre* wherever a distance is involved -- which
@@ -102,12 +148,22 @@ static int PauseOptionsGridMove(int pos, int dcol, int drow)
     int row = pos & 7;
     col = (col + dcol) & 1;
     row = (row + drow + 8) & 7;
-    return col * 8 + row;
+    int next = col * 8 + row;
+    // Slot 8 (Vertical Render) removed; skip over it cleanly.
+    if(next == 8)
+    {
+        if(drow != 0)
+            row = (row + drow + 8) & 7;
+        else
+            row = 1;
+        next = col * 8 + row;
+    }
+    return next;
 }
 
 static bool PauseOptionsIsSlider(int pos)
 {
-    return pos == 0 || pos == 1 || pos == 8 || pos == 9;
+    return pos == 0 || pos == 1 || pos == 9;
 }
 
 static bool AdjustPauseOptionsSlider(CraftWorld* world, Camera* cam, SkyLight* sky, SkyLight* moon, int pos, int dir)
@@ -138,10 +194,10 @@ static bool AdjustPauseOptionsSlider(CraftWorld* world, Camera* cam, SkyLight* s
     if(pos == 1)
     {
         int v = world->mainOptions.horizontalViewDistance + dir;
-        if(v < 1 || v > 3)
+        if(v < 1 || v > world->MaxViewDistance())
             return false;
         world->mainOptions.horizontalViewDistance = v;
-        world->playerZoneSize = Vector3(CHUNK_SIZE * v, CHUNK_SIZE * world->mainOptions.verticalViewDistance, CHUNK_SIZE * v);
+        world->playerZoneSize = Vector3(CHUNK_SIZE * v, CHUNK_SIZE * 6, CHUNK_SIZE * v);
         if(cam != NULL)
         {
             world->UpdatePlayerZoneBB(cam->m_vPosition);
@@ -152,7 +208,7 @@ static bool AdjustPauseOptionsSlider(CraftWorld* world, Camera* cam, SkyLight* s
     if(pos == 8)
     {
         int v = world->mainOptions.verticalViewDistance + dir;
-        if(v < 1 || v > 3)
+        if(v < 1 || v > 5)
             return false;
         world->mainOptions.verticalViewDistance = v;
         world->playerZoneSize = Vector3(CHUNK_SIZE * world->mainOptions.horizontalViewDistance, CHUNK_SIZE * v, CHUNK_SIZE * world->mainOptions.horizontalViewDistance);
@@ -265,6 +321,12 @@ StatePlay::StatePlay()
     barPosition = 0;
     invXPosition = 0;
     invYPosition = 0;
+    invMouseFree = false;
+    invOnSlot = true;
+    invMouseX = 240.0f;
+    invMouseY = 136.0f;
+    invSlotX = 240.0f;
+    invSlotY = 136.0f;
 
     craftItemId = -1;
     craftItemAm = -1;
@@ -287,6 +349,12 @@ StatePlay::StatePlay()
     // world on its first frame with a menu pointing at a mob from the old one.
     debugMenu.Close();
     debugTarget = NULL;
+    debugWorldMenu = false;
+    tradeScreen.Close();
+#if MC_PANO_PROBE
+    panoramaProbeDelay = 4.0f;
+    panoramaProbeStarted = false;
+#endif
 
     cloudsOffset = 0.0f;
 
@@ -299,7 +367,7 @@ StatePlay::StatePlay()
 	bobWalk = 0.0f;
 	camFollowY = 0.0f;
 	camFollowYInit = false;
-	lookDt = 1.0f / 60.0f;
+	aimDistance = -1.0f;
 	changeY = 0.0f;
 	changeScale = 0.0f;
 
@@ -337,6 +405,7 @@ StatePlay::StatePlay()
     tickShowSlotName = 0.0f;
     tickCactusDamage = 0.0f;
     tickLavaDamage = 0.6f;
+    blazeBurn=0;
     furnaceTimes = 0.0f;
     tutorialTimer = -1.0f;
 
@@ -351,9 +420,7 @@ StatePlay::StatePlay()
 
     dieFactor = true;
 
-    animDest = 0.0f;
-    animSpeed = 1.0f;
-    animGo = false;
+    handMotion = HeldMotion();
 
     bowCharging = false;
     bowCharge = 0.0f;
@@ -394,6 +461,7 @@ void StatePlay::InitCamera()
 
 void StatePlay::Init()
 {
+    WorldThumbClear();
     // Free the title-screen art here rather than in Enter(). The nether runs out of heap inside
     // buildMap() and the first mesh pass -- which happen below, during InitParametric -- and Enter()
     // is not called until the world is pushed, i.e. after all of it. Releasing there would arrive too
@@ -464,6 +532,14 @@ void StatePlay::InitParametric(bool makeTrees,bool makeWater,bool makeCaves,unsi
 
     //then create our perfect world
     mWorld = new CraftWorld();
+#if MC_TEST_VIEW >= 1
+    {
+        int v = MC_TEST_VIEW;
+        if(v < 1) v = 1;
+        if(v > 6) v = 6;
+        mWorld->mainOptions.horizontalViewDistance = (char)v;
+    }
+#endif
     mWorld->initWorld(WORLD_SIZE, WORLD_HEIGHT, CHUNK_SIZE);
     mWorld->gameModeWorld = gameMode;
 
@@ -552,6 +628,219 @@ void StatePlay::SpawnTestMobInFront()
     mob->mainAngle = ATAN2_fast(playerPosition.x - x, playerPosition.z - z);
     Aurora::Utils::Logger::Instance()->LogMessage("testenv: still %s at %.1f,%.1f,%.1f\n", name, x, y, z);
 }
+
+static int PlaceBreedDoorRow(CraftWorld* world, int centerX, int rowZ, int doorY, int want, int* chunks, int* chunkN)
+{
+    // Column edge is 16. The name itself is a macro in this file, so it is not spelled out here.
+    const int cs = 16;
+    int placed = 0;
+    // Only the doors within 32 blocks of the pair are counted. A row that starts
+    // 48 blocks away spends its placements where the village scan never looks.
+    for(int x = centerX - 28; x <= centerX + 28 && placed < want; x++)
+    {
+        if(x < 2 || rowZ < 8 || doorY < 2 || doorY + 8 >= 108)
+            continue;
+        if(world->FindColumn(x / cs, rowZ / cs) == NULL)
+            continue;
+        bool covered = true;
+        for(int s = 1; s <= 5 && covered; s++)
+            if(world->FindColumn(x / cs, (rowZ - s) / cs) == NULL)
+                covered = false;
+        if(covered == false)
+            continue;
+        // Door1 faces +Z. A roof on -Z and a cleared shaft on +Z is what makes the
+        // door count: one side sees sky, the other does not.
+        world->GetBlock(x, doorY, rowZ) = Door1::getID();
+        world->GetBlock(x, doorY + 1, rowZ) = Door9::getID();
+        for(int s = 1; s <= 5; s++)
+        {
+            if(world->FindColumn(x / cs, (rowZ - s) / cs) != NULL)
+                world->GetBlock(x, doorY + 6, rowZ - s) = CobbleStone::getID();
+            if(world->FindColumn(x / cs, (rowZ + s) / cs) == NULL)
+                continue;
+            for(int yy = doorY; yy <= doorY + 8; yy++)
+            {
+                if(world->GetBlock(x, yy, rowZ + s) != 0)
+                    world->GetBlock(x, yy, rowZ + s) = 0;
+            }
+        }
+        int id = world->getChunkId(Vector3((float)x, (float)doorY, (float)rowZ));
+        bool seen = false;
+        for(int c = 0; c < *chunkN; c++)
+            if(chunks[c] == id)
+                seen = true;
+        if(seen == false && *chunkN < 64 && id >= 0)
+            chunks[(*chunkN)++] = id;
+        placed++;
+    }
+    return placed;
+}
+
+void StatePlay::BreedWatch(float dt)
+{
+    // A generated village is born over its door cap, so this run adds doors the way a player
+    // would, feeds the closest adult pair, and stands where that pair can be seen.
+    static int phase = 0;
+    static float stable = 0.0f;
+    static float since = 0.0f;
+    static int lastCount = -1;
+    static int armedBabies = 0;
+    static float watch = 0.0f;
+    if(mWorld == NULL || loadReady == false || mWorld->worldGenerating)
+        return;
+
+    if(phase == 0)
+    {
+        const int n = (int)mWorld->mVillagers.size();
+        if(n < 2)
+            return;
+        since += dt;
+        if(n != lastCount)
+        {
+            lastCount = n;
+            stable = 0.0f;
+        }
+        else
+            stable += dt;
+        if(stable < 2.0f && since < 8.0f)
+            return;
+
+        Villager* a = NULL;
+        Villager* b = NULL;
+        float best = 1.0e9f;
+        for(unsigned int i = 0; i < mWorld->mVillagers.size(); i++)
+        {
+            Villager* vi = mWorld->mVillagers[i];
+            if(vi == NULL || vi->killed || vi->toDestroy || vi->IsBaby())
+                continue;
+            for(unsigned int j = i + 1; j < mWorld->mVillagers.size(); j++)
+            {
+                Villager* vj = mWorld->mVillagers[j];
+                if(vj == NULL || vj->killed || vj->toDestroy || vj->IsBaby())
+                    continue;
+                float dx = vi->position.x - vj->position.x;
+                float dz = vi->position.z - vj->position.z;
+                float d = dx * dx + dz * dz;
+                if(d < best)
+                {
+                    best = d;
+                    a = vi;
+                    b = vj;
+                }
+            }
+        }
+        if(a == NULL || b == NULL)
+            return;
+
+        int nudged = 0;
+        if(best > 25.0f)
+        {
+            b->position.x = a->position.x + 2.2f;
+            b->position.y = a->position.y;
+            b->position.z = a->position.z;
+            nudged = 1;
+            best = 2.2f * 2.2f;
+        }
+
+        const float mx = (a->position.x + b->position.x) * 0.5f;
+        const float mz = (a->position.z + b->position.z) * 0.5f;
+        int doors = 0, people = 0, cap = 0;
+        Villager::CountVillageRoom(mWorld, mx, a->position.y, mz, &doors, &people, &cap);
+        // floor(doors * 0.35) must be strictly above the headcount. A missing column is
+        // skipped, so the walk keeps going until that many doors actually exist.
+        const int want = (int)((people + 1) / 0.35f + 0.999f) + 4;
+        const int doorY = (int)floorf(a->position.y - 1.0f);
+        // Far enough from the houses that their roofs are not the "outside" of the door.
+        // A second storey stays inside the scan's vertical window and doubles a short row.
+        // 12 blocks clear of the houses. The row at 6 was under their roofs, so both
+        // sides of those doors looked the same and they did not count.
+        const int rowZ = (int)mz - 12;
+        int chunks[64];
+        int chunkN = 0;
+        int placed = PlaceBreedDoorRow(mWorld, (int)mx, rowZ, doorY, want, chunks, &chunkN);
+        placed += PlaceBreedDoorRow(mWorld, (int)mx, rowZ, doorY + 2, want, chunks, &chunkN);
+        for(int c = 0; c < chunkN; c++)
+            mWorld->RebuildFullMeshChunk(chunks[c]);
+
+        int doors2 = 0, people2 = 0, cap2 = 0;
+        Villager::CountVillageRoom(mWorld, mx, a->position.y, mz, &doors2, &people2, &cap2);
+
+        // The birth is refused once every passive slot is taken. A cow or sheep across
+        // the map is enough to free one, and a villager is never the one removed.
+        int freed = 0;
+        while(mWorld->PassiveMobCount() >= mWorld->PassiveMobCap() && freed < 3)
+        {
+            if(mWorld->mCows.empty() == false)
+                mWorld->DestroyCow((int)mWorld->mCows.size() - 1);
+            else if(mWorld->mSheeps.empty() == false)
+                mWorld->DestroySheep((int)mWorld->mSheeps.size() - 1);
+            else if(mWorld->mPigs.empty() == false)
+                mWorld->DestroyPig((int)mWorld->mPigs.size() - 1);
+            else if(mWorld->mChickens.empty() == false)
+                mWorld->DestroyChicken((int)mWorld->mChickens.size() - 1);
+            else
+                break;
+            freed++;
+        }
+
+        a->foodBread = 3;
+        b->foodBread = 3;
+        a->willing = false;
+        b->willing = false;
+        a->age = 0.0f;
+        b->age = 0.0f;
+
+        // The door row is on -Z. Standing north of the pair looks straight into that wall,
+        // so the shot stands to the east and looks west, with the doors off to the side.
+        TeleportPlayer(mx + 5.0f, a->position.y + 0.4f, mz);
+        if(fppCam != NULL)
+        {
+            fppCam->horAngle = 180.0f;
+            fppCam->upDownAngle = -0.35f;
+            fppCam->RebuildView();
+            bodyYaw = 180.0f;
+        }
+
+        Aurora::Utils::Logger::Instance()->LogMessage(
+            "breedwatch arm people=%d doors=%d cap=%d room=%s placed=%d passive=%d/%d freed=%d pair=%s+%s dist=%.1f nudged=%d\n",
+            people2, doors2, cap2, (people2 < cap2) ? "yes" : "no", placed,
+            mWorld->PassiveMobCount(), mWorld->PassiveMobCap(), freed,
+            a->ProfessionName(), b->ProfessionName(), sqrtf(best), nudged);
+        phase = 1;
+        watch = 0.0f;
+        armedBabies = 0;
+        for(unsigned int i = 0; i < mWorld->mVillagers.size(); i++)
+        {
+            Villager* v = mWorld->mVillagers[i];
+            if(v != NULL && v->IsBaby())
+                armedBabies++;
+        }
+        return;
+    }
+
+    if(phase != 1)
+        return;
+    watch += dt;
+    int babies = 0;
+    for(unsigned int i = 0; i < mWorld->mVillagers.size(); i++)
+    {
+        Villager* v = mWorld->mVillagers[i];
+        if(v != NULL && v->IsBaby())
+            babies++;
+    }
+    if(babies > armedBabies)
+    {
+        Aurora::Utils::Logger::Instance()->LogMessage("breedwatch baby after %.1fs villagers=%d babies=%d\n",
+            watch, (int)mWorld->mVillagers.size(), babies);
+        phase = 2;
+        return;
+    }
+    if(watch > 25.0f)
+    {
+        Aurora::Utils::Logger::Instance()->LogMessage("breedwatch timeout after %.0fs, no baby\n", watch);
+        phase = 2;
+    }
+}
 #endif
 
 void StatePlay::SetWorldAndSaveName(std::string worldName,std::string fileName)
@@ -566,6 +855,7 @@ void StatePlay::SetWorldAndSaveName(std::string worldName,std::string fileName)
 
 void StatePlay::LoadMap(std::string fileName,bool compressed)
 {
+    WorldThumbClear();
     // As in InitParametric: this is a second world-build path, and the release has to precede it.
     TextureHelper::Instance()->ReleaseMenuTextures();
 
@@ -793,21 +1083,17 @@ void StatePlay::LoadTextures()
     // inventory section
 
     int invTex = TextureHelper::Instance()->GetTexture(TextureHelper::inv);
-    guiInvW = TextureManager::Instance()->getWidth(invTex);
-    guiInvH = (float)TextureManager::Instance()->getHeight(invTex);
+    GuiSheetSize(invTex,guiInvW,guiInvH,true);
     guiScale = 350.0f / guiInvW;
 
     int crtTex = TextureHelper::Instance()->GetTexture(TextureHelper::crt);
-    guiCrtW = TextureManager::Instance()->getWidth(crtTex);
-    guiCrtH = (float)TextureManager::Instance()->getHeight(crtTex);
+    GuiSheetSize(crtTex,guiCrtW,guiCrtH);
 
     int chtTex = TextureHelper::Instance()->GetTexture(TextureHelper::cht);
-    guiChtW = TextureManager::Instance()->getWidth(chtTex);
-    guiChtH = (float)TextureManager::Instance()->getHeight(chtTex);
+    GuiSheetSize(chtTex,guiChtW,guiChtH);
 
     int furTex = TextureHelper::Instance()->GetTexture(TextureHelper::fur);
-    guiFurW = TextureManager::Instance()->getWidth(furTex);
-    guiFurH = (float)TextureManager::Instance()->getHeight(furTex);
+    GuiSheetSize(furTex,guiFurW,guiFurH);
 
     invSprite = new Sprite(invTex);//200
     invSprite->SetPosition(240,136);
@@ -867,13 +1153,55 @@ void StatePlay::SetDayTimeAfterLoad()
 
 }
 
+static bool gTutorialPin = false;
+static float gToastTimer = 0.0f;   // seconds left on the achievement toast
+static int   gToastId = 0;
+
 void StatePlay::Enter()
 {
     RenderManager::InstancePtr()->SetPerspective(55.0f, 480.0f / 272.0f, 0.18f, 1000.0f);//1000
+    gToastTimer = 0.0f;
 
     // No frame drawn from here until StateMenu::Resume samples the title-screen art, and the nether
     // needs the heap it is sitting on. Reloaded on the way back (see TextureHelper).
     TextureHelper::Instance()->ReleaseMenuTextures();
+
+#if MC_TEST_ITEMS
+    {
+        InvGuiTestStock(mWorld);
+        // Two stacks of planks, one above the other, in the 2x2 grid: that is the recipe for sticks, so
+        // the grid's own counts AND a crafting output are there to look at.
+        craftSlotId[0] = OakPlanks::getID(); craftSlotAm[0] = 12; craftSlotSt[0] = true;
+        craftSlotId[2] = OakPlanks::getID(); craftSlotAm[2] = 12; craftSlotSt[2] = true;
+        CraftItem2x2();
+
+        // Config/test_panel.txt containing "table" starts the world with the crafting table open and a
+        // pickaxe recipe laid out, so its geometry can be captured without walking to a table.
+        FILE* panelFile = fopen("Config/test_panel.txt", "rb");
+        if(panelFile != NULL)
+        {
+            char word[16] = {0};
+            fread(word, 1, 5, panelFile);
+            fclose(panelFile);
+            if(strncmp(word, "table", 5) == 0)
+            {
+                craft3xEn = true;
+                for(int s = 0; s < 3; s++)
+                {
+                    craftSlotId3[s] = OakPlanks::getID(); craftSlotAm3[s] = 12 + s; craftSlotSt3[s] = true;
+                }
+                craftSlotId3[4] = mWorld->GetItemIdByName("stick"); craftSlotAm3[4] = 7; craftSlotSt3[4] = true;
+                craftSlotId3[7] = craftSlotId3[4];                  craftSlotAm3[7] = 7; craftSlotSt3[7] = true;
+                CraftItem3x3();
+            }
+            else if(strncmp(word, "tutor", 5) == 0)
+            {
+                tutorialTimer = 10.0f;
+                gTutorialPin = true;
+            }
+        }
+    }
+#endif
 }
 
 void StatePlay::CleanUp()
@@ -950,7 +1278,14 @@ void StatePlay::CleanUp()
 
     delete bubbleSprite;
 
+    if(mWorld)
+    {
+        // Same free path as a nether swap, but without writing columns: "exit without save" must
+        // not persist terrain. The destructor then finds an empty column list.
+        mWorld->UnloadAllColumns(false);
     delete mWorld;
+        mWorld = NULL;
+    }
 }
 
 void StatePlay::Pause()
@@ -965,18 +1300,7 @@ void StatePlay::Resume()
 
 int StatePlay::FindChestId(int x, int y, int z)
 {
-    int o = -1;
-    for(unsigned int i = 0; i < mWorld->mChests.size(); i++)
-    {
-        Chest* NewChest = mWorld->mChests[i];
-        if(NewChest->chestX == x && NewChest->chestY == y && NewChest->chestZ == z)
-        {
-            o = i;
-            break;
-        }
-    }
-
-    return o;
+    return mWorld->FindChestID(Vector3(x,y,z));
 }
 
 int StatePlay::FindFurnaceId(int x, int y, int z)
@@ -1181,7 +1505,7 @@ void StatePlay::CheckForFurnWorking(Furnace* Fur)
 
 void StatePlay::ReadyFurnSmelting(Furnace* Fur)
 {
-    int furnItem;
+    int furnItem = -1; // was uninitialised: an empty input slot read stack garbage
 
     if(IsBlockId(Fur->furnaceSlotId[0]))
     {
@@ -1195,6 +1519,7 @@ void StatePlay::ReadyFurnSmelting(Furnace* Fur)
 
     if(furnItem != -1)
     {
+        mWorld->mainStatistics.itemsSmelted += 1; // nothing ever counted this, so smelting stats read 0
         if(Fur->furnaceSlotId[2] == furnItem)
         {
            Fur->furnaceSlotAm[2] += 1;
@@ -1525,6 +1850,20 @@ void StatePlay::CraftItem2x2()
     }
 
     itemsIDs.clear();
+
+    if(enableMainCraftBody)
+    {
+        int shapedId = -1;
+        int shapedAm = 1;
+        int shapedSt = 1;
+        if(MatchSurvivalRecipe(craftSlotId, 4, &shapedId, &shapedAm, &shapedSt))
+        {
+            craftItemId = shapedId;
+            craftItemAm = shapedAm;
+            craftItemSt = shapedSt;
+            enableMainCraftBody = false;
+        }
+    }
 
     if(enableMainCraftBody)
     {
@@ -2208,6 +2547,20 @@ void StatePlay::CraftItem3x3()
 
     if(enableMainCraftBody)
     {
+        int shapedId = -1;
+        int shapedAm = 1;
+        int shapedSt = 1;
+        if(MatchSurvivalRecipe(craftSlotId3, 9, &shapedId, &shapedAm, &shapedSt))
+        {
+            craftItemId3 = shapedId;
+            craftItemAm3 = shapedAm;
+            craftItemSt3 = shapedSt;
+            enableMainCraftBody = false;
+        }
+    }
+
+    if(enableMainCraftBody)
+    {
         switch(result)
         {
         case 321://bone to bone meals
@@ -2545,6 +2898,16 @@ void StatePlay::CraftItem3x3()
                (craftSlotId3[2] == 27 && craftSlotId3[4] == 27 && craftSlotId3[5] == 27 && craftSlotId3[6] == 27 && craftSlotId3[7] == 27 && craftSlotId3[8] == 27))
             {
                 craftItemId3 = 67;
+                craftItemSt3 = 1;
+                craftItemAm3 = 4;
+            }
+        break;
+
+        case 156://sandstone stair
+            if((craftSlotId3[0] == 26 && craftSlotId3[3] == 26 && craftSlotId3[4] == 26 && craftSlotId3[6] == 26 && craftSlotId3[7] == 26 && craftSlotId3[8] == 26) ||
+               (craftSlotId3[2] == 26 && craftSlotId3[4] == 26 && craftSlotId3[5] == 26 && craftSlotId3[6] == 26 && craftSlotId3[7] == 26 && craftSlotId3[8] == 26))
+            {
+                craftItemId3 = SandStoneStair1::getID();
                 craftItemSt3 = 1;
                 craftItemAm3 = 4;
             }
@@ -3656,13 +4019,32 @@ void StatePlay::HandleEvents(StateManager* sManager)
     //update input
     mSystemMgr->InputUpdate();
 
+    // The save snapshot is a still of the world with the pause menu gone. Ignore the
+    // pad until that frame has been taken, so a held stick does not turn the view.
+    if(WorldThumbShooting())
+    {
+        fppCam->CancelLookEase();
+        return;
+    }
+
     // While the debug menu is up it owns the input. The world is held frozen and the only keys that
     // mean anything are the menu's own, so returning here keeps a press of the use button from
     // reaching the block and item paths, and keeps the stick from re-opening the menu on top of
     // itself. HandleEvents is safe to leave early: the chat and the sounds are ticked in Update.
-    if(debugMenu.IsOpen() == true)
+    if(debugMenu.IsOpen() == true || tradeScreen.IsOpen() == true)
     {
         fppCam->CancelLookEase();
+        return;
+    }
+
+    // Chat bar owns the pad the same way inventory does: X opens the keyboard, O backs out.
+    // Nothing else (look, place, drop) should run while it is up.
+    if(mChat.IsOpen())
+    {
+        fppCam->CancelLookEase();
+        chatTapTimer = 0.0f;
+        chatTapPending = false;
+        mChat.Input(mSystemMgr,mWorld);
         return;
     }
 
@@ -3706,7 +4088,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                    (keyHold(InputHelper::Instance()->getButtonToAction(14)) || keyPressed(InputHelper::Instance()->getButtonToAction(14))) &&
                    (keyPressed(InputHelper::Instance()->getButtonToAction(13)) || keyPressed(InputHelper::Instance()->getButtonToAction(14))))
                 {
-                    invEn = true;
+                    invEn = true; Achievements::Award(Achievements::TakingInventory); tutorialTimer = -1.0f; gTutorialPin = false; /* they found it: drop the tip */
                     dT = 0;
                     dET = 0;
                     chestId = -1;
@@ -3715,7 +4097,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     return;
                 }
 
-                if(sleepTime == 0.0f && keyPressed(InputHelper::Instance()->getButtonToAction(InputHelper::ACTION_CHAT)))
+                if(sleepTime == 0.0f && !mChat.IsOpen() && keyPressed(InputHelper::Instance()->getButtonToAction(InputHelper::ACTION_CHAT)))
                 {
                     int chatBtn = InputHelper::Instance()->getButtonToAction(InputHelper::ACTION_CHAT);
                     int placeBtn = InputHelper::Instance()->getButtonToAction(14);
@@ -3741,11 +4123,6 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 //switch right
                 if(keyPressed(InputHelper::Instance()->getButtonToAction(9)))
                 {
-                    if (mWorld->invId[27+barPosition] != -1)
-                    {
-                        changeY = -0.16f;
-                        anim[0] = 1;
-                    }
                     barPosition != 8 ? barPosition ++ : barPosition = 0;
 
                     selectSprite->SetPosition(108.0f + (11.0f + barPosition * 20.0f) * (264.0f / 182.0f),230);
@@ -3761,11 +4138,6 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 //switch left
                 if(keyPressed(InputHelper::Instance()->getButtonToAction(8)))
                 {
-                    if (mWorld->invId[27+barPosition] != -1)
-                    {
-                        changeY = -0.16f;
-                        anim[0] = 1;
-                    }
                     barPosition != 0 ? barPosition -- : barPosition = 8;
 
                     selectSprite->SetPosition(108.0f + (11.0f + barPosition * 20.0f) * (264.0f / 182.0f),230);
@@ -3778,11 +4150,14 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     dStd = -1;
                 }
 
-                // drop 1 item
-                if(mSystemMgr->KeyPressed(PSP_CTRL_UP))
+                // drop 1 item: hold Up, tap Place. Both were edge presses before, so the
+                // two had to land on the same frame and dropping effectively never fired.
+                if(mSystemMgr->KeyHold(PSP_CTRL_UP))
                 {
                     if(keyPressed(InputHelper::Instance()->getButtonToAction(14)))
                     {
+                        chatTapTimer = 0.0f;
+                        chatTapPending = false;
                         if(mWorld->invId[27+barPosition] > 0)
                         {
                             Vector3 dropVelocity = Vector3(0,0,0);
@@ -3814,6 +4189,11 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 mWorld->invSt[27+barPosition] = 0;
                                 mWorld->invId[27+barPosition] = -1;
                             }
+
+                            // Throwing uses the same swing as punching and placing, so
+                            // the hand kicks in first person and the arm swings in third -- the item
+                            // does not leave a body that never moved.
+                            handMotion.swing();
                         }
                         return;
                     }
@@ -3870,8 +4250,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     // Same dt as movement, with no tighter clamp. The rate eases toward the stick
                     // inside ApplyLook; the angle still advances by rate * real elapsed time, which is
                     // what keeps a long frame from turning a fixed number of degrees.
-                    lookDt = dt;
-                    fppCam->ApplyLook(lookYaw, lookPitch, dt);
+                    const float scale = (thirdPersonView == 0 && !sprinting) ? CloseAimScale(aimDistance) : 1.0f;
+                    fppCam->ApplyLook(lookYaw * scale, lookPitch * scale, dt);
                     if(fppCam->lookRatePitch != 0.0f || fppCam->lookRateYaw != 0.0f)
                     {
                         if(startDt == true)
@@ -3885,7 +4265,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                         static float sTurnWorstDt = 0.0f;
                         static float sTurnAccum = 0.0f;
                         if(fppCam->lookRateYaw != 0.0f)
-                            sTurnYawDeg += fabsf(fppCam->lookRateYaw * lookDt) * 180.0f / 3.14159265f;
+                            sTurnYawDeg += fabsf(fppCam->lookRateYaw * dt) * 180.0f / 3.14159265f;
                         sTurnFrames++;
                         if(dt > sTurnWorstDt)
                             sTurnWorstDt = dt;
@@ -3954,7 +4334,16 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 // costs nothing because you are not moving and so are not paying exhaustion for it.
                 if(sleepTime == 0.0f)
                 {
-                    bool sprintFwdHeld = keyHold(InputHelper::Instance()->getButtonToAction(0));
+                    bool fwdRaw = keyHold(InputHelper::Instance()->getButtonToAction(0));
+                    bool backHeld = keyHold(InputHelper::Instance()->getButtonToAction(1));
+                    bool strafeHeld = keyHold(InputHelper::Instance()->getButtonToAction(2)) || keyHold(InputHelper::Instance()->getButtonToAction(3));
+                    // Only pure forward (no back/strafe) can arm or trigger sprint.
+                    bool sprintFwdHeld = fwdRaw && !backHeld && (sprinting ? true : !strafeHeld);
+                    if(backHeld || (!sprinting && strafeHeld))
+                    {
+                        sprintTapArm = false;
+                        sprintTapPending = false;
+                    }
                     if(sprintTapTimer > 0.0f)
                         sprintTapTimer -= dt;
 
@@ -3980,7 +4369,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
                         sprintTapPending = false;
                         sprinting = false;
                     }
-                    sprintFwdWasHeld = sprintFwdHeld;
+                    // Releasing strafe while holding forward is not another tap.
+                    sprintFwdWasHeld = fwdRaw;
                     if(!sprintFwdHeld && sprintTapTimer <= 0.0f)
                         sprintTapArm = false;
 
@@ -4246,7 +4636,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
 						{
 							if(craft3xEn == false && chestEn == false && furnaceEn == false)
 							{
-								invEn = true;
+								invEn = true; Achievements::Award(Achievements::TakingInventory); tutorialTimer = -1.0f; gTutorialPin = false; /* they found it: drop the tip */
 								dT = 0;
 								dET = 0;
 								chestId = -1;
@@ -4345,6 +4735,34 @@ void StatePlay::HandleEvents(StateManager* sManager)
                             }
                             return;
                         }
+                    }
+                }
+
+                {
+                    Vector3 tradeDir = fppCam->m_vView - fppCam->m_vPosition;
+                    tradeDir.normalize();
+                    LameMob* tradeHit = FindMobForUse(mWorld, fppCam->m_vPosition, tradeDir, 5.0f);
+                    Villager* trader = mWorld->AsVillager(tradeHit);
+                    if(trader != NULL && trader->CanTrade())
+                    {
+                        tradeScreen.Open(mWorld, trader);
+                        return;
+                    }
+                }
+
+                if(mWorld->invId[27+barPosition] == Busket::getID())
+                {
+                    Vector3 milkDir = fppCam->m_vView - fppCam->m_vPosition;
+                    milkDir.normalize();
+                    Cow* milkCow = mWorld->AsCow(FindMobForUse(mWorld, fppCam->m_vPosition, milkDir, 5.0f));
+                    // An empty bucket on an adult cow becomes milk. A baby is not milked. Buckets do
+                    // not stack, so the slot itself changes, the same way filling one from water does.
+                    if(milkCow != NULL && milkCow->IsBaby() == false && milkCow->killed == false)
+                    {
+                        mWorld->invId[27+barPosition] = MilkBusket::getID();
+                        changeY = -0.20f;
+                        anim[0] = 1;
+                        return;
                     }
                 }
 
@@ -4475,8 +4893,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     mWorld->invSt[27+barPosition] = 0;
                                                 }
 
-                                                animGo = true;
-                                                animDest = 0.0f;
+                                                handMotion.swing();
                                             }
                                             return;
                                         }
@@ -4502,8 +4919,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     mWorld->invSt[27+barPosition] = 0;
                                                 }
 
-                                                animGo = true;
-                                                animDest = 0.0f;
+                                                handMotion.swing();
                                                 return;
                                             }
                                         }
@@ -4558,7 +4974,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 mSoundMgr->PlayFissSound();
 
                                 int	curchunkTarget = mWorld->getChunkId(testPos);
-                                mWorld->RebuildFullMeshChunk(curchunkTarget);
+                                mWorld->RebuildFullMeshChunkNow(curchunkTarget);
                                 fppCam->needUpdate = true;
 
                                 mWorld->invId[27+barPosition] = Busket::getID();
@@ -4594,7 +5010,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 mSoundMgr->PlayFissSound();
 
                                 int	curchunkTarget = mWorld->getChunkId(testPos);
-                                mWorld->RebuildFullMeshChunk(curchunkTarget);
+                                mWorld->RebuildFullMeshChunkNow(curchunkTarget);
                                 fppCam->needUpdate = true;
 
                                 mWorld->invId[27+barPosition] = Busket::getID();
@@ -4652,7 +5068,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 mWorld->UpdateLightAreaIn(testPos);
 
                                 int	curchunkTarget = mWorld->getChunkId(testPos);
-                                mWorld->RebuildFullMeshChunk(curchunkTarget);
+                                mWorld->RebuildFullMeshChunkNow(curchunkTarget);
                                 fppCam->needUpdate = true;
                             }
                             mWorld->invId[27+barPosition] = 292;
@@ -4665,7 +5081,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                     //check if we are touch something
                     float pickDist = -1.0f;
-                    pickRay.hasIntersected(testBox, pickDist);
+                    mWorld->SelectionRayHit(pickRay, testPos.x, testPos.y, testPos.z, pickDist);
 
                     if(mWorld->BlockEditable(testPos.x,testPos.y,testPos.z) && pickDist != -1.0f)
                     {
@@ -4759,11 +5175,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                     Note->SetColor(Vector3(red,green,blue));
                                 }
 
-                                animGo = true;
-                                animDest = 0.0f;
-
-                                changeY = -0.1f;
-                                anim[0] = 1;
+                                handMotion.swing();
 
                                 return;
                             }
@@ -4802,11 +5214,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                             mWorld->invId[27+barPosition] = -1;
                                         }
 
-                                        animGo = true;
-                                        animDest = 0.0f;
-
-                                        changeY = -0.1f;
-                                        anim[0] = 1;
+                                        handMotion.swing();
 
                                         return;
                                     }
@@ -4914,11 +5322,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                         musicTime = 60.0f+rand()%60;
                                     }
 
-                                    animGo = true;
-                                    animDest = 0.0f;
-
-                                    changeY = -0.1f;
-                                    anim[0] = 1;
+                                    handMotion.swing();
                                 }
                                 return;
                             }
@@ -5001,11 +5405,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                             if(used)
                             {
-                                animGo = true;
-                                animDest = 0.0f;
-
-                                changeY = -0.1f;
-                                anim[0] = 1;
+                                handMotion.swing();
 
                                 mWorld->invAm[27+barPosition] -= 1;
                                 if(mWorld->invAm[27+barPosition] == 0)
@@ -5047,6 +5447,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                                 if(!blockBox.intersect(playerBox))
                                 {
+                                    if(mWorld->invId[27+barPosition] == QuartzSlab::getID())
+                                        mWorld->GetBlock(testPos.x, testPos.y, testPos.z) = BlockofQuartz::getID();
                                     switch(mWorld->invId[27+barPosition])
                                     {
                                         case 82 : mWorld->GetBlock(testPos.x, testPos.y, testPos.z) = OakPlanks::getID(); break;
@@ -5059,7 +5461,10 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                         case 158 : mWorld->GetBlock(testPos.x, testPos.y, testPos.z) = SprucePlanks::getID(); break;
                                     }
 
-                                    mSoundMgr->PlayWalkSound(mWorld->blockTypes[mWorld->invId[27+barPosition]].soundType);
+                                    // Placing plays the material's dig hit, as Java does; the
+                                    // walking clips this used before made a placed block
+                                    // sound like a footstep.
+                                    mSoundMgr->PlayEndDigSound(mWorld->blockTypes[mWorld->invId[27+barPosition]].soundType);
 
                                     mWorld->invAm[27+barPosition] -= 1;
                                     if(mWorld->invAm[27+barPosition] == 0)
@@ -5069,13 +5474,12 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                         mWorld->invSt[27+barPosition] = 0;
                                     }
 
-                                    animGo = true;
-                                    animDest = 0.0f;
+                                    handMotion.swing();
 
                                     int	curchunkTarget = mWorld->getChunkId(testPos);
                                     fppCam->needUpdate = true;
                                     mWorld->RebuildOpaqueMeshChunk(curchunkTarget);
-                                    mWorld->rebuildNearestChunks(curchunkTarget,testPos);
+                                    mWorld->rebuildNearestChunksNow(curchunkTarget,testPos);
                                     return;
                                 }
                             }
@@ -5297,8 +5701,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 mWorld->invSt[27+barPosition] = 0;
                             }
 
-                            animGo = true;
-                            animDest = 0.0f;
+                            handMotion.swing();
                             return;
                         }
 
@@ -5310,6 +5713,17 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 craft3xEn = false;
                                 chestEn = true;
                                 UseChest = mWorld->mChests[chestId];
+                                // Start the cursor at the chest grid's first slot. Without
+                                // this the cursor kept whatever panel state the inventory
+                                // or crafting screens left behind -- drawn at the old
+                                // panel's coordinates (halfway across a slot) and snapping
+                                // to the chest grid only on the first movement press.
+                                upEn = true;
+                                invXPosition = 0;
+                                invYPosition = 0;
+                                invMouseFree = false;
+                                invOnSlot = true;
+                                UpdateInvCursorPos();
                                 return;
                             }
                         }
@@ -5578,6 +5992,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                             {
                                 mSoundMgr->PlayEatSound();
                                 mWorld->mainStatistics.foodEaten += 1;
+                if(mWorld->invId[27+barPosition] == 288) Achievements::Award(Achievements::BakeBread); // 288 = bread
 
                                 changeY = -0.20f;
                                 anim[0] = 1;
@@ -5620,27 +6035,29 @@ void StatePlay::HandleEvents(StateManager* sManager)
                             }
                         }
 
-                        BoundingBox testBox2 = BoundingBox(Vector3(cubePos.x - 0.5f,cubePos.y - 0.5f,cubePos.z - 0.5f),Vector3(cubePos.x + 0.5f,cubePos.y + 0.5f,cubePos.z + 0.5f));
                         Ray tesRay = Ray(fppCam->m_vPosition,rayDir);
 
                         float distance = -1.0f;
-                        tesRay.hasIntersected(testBox2,distance);
+                        Vector3 faceNormal(0.0f, 0.0f, 0.0f);
+                        block_t lookedId = mWorld->GetBlock(testPos.x, testPos.y, testPos.z);
+                        // The same test the aim loop ran, so the cell a block is placed into can never
+                        // disagree with the outline the player is looking at. A stair answers with the
+                        // face of its own slab or step, not of the whole cell.
+                        if(lookedId != 0)
+                            mWorld->SelectionRayHit(tesRay, testPos.x, testPos.y, testPos.z, distance, &faceNormal);
 
                         bool wasUpdated = false;
 
                         if(distance != -1.0f)
                         {
                             Vector3 hitPos = fppCam->m_vPosition + (rayDir * distance);
-                            // Which face of the block the look entered. The cell a placement targets is
-                            // the block the pick landed on, stepped one cell out along that face -- and
-                            // that means exactly *one* axis, so the dominant axis of the hit normal is
-                            // what decides it. The per-axis test this replaces asked each axis on its own
-                            // against a 0.66 threshold, and a hit near a block edge splits the normal
-                            // across two axes -- (0.68, 0.68, 0.27) at a corner -- so it pushed two of
-                            // them at once and produced a *diagonal* target cell. A torch reads its
-                            // mounting straight off this offset, so that diagonal cell is precisely what
-                            // put the torch on the block diagonally beside the one being aimed at.
-                            Vector3 normal = (hitPos - cubePos);
+                            // Which face of the block the look entered, and the cell a placement targets is
+                            // the picked cell stepped one cell out along that face -- exactly *one* axis.
+                            // SelectionRayHit names the face of the box that was actually hit, so a
+                            // small shape (a wire, a button, a stair corner) is handled exactly. The
+                            // dominant-axis fallback only runs when the look began inside the box and no
+                            // face was crossed at all.
+                            Vector3 normal = (faceNormal.x != 0.0f || faceNormal.y != 0.0f || faceNormal.z != 0.0f) ? faceNormal : (hitPos - cubePos);
 
                             Vector3 testPos2;
 
@@ -5753,7 +6170,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                                             if(mWorld->invId[27+barPosition] == ChestBlock3::getID()) // if we are putting chest
                                             {
-                                                Chest* NewChest =  new Chest(testPos2.x,testPos2.y,testPos2.z);
+                                                Chest* NewChest =  new Chest(mWorld->ChestKeyX((int)testPos2.x),testPos2.y,testPos2.z);
                                                 mWorld->mChests.push_back(NewChest);
                                             }
 
@@ -5972,6 +6389,52 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     }
                                                     break;
 
+                                                    case kExtendedBlockBase + 28: // sandstone stair
+                                                    if(fppCam->horAngle > 45 && fppCam->horAngle < 135)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = SandStoneStair1::getID();
+                                                    }
+                                                    if(fppCam->horAngle > 225 && fppCam->horAngle < 315)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = SandStoneStair2::getID();
+                                                    }
+                                                    if(fppCam->horAngle < 45 || fppCam->horAngle > 315)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = SandStoneStair3::getID();
+                                                    }
+                                                    if(fppCam->horAngle > 135 && fppCam->horAngle < 225)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = SandStoneStair4::getID();
+                                                    }
+                                                    if(mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) == 0)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = SandStoneStair1::getID();
+                                                    }
+                                                    break;
+
+                                                    case kExtendedBlockBase + 35: // quartz stair
+                                                    if(fppCam->horAngle > 45 && fppCam->horAngle < 135)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = QuartzStair1::getID();
+                                                    }
+                                                    if(fppCam->horAngle > 225 && fppCam->horAngle < 315)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = QuartzStair2::getID();
+                                                    }
+                                                    if(fppCam->horAngle < 45 || fppCam->horAngle > 315)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = QuartzStair3::getID();
+                                                    }
+                                                    if(fppCam->horAngle > 135 && fppCam->horAngle < 225)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = QuartzStair4::getID();
+                                                    }
+                                                    if(mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) == 0)
+                                                    {
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = QuartzStair1::getID();
+                                                    }
+                                                    break;
+
                                                     case 151:
                                                     if(fppCam->horAngle > 45 && fppCam->horAngle < 135)
                                                     {
@@ -6151,6 +6614,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                                                 if(placed)
                                                 {
+                                                    if(mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) == SandBlock::getID())
+                                                        mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = GravitySandBlock::getID();
                                                     if(mWorld->invAm[27+barPosition]==1)
                                                     {
                                                         mWorld->invAm[27+barPosition]= -1;
@@ -6176,6 +6641,13 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                         // event happened inside its 5x5x5 window.
                                                         mWorld->UpdateRedstonePower((int)testPos2.x,(int)testPos2.y,(int)testPos2.z);
                                                     }
+                                                    {
+                                                        // A pumpkin placed on top of an iron T completes
+                                                        // an iron golem (Java's build pattern).
+                                                        const int placedId = mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z);
+                                                        if(placedId >= Pumpkin1::getID() && placedId <= Pumpkin4::getID())
+                                                            mWorld->TrySpawnIronGolemAt((int)testPos2.x,(int)testPos2.y,(int)testPos2.z);
+                                                    }
                                                 }
                                                 else
                                                 {
@@ -6196,8 +6668,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                         mWorld->invSt[27+barPosition] = 0;
                                                         mWorld->invId[27+barPosition] = -1;
                                                     }
-                                                    animGo = true;
-                                                    animDest = 0.0f;
+                                                    handMotion.swing();
                                                 }
                                                 return;
                                             }
@@ -6343,7 +6814,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     fppCam->needUpdate = true;
                                                     int chunkTarget = mWorld->getChunkId(testPos2);
                                                     mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                    mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                    mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
                                                     mWorld->UpdateRedstonePower((int)testPos2.x,(int)testPos2.y,(int)testPos2.z);
 
                                                     mWorld->invAm[27+barPosition] -= 1;
@@ -6354,8 +6825,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                        mWorld->invId[27+barPosition] = -1;
                                                     }
                                                     wasUpdated = true;
-                                                    animGo = true;
-                                                    animDest = 0.0f;
+                                                    handMotion.swing();
                                                     return;
                                                 }
                                                 else
@@ -6443,11 +6913,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     }
                                                     mWorld->RebuildTransparentMeshChunk(mWorld->getChunkId(testPos2));
 
-                                                    animGo = true;
-                                                    animDest = 0.0f;
-
-                                                    changeY = -0.1f;
-                                                    anim[0] = 1;
+                                                    handMotion.swing();
                                                 }
                                                 return;
                                             }
@@ -6468,11 +6934,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     }
                                                     mWorld->RebuildTransparentMeshChunk(mWorld->getChunkId(testPos2));
 
-                                                    animGo = true;
-                                                    animDest = 0.0f;
-
-                                                    changeY = -0.1f;
-                                                    anim[0] = 1;
+                                                    handMotion.swing();
                                                 }
                                                 return;
                                             }
@@ -6495,23 +6957,28 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
 												fppCam->needUpdate = true;
 												int chunkTarget = mWorld->getChunkId(testPos2);
+												bool placedFire = false;
 												if(litPortal == true)
 												{
-													mWorld->RebuildTransparentMeshChunk(chunkTarget);
-													mWorld->rebuildNearestChunks(chunkTarget, testPos2);
+												mWorld->RebuildTransparentMeshChunk(chunkTarget);
+													mWorld->rebuildNearestChunksNow(chunkTarget, testPos2);
 													mWorld->UpdateLightAreaIn(testPos2);
-													mWorld->RebuildFullMeshChunk(chunkTarget);
+													mWorld->RebuildFullMeshChunkNow(chunkTarget);
+													placedFire = true;
 												}
-												else
+												else if(mWorld->CanSustainFire((int)testPos2.x, (int)testPos2.y, (int)testPos2.z))
 												{
 													mWorld->GetBlock(testPos2.x, testPos2.y, testPos2.z) = Fire::getID();
 													mWorld->RebuildTransparentMeshChunk(chunkTarget);
-													mWorld->rebuildNearestChunks(chunkTarget, testPos2);
-													mWorld->SetLigtSourcePosition(testPos2.x, testPos2.y, testPos2.z, Fire::getID());
-													mWorld->UpdateLightAreaIn(testPos2);
-													mWorld->RebuildFullMeshChunk(chunkTarget);
+													mWorld->rebuildNearestChunksNow(chunkTarget, testPos2);
+												mWorld->SetLigtSourcePosition(testPos2.x, testPos2.y, testPos2.z, Fire::getID());
+												mWorld->UpdateLightAreaIn(testPos2);
+													mWorld->RebuildFullMeshChunkNow(chunkTarget);
+													placedFire = true;
 												}
 
+												if(placedFire)
+												{
 												mWorld->invAm[27 + barPosition] -= 1;
 												if (mWorld->invAm[27 + barPosition] == 0)
 												{
@@ -6521,6 +6988,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
 												}
 												wasLight = true;
 												wasUpdated = true;
+												}
 											}
                                             if(mWorld->invId[27+barPosition] == GlassPanelItem::getID()) // if it is glass panel
                                             {
@@ -6529,7 +6997,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                 fppCam->needUpdate = true;
                                                 int chunkTarget = mWorld->getChunkId(testPos2);
                                                 mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
 
                                                 mWorld->invAm[27+barPosition] -= 1;
                                                 if(mWorld->invAm[27+barPosition] == 0)
@@ -6549,7 +7017,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                 fppCam->needUpdate = true;
                                                 int chunkTarget = mWorld->getChunkId(testPos2);
                                                 mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
 
                                                 mWorld->invAm[27+barPosition] -= 1;
                                                 if(mWorld->invAm[27+barPosition] == 0)
@@ -6651,7 +7119,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     fppCam->needUpdate = true;
                                                     int chunkTarget = mWorld->getChunkId(testPos2);
                                                     mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                    mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                    mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
 
                                                     wasUpdated = true;
 
@@ -6663,8 +7131,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                         mWorld->invId[27+barPosition] = -1;
                                                     }
 
-                                                    animGo = true;
-                                                    animDest = 0.0f;
+                                                    handMotion.swing();
                                                 }
                                                 else
                                                 {
@@ -6725,7 +7192,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     fppCam->needUpdate = true;
                                                     int chunkTarget = mWorld->getChunkId(testPos2);
                                                     mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                    mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                    mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
 
                                                     wasUpdated = true;
 
@@ -6737,8 +7204,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                         mWorld->invId[27+barPosition] = -1;
                                                     }
 
-                                                    animGo = true;
-                                                    animDest = 0.0f;
+                                                    handMotion.swing();
 
                                                     return;
                                                 }
@@ -6860,7 +7326,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     int chunkTarget = mWorld->getChunkId(testPos2);
 
                                                     mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                    mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                    mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
 
                                                     wasUpdated = true;
 
@@ -6909,7 +7375,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                 mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) = 4;
                                                 mWorld->invId[27+barPosition] = 290;
                                                 mWorld->RebuildTransparentMeshChunk(chunkTarget);
-                                                mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
+                                                mWorld->QueuePhysicsAt((int)testPos2.x, (int)testPos2.y, (int)testPos2.z);
                                                 fppCam->needUpdate = true;
                                             }
                                             if(mWorld->invId[27+barPosition] == 292) // if it is lava busket
@@ -6927,18 +7394,27 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                                                 wasLight = true;
                                                 mWorld->SetLigtSourcePosition(testPos2.x,testPos2.y,testPos2.z,Lava::getID());
+                                                mWorld->QueuePhysicsAt((int)testPos2.x, (int)testPos2.y, (int)testPos2.z);
                                                 fppCam->needUpdate = true;
                                             }
                                         }
 
                                         // some animation stuff
-                                        animGo = true;
-                                        animDest = 0.0f;
-
-                                        changeY = -0.1f;
-                                        anim[0] = 1;
+                                        handMotion.swing();
 
                                         mWorld->mainStatistics.blockPlaced += 1;
+
+                                        // Java BlockStairs.getStateForPlacement. The switch above chose the
+                                        // facing from the walk direction; the half comes from the face the
+                                        // look landed on. Clicking an underside, or the upper half of a side
+                                        // face, hangs the stair from that block instead of standing it on
+                                        // it. Set before the mesh rebuild below, which reads the half.
+                                        {
+                                            block_t placedBlock = mWorld->GetBlock(testPos2.x, testPos2.y, testPos2.z);
+                                            int placedModel = mWorld->blockTypes[placedBlock].blockModel;
+                                            if(placedModel >= 6 && placedModel <= 9)
+                                                mWorld->SetStairTop(testPos2.x, testPos2.y, testPos2.z, CraftWorld::StairPlacedUpsideDown(normal, hitPos));
+                                        }
 
                                         int chunkTarget = mWorld->getChunkId(testPos2);
 
@@ -6951,7 +7427,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                         if(wasLight == true)
                                         {
                                             mWorld->UpdateLightAreaIn(testPos2);
-                                            mWorld->RebuildFullMeshChunk(chunkTarget);
+                                            mWorld->RebuildFullMeshChunkNow(chunkTarget);
                                             mWorld->rebuildNearestChunksForLight(chunkTarget,testPos2);
                                         }
                                         else
@@ -6965,12 +7441,24 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                                     mWorld->UpdateLightAreaIn(testPos2);
                                                 }
 
-                                                mWorld->RebuildFullMeshChunk(chunkTarget);
+                                                mWorld->RebuildFullMeshChunkNow(chunkTarget);
 
                                                 if(mWorld->BlockTransparent(testPos2.x,testPos2.y,testPos2.z) || mWorld->GetBlock(testPos2.x,testPos2.y,testPos2.z) == WoodenFence::getID())
                                                 {
-                                                    mWorld->rebuildNearestChunks(chunkTarget,testPos2);
+                                                    mWorld->rebuildNearestChunksNow(chunkTarget,testPos2);
                                                 }
+                                            }
+                                        }
+
+                                        // A stair changes the shape of a stair beside it, and the ring only
+                                        // closes once every one of them is remeshed. Rebuild the sections
+                                        // of the side neighbours that hold one, whether or not they share
+                                        // this chunk.
+                                        {
+                                            block_t placedBlock = mWorld->GetBlock(testPos2.x, testPos2.y, testPos2.z);
+                                            if(mWorld->blockTypes[placedBlock].blockModel >= 6 && mWorld->blockTypes[placedBlock].blockModel <= 9)
+                                            {
+                                                mWorld->RebuildStairNeighborMeshes(testPos2);
                                             }
                                         }
                                     }
@@ -7071,6 +7559,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     {
                         mSoundMgr->PlayEatSound();
                         mWorld->mainStatistics.foodEaten += 1;
+                if(mWorld->invId[27+barPosition] == 288) Achievements::Award(Achievements::BakeBread); // 288 = bread
 
                         changeY = -0.20f;
                         anim[0] = 1;
@@ -7115,7 +7604,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
             }
 
 
-            if(keyPressed(InputHelper::Instance()->getButtonToAction(13)) || tryToDt == true)
+            const bool attackPressed = keyPressed(InputHelper::Instance()->getButtonToAction(13));
+            if(attackPressed == true || tryToDt == true)
             {
                 tryToDt = false;
 
@@ -7126,6 +7616,9 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 float punchReach = 3.5f;
                 float nearestMobT = punchReach + 1.0f;
                 float punchPower = 0.7f;
+                if(attackPressed && mWorld->dimension==1 && Zombie::Deflect(mWorld,rayOrigin,rayDir,punchReach)){
+                    handMotion.swing();mWorld->AddExhaustion(EXHAUST_ATTACK);return;
+                }
                 LameMob* punchMob = FindMobAlongRay(mWorld, rayOrigin, rayDir, punchReach, &nearestMobT, &punchPower);
 
                 //we are takin our positiona and view vector
@@ -7150,7 +7643,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
 
                     //check if we touch something
                     float punchDist = -1.0f;
-                    punchRay.hasIntersected(testBox, punchDist);
+                    mWorld->SelectionRayHit(punchRay, testPos2.x, testPos2.y, testPos2.z, punchDist);
 
                     if(mWorld->BlockEditable(testPos2.x,testPos2.y,testPos2.z) && punchDist != -1.0f && i <= nearestMobT)
                     {
@@ -7437,11 +7930,21 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     ApplyMeleeHit(mWorld, mSoundMgr, barPosition, punchMob, punchPower, dt, true);
                     // Java charges exhaustion for a swing that lands (attackTargetEntityWithCurrentItem).
                     mWorld->AddExhaustion(EXHAUST_ATTACK);
-                    animGo = true;
-                    animDest = 0.0f;
-                    changeY = -0.1f;
-                    anim[0] = 1;
+                    handMotion.swing();
                     return;
+                }
+
+                // A swing that hits nothing still swings. EntityPlayerSP.swingItem is called from
+                // clickMouse before the pick result is even looked at, so a punch at thin air -- or at
+                // a block this swing cannot break -- plays the arm arc and only the *effect* is
+                // missing. Without this the third-person body stood perfectly still while attacking
+                // empty space, which read as the animation being broken rather than as a miss.
+                //
+                // Only on a real press: tryToDt re-runs this block to carry on digging a new cell, and
+                // swinging again there could queue an extra stroke on every cell.
+                if(attackPressed == true && startDt == false)
+                {
+                    handMotion.swing();
                 }
             }
 
@@ -7450,12 +7953,28 @@ void StatePlay::HandleEvents(StateManager* sManager)
             {
                 if (startDt == true)
                 {
-                    if(animGo == false)
+                    // The timer belongs to the cell it started on. Looking at another block used to
+                    // keep that timer and paint its crack on whatever the crosshair had moved to,
+                    // then finish the original break there.
+                    int ax, ay, az;
+                    const bool aimed = AimedEditableCell(mWorld, fppCam->m_vPosition, fppCam->m_vView, 5.25f, &ax, &ay, &az);
+                    if(!aimed || ax != (int)testPos1.x || ay != (int)testPos1.y || az != (int)testPos1.z)
+                    {
+                        dT = 0;
+                        dStd = -1;
+                        startDt = false;
+                        chestId = -1;
+                        if(aimed)
+                            tryToDt = true;
+                    }
+                }
+                if (startDt == true)
+                {
+                    if(!handMotion.swinging())
                     {
                         mSoundMgr->PlayDigSound(mWorld->BlockSoundAtPos(Vector3(testPos1.x,testPos1.y,testPos1.z)));
 
-                        animGo = true;
-                        animDest = 0.0f;
+                        handMotion.swing();
                     }
 
                     if(headInWater) // slow removing under water
@@ -7979,9 +8498,14 @@ void StatePlay::HandleEvents(StateManager* sManager)
                         }
 
                         mWorld->mainStatistics.blockDestroyed += 1;
+                        if(oldBlock == WoodBlock::getID() || oldBlock == WhiteWoodBlock::getID() || oldBlock == DarkWoodBlock::getID()) Achievements::Award(Achievements::GettingWood);
                         if(mWorld->mainStatistics.blockDestroyed == 1)
                         {
+                            // Not if they have already opened the inventory: the tip is how to open it.
+                            if(!Achievements::IsUnlocked(Achievements::TakingInventory))
+                        {
                             tutorialTimer = 10.0f;
+                            }
                         }
 
                         if(oldBlock == GlassBlock::getID() || oldBlock == IceBlock::getID()|| oldBlock == GlassPanel::getID())
@@ -8004,7 +8528,30 @@ void StatePlay::HandleEvents(StateManager* sManager)
                             pendingCrackZ = testPos1.z;
                             pendingBreakWasLight = wasLight;
                             pendingBreakChunk = mWorld->getChunkId(testPos1);
-                            pendingBreakStage = 1;
+                            // Remesh this frame so the hole (and neighbour faces) appear with the break,
+                            // not a frame later through the deferred stage-1 path.
+                            {
+                                const int bx = (int)testPos1.x;
+                                const int by = (int)testPos1.y;
+                                const int bz = (int)testPos1.z;
+                                mWorld->WakeBuriedAround(bx, by, bz);
+                                pendingBreakChunk = mWorld->getChunkId(testPos1);
+                                if(pendingBreakChunk != -1)
+                                {
+                                    if(wasLight)
+                                        mWorld->RemoveLigtSourceAtPosition(bx, by, bz, Torch::getID());
+                                    // Opening a hole must flood skylight/blocklight; otherwise a dug
+                                    // tunnel stays pitch black even after its faces appear.
+                                    mWorld->UpdateLightAreaIn(Vector3((float)bx, (float)by, (float)bz));
+                                    mWorld->RebuildFullMeshChunkNow(pendingBreakChunk);
+                                    mWorld->rebuildNearestChunksNow(pendingBreakChunk, Vector3((float)bx, (float)by, (float)bz));
+                                    mWorld->rebuildNearestChunksForLight(pendingBreakChunk, Vector3((float)bx, (float)by, (float)bz));
+                                    // Breaking one stair turns its neighbours back straight. They may be
+                                    // in the next section over, which does not rebuild itself here.
+                                    mWorld->RebuildStairNeighborMeshes(Vector3((float)bx, (float)by, (float)bz));
+                                }
+                            }
+                            pendingBreakStage = 2;
                         }
 
                         if(mWorld->HG > 0.01)
@@ -8112,6 +8659,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     furnaceEn = false;
                     chestId = -1;
                     armorEn = false;
+                    invMouseFree = false;
+                    invOnSlot = true;
 
                     UseChest = 0;
                     UseFurnace = 0;
@@ -8121,145 +8670,20 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 }
 
                 if(keyPressed(InputHelper::Instance()->getButtonToAction(14))) // if you press R
+                    TakeCraftingOutput();
+
+                // The analog stick drives a free cursor over the panel (see
+                // InvUpdateAnalogMouse, the creative catalog's model); a switch
+                // key press hands control back to the grid cursor.
+                if(keyPressed(InputHelper::Instance()->getButtonToAction(8)) ||
+                   keyPressed(InputHelper::Instance()->getButtonToAction(9)) ||
+                   keyPressed(InputHelper::Instance()->getButtonToAction(10)) ||
+                   keyPressed(InputHelper::Instance()->getButtonToAction(11)))
                 {
-                    if(invEn == true) // if 2x craft menu is open
-                    {
-                        if(craftItemId != -1) // if craft cell is not empty
-                        {
-                            if(mWorld->mId == craftItemId) // if item in craft cell = item in your mouse
-                            {
-                                if(craftItemSt == 1) // if item in craft cell is stackble
-                                {
-                                    if(mWorld->mAm+craftItemAm <= 64) //if sum of item in you mouse and items in craft cell is lower or equal than 64
-                                    {
-                                        for(int i = 0; i <= 3; i++) // check items in craft menu
-                                        {
-                                            craftSlotAm[i] -= 1;
-                                            if(craftSlotAm[i] == 0) // delete if 0
-                                            {
-                                                craftSlotId[i] = -1;
-                                                craftSlotAm[i] = -1;
-                                                craftSlotSt[i] = 0;
-                                            }
-                                        }
-
-                                        mWorld->mAm += craftItemAm; // item in mouse ++
-                                        mWorld->mainStatistics.itemsCrafted += craftItemAm;
-
-                                        CraftItem2x2(); // repeat function because in craft menu we can lost items
-                                    }
-                                }
-                            }
-
-                            if(mWorld->mId == -1) //if you haven't mouse item
-                            {
-                                for(int i = 0; i <= 3; i++)
-                                {
-                                    craftSlotAm[i] -= 1;
-                                    if(craftSlotAm[i] == 0)
-                                    {
-                                        craftSlotId[i] = -1;
-                                        craftSlotAm[i] = -1;
-                                        craftSlotSt[i] = 0;
-                                    }
-                                }
-                                mWorld->mId = craftItemId; // mouse item id = id of craft cell item
-                                mWorld->mAm = craftItemAm;
-                                mWorld->mSt = craftItemSt;
-                                mWorld->mainStatistics.itemsCrafted += craftItemAm;
-
-                                CraftItem2x2();
-
-                            }
-                        }
-                    }
-
-
-                    if(furnaceEn == true)
-                    {
-                        if(UseFurnace->furnaceSlotId[2] != -1)
-                        {
-                            if(mWorld->mId == UseFurnace->furnaceSlotId[2])
-                            {
-                                if(UseFurnace->furnaceSlotSt[2] == 1)
-                                {
-                                    if(mWorld->mAm+UseFurnace->furnaceSlotAm[2] <= 64)
-                                    {
-                                        mWorld->mAm += UseFurnace->furnaceSlotAm[2];
-
-                                        UseFurnace->furnaceSlotAm[2] = -1;
-                                        UseFurnace->furnaceSlotId[2] = -1;
-                                        UseFurnace->furnaceSlotSt[2] = 0;
-                                    }
-                                }
-                            }
-
-                            if(mWorld->mId == -1) //if you haven't mouse item
-                            {
-                                mWorld->mId = UseFurnace->furnaceSlotId[2];
-                                mWorld->mAm = UseFurnace->furnaceSlotAm[2];
-                                mWorld->mSt = UseFurnace->furnaceSlotSt[2];
-
-                                UseFurnace->furnaceSlotId[2] = -1;
-                                UseFurnace->furnaceSlotAm[2] = -1;
-                                UseFurnace->furnaceSlotSt[2] = 0;
-                            }
-                        }
-                    }
-
-
-                    if(craft3xEn == true)
-                    {
-                        if(craftItemId3 != -1)
-                        {
-
-                            if(mWorld->mId == craftItemId3)
-                            {
-                                if(craftItemSt3 == 1)
-                                {
-                                    if(mWorld->mAm+craftItemAm3 <= 64)
-                                    {
-                                        for(int i = 0; i <= 8; i++)
-                                        {
-                                            craftSlotAm3[i] -= 1;
-                                            if(craftSlotAm3[i] == 0)
-                                            {
-                                                craftSlotId3[i] = -1;
-                                                craftSlotAm3[i] = -1;
-                                                craftSlotSt3[i] = 0;
-                                            }
-                                        }
-
-                                        mWorld->mAm += craftItemAm3;
-                                        mWorld->mainStatistics.itemsCrafted += craftItemAm3;
-
-                                        CraftItem3x3();
-                                    }
-                                }
-                            }
-
-                            if(mWorld->mId == -1)
-                            {
-                                for(int i = 0; i <= 8; i++)
-                                {
-                                    craftSlotAm3[i] -= 1;
-                                    if(craftSlotAm3[i] == 0)
-                                    {
-                                        craftSlotId3[i] = -1;
-                                        craftSlotAm3[i] = -1;
-                                        craftSlotSt3[i] = 0;
-                                    }
-                                }
-                                mWorld->mId = craftItemId3;
-                                mWorld->mAm = craftItemAm3;
-                                mWorld->mSt = craftItemSt3;
-                                mWorld->mainStatistics.itemsCrafted += craftItemAm3;
-
-                                CraftItem3x3();
-                            }
-                        }
-                    }
+                    invMouseFree = false;
+                    invOnSlot = true;
                 }
+                InvUpdateAnalogMouse();
 
                 //switch right
                 if(keyPressed(InputHelper::Instance()->getButtonToAction(9)))
@@ -8279,19 +8703,33 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     }
                     else
                     {
+                        // The last column is the crafting output: x 2 for the 2x2 grid, 3 for the table
+                        // and 1 for the furnace. See InvCursorOnOutput.
                         if(invEn == 1)
                         {
-                            invXPosition != 1 ? invXPosition ++ : invXPosition = 1;
+                            if(invXPosition < 2)
+                                invXPosition ++;
+                            if(invXPosition == 2)
+                                invYPosition = 0;
                             UpdateInvCursorPos();
                         }
                         if(craft3xEn == 1)
                         {
-                            invXPosition != 2 ? invXPosition ++ : invXPosition = 2;
+                            if(invXPosition < 3)
+                                invXPosition ++;
+                            if(invXPosition == 3)
+                                invYPosition = 1;
                             UpdateInvCursorPos();
                         }
                         if(chestEn == 1) // if it is in chest
                         {
                             invXPosition != 8 ? invXPosition ++ : invXPosition = 8;
+                            UpdateInvCursorPos();
+                        }
+                        if(furnaceEn == 1)
+                        {
+                            invXPosition = 1;
+                            invYPosition = 0;
                             UpdateInvCursorPos();
                         }
                     }
@@ -8304,7 +8742,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     {
                         invXPosition != 0 ? invXPosition -- : invXPosition = 0;
 
-                        UpdateInvCursorPos();
+                            UpdateInvCursorPos();
                     }
                     else
                     {
@@ -8318,6 +8756,10 @@ void StatePlay::HandleEvents(StateManager* sManager)
                             UpdateInvCursorPos();
                         }
                         if(chestEn == 1)
+                        {
+                            UpdateInvCursorPos();
+                        }
+                        if(furnaceEn == 1)
                         {
                             UpdateInvCursorPos();
                         }
@@ -8356,6 +8798,17 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     }
                     else
                     {
+                        // Down from a crafting output lands on the inventory row below it.
+                        if (InvCursorOnOutput())
+                        {
+                            const int below = invEn ? 7 : (craft3xEn ? 6 : 5);
+                            upEn = 0;
+                            invYPosition = 0;
+                            invXPosition = below;
+                            UpdateInvCursorPos();
+                            return;
+                        }
+
                         if (invEn == 1) //if mouse in the down of menu
                         {
                             if (invYPosition == 1)
@@ -8447,6 +8900,14 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                     armorEn = true;
                                     UpdateInvCursorPos();
                                 }
+                                if(invXPosition == 7 && armorEn == false && upEn == false)
+                                {
+                                    // The column under the crafting result goes up onto it.
+                                    invXPosition = 2;
+                                    invYPosition = 0;
+                                    upEn = true;
+                                    UpdateInvCursorPos();
+                                }
                             }
                             if(craft3xEn == 1)
                             {
@@ -8454,6 +8915,13 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 {
                                     invXPosition -= 3;
                                     invYPosition = 2;
+                                    upEn = 1;
+                                    UpdateInvCursorPos();
+                                }
+                                else if(invXPosition == 6)
+                                {
+                                    invXPosition = 3;
+                                    invYPosition = 1;
                                     upEn = 1;
                                     UpdateInvCursorPos();
                                 }
@@ -8469,6 +8937,13 @@ void StatePlay::HandleEvents(StateManager* sManager)
                                 if(invXPosition == 3)
                                 {
                                     invYPosition = 1;
+                                    upEn = 1;
+                                    UpdateInvCursorPos();
+                                }
+                                else if(invXPosition == 5)
+                                {
+                                    invXPosition = 1;
+                                    invYPosition = 0;
                                     upEn = 1;
                                     UpdateInvCursorPos();
                                 }
@@ -8507,8 +8982,33 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 }
 
 
-                if(mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
+                // The cursor can rest on a crafting output. CROSS (or SQUARE) then takes it, exactly as R
+                // does, and the slot-index maths below -- written for input slots -- must not run: with
+                // the cursor on an output it would read some other cell of the grid.
+                const bool onOutput = InvCursorOnOutput();
+                if(onOutput && (mSystemMgr->KeyPressed(PSP_CTRL_CROSS) || mSystemMgr->KeyPressed(PSP_CTRL_SQUARE)))
+                    TakeCraftingOutput();
+
+                if(!onOutput && mSystemMgr->KeyPressed(PSP_CTRL_CROSS))
                 {
+                    // Clicking outside the window in Java drops the carried stack. The free pointer
+                    // can be dragged off every slot box, and there CROSS means drop, not place.
+                    if(invMouseFree && !invOnSlot)
+                    {
+                        if(mWorld->mId != -1)
+                        {
+                            Vector3 dropVelocity = Vector3(0,0,0);
+                            dropVelocity.x = (cosf((fppCam->horAngle/180.0f)*PI))*4.0f;
+                            dropVelocity.y = 2.0f;
+                            dropVelocity.z = (sinf((fppCam->horAngle/180.0f)*PI))*4.0f;
+                            mWorld->DropThisNoAlign(mWorld->mId,mWorld->mAm,mWorld->mSt,Vector3(fppCam->m_vPosition.x,fppCam->m_vPosition.y-0.25f,fppCam->m_vPosition.z),dropVelocity);
+                            mWorld->mId = -1;
+                            mWorld->mAm = -1;
+                            mWorld->mSt = 0;
+                        }
+                        return;
+                    }
+
                     if (upEn == 0)
                     {
                         if(armorEn == false)
@@ -8836,7 +9336,7 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     }
                 }
 
-                if(mSystemMgr->KeyPressed(PSP_CTRL_SQUARE))
+                if(!onOutput && mSystemMgr->KeyPressed(PSP_CTRL_SQUARE))
                 {
                     if (upEn == 0)
                     {
@@ -9465,27 +9965,27 @@ void StatePlay::HandleEvents(StateManager* sManager)
                     selectPos = 0;
 					mSoundMgr->PlayMenuSound2();
                 }
-                if(selectPos == 3)//save
+                if(selectPos == 3 || selectPos == 4)//save, or save and exit
                 {
-                    //mWorld->sunTime = sunTime;
-                    mWorld->SaveCompressedWorld(saveFileName.c_str());
+                    // Hide the pause menu and the HUD, hold the world still, and let a
+                    // few clean frames draw before the snapshot.
+                    sShotMode = (selectPos == 4) ? 2 : 1;
+                    sShotLeft = 0.75f;
+                    sSavedGui = mWorld->mainOptions.guiDrawing;
+                    mWorld->mainOptions.guiDrawing = false;
+                    WorldThumbBeginShot();
                     menuState = 0;
+                    menuOptions = false;
 					mSoundMgr->PlayMenuSound2();
-                }
-                if(selectPos == 4)//save end exit
-                {
-                    mSoundMgr->StopAmbient();
-                    mSoundMgr->StopDiskTrack();
-                    mWorld->SaveCompressedWorld(saveFileName.c_str());
-                    sManager->PopState();
-					mSoundMgr->PlayMenuSound2();
+                    return;
                 }
                 if(selectPos == 5)//exit
                 {
                     mSoundMgr->StopAmbient();
                     mSoundMgr->StopDiskTrack();
-                    sManager->PopState();
 					mSoundMgr->PlayMenuSound2();
+					sManager->PopState();
+					return;
                 }
             }
         }
@@ -9571,17 +10071,25 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 mWorld->gameLocked = true;
                 mWorld->SaveCompressedWorld(saveFileName.c_str());
 
-                std::string fileName = saveFileName;
-                remove(fileName.c_str());
-                fileName = fileName + "c";
-                remove(fileName.c_str());
+                char full[512];
+                MC_ResolvePath(saveFileName.c_str(), full, (int)sizeof(full));
+                remove(full);
+                std::string compressed = std::string(full) + "c";
+                remove(compressed.c_str());
+                std::string shot = std::string(full) + "t";
+                remove(shot.c_str());
 
                 sManager->PopState();
+                return;
             }
             else
             {
                 mWorld->playerGrowth = 1.65f;
 
+                if(mWorld->dimension!=0)mWorld->TravelToDimension(0,true);
+                playerVelocity=Vector3(0,0,0);
+                mWorld->kickedStart=false;mWorld->kickedTimer=0;
+                blazeBurn=0;deathReason="";
                 Vector3 newPosition = mWorld->playerSpawnPointPosition;
                 if(mWorld->BlockSolid(newPosition.x,newPosition.y-1.2f,newPosition.z) || mWorld->BlockSolid(newPosition.x,newPosition.y,newPosition.z))
                 {
@@ -9592,10 +10100,11 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 playerPosition.y = newPosition.y;
                 playerPosition.z = newPosition.z;
 
+                newPlayerPos=oldPlayerPos=mWorld->playerPos=playerPosition;
                 mWorld->UpdatePlayerZoneBB(playerPosition);	//Move player back to original spawn point
                 fppCam->PositionCamera(playerPosition.x,playerPosition.y,playerPosition.z, playerPosition.x,playerPosition.y,playerPosition.z-5.0f, 0.0f,1.0f,0.0f);
                 fppCam->RotateView(0,0,90,0);
-                fppCam->upDownAngle = 0;
+                fppCam->upDownAngle = -.23f;
                 fppCam->horAngle = 270;
                 fppCam->RebuildView();
                 mWorld->HP = 20;
@@ -9620,8 +10129,8 @@ void StatePlay::HandleEvents(StateManager* sManager)
                 int chunkTarget = mWorld->getChunkId(playerPosition-Vector3(0, -1.75, 0));
 
                 //Rebuild the world around
-                mWorld->RebuildFullMeshChunk(chunkTarget);
-                mWorld->rebuildNearestChunks(chunkTarget,playerPosition);
+                mWorld->RebuildFullMeshChunkNow(chunkTarget);
+                mWorld->rebuildNearestChunksNow(chunkTarget,playerPosition);
                 //mWorld->rebuildVisibleChunks();
                // mWorld->rebuildVisibleTransperentChunks();
 
@@ -9649,20 +10158,68 @@ namespace autofly
     // Then stop and hover. A hole that is still there after this is the kind the player reports: the
     // one that does not fill when they stand still. The hole audit (CraftWorld::AuditHoles) fires
     // 2.5 s into the hover and names it.
-    const float kHoverSecs  = 8.0f;
+    const float kHoverSecs  = 2.0f;
     const float kLegSecs    = kFlySecs + kHoverSecs;
-    const float kHeight     = 72.0f;   // a few blocks over typical ground (~60), so the hole is on screen
+    const float kHeight     = 72.0f;   // start height; then terrain-following (below)
+    // Over the highest ground in the next kLookAhead blocks, from the generator's own height so it
+    // works before the columns exist. A fixed 72 flew through every hill and range, and inside rock
+    // the camera saw nothing of what streaming was doing. 12 clears a tree.
+    const float kClearance  = 12.0f;
+    const float kLookAhead  = 32.0f;
+    const float kClimbRate  = 25.0f;   // blocks/s: v5 slopes rise at most ~2 per block
+    const float kSinkRate   = 4.0f;
+    float flyY = -1.0f;
+    // The nether has no ground to fly over: 72 is inside its rock mass, where the camera sees almost
+    // nothing. Just above the lava sea (31) is the open cavern band, the most geometry in view. The
+    // path is placed directly and HP is pinned, so lava and rock cannot stop or kill it (noclip).
+    const float kNetherHeight = 40.0f;
     const float kFlyPitch   = -0.55f;  // look at the ground ahead, not the sky
     const float kHoverPitch = -0.90f;  // look down at the hole when they stop
     float t = 0.0f;
     float logTimer = 0.0f;
 }
 
-static void AutoFlyPlace(float dt, Vector3& pos, Camera* cam)
+static float AutoFlyTargetY(CraftWorld* w, const Vector3& pos, bool east)
+{
+    if(!w || !w->worldGen)
+        return autofly::kHeight;
+    float top = 0.0f;
+    for(float d = -4.0f; d <= autofly::kLookAhead; d += 4.0f)
+    {
+        const int x = (int)(east ? pos.x + d : pos.x);
+        const int z = (int)(east ? pos.z : pos.z - d);
+        const float h = (float)w->worldGen->SurfaceHeightAt(x, z, w->worldType, WORLD_HEIGHT);
+        if(h > top)
+            top = h;
+    }
+    float y = top + autofly::kClearance;
+    if(y < autofly::kHeight)
+        y = autofly::kHeight;
+    if(y > WORLD_HEIGHT + 8.0f)
+        y = WORLD_HEIGHT + 8.0f;
+    return y;
+}
+
+static void AutoFlyPlace(float dt, Vector3& pos, Camera* cam, bool nether, CraftWorld* world)
 {
     autofly::t += dt;
     if(autofly::t < autofly::kSettleSecs)
+    {
+        // Rise and look down during settle so a screenshot of the loaded ring
+        // is possible before the fly legs start (render-distance checks).
+        if(nether)
+            pos.y = autofly::kNetherHeight;
+        else
+        {
+            const float target = AutoFlyTargetY(world, pos, true);
+            if(autofly::flyY < 0.0f)
+                autofly::flyY = target;
+            pos.y = autofly::flyY;
+        }
+        if(cam)
+            cam->upDownAngle = autofly::kHoverPitch;
         return;
+    }
     const float legT = autofly::t - autofly::kSettleSecs;
     const int leg = (int)(legT / autofly::kLegSecs);
     const bool hovering = (legT - leg * autofly::kLegSecs) >= autofly::kFlySecs;
@@ -9673,7 +10230,27 @@ static void AutoFlyPlace(float dt, Vector3& pos, Camera* cam)
         pos.x += step;
     else
         pos.z -= step;
-    pos.y = autofly::kHeight;
+    if(nether)
+        pos.y = autofly::kNetherHeight;
+    else
+    {
+        const float target = AutoFlyTargetY(world, pos, east);
+        if(autofly::flyY < 0.0f)
+            autofly::flyY = target;
+        else if(target > autofly::flyY)
+        {
+            autofly::flyY += autofly::kClimbRate * dt;
+            if(autofly::flyY > target)
+                autofly::flyY = target;
+        }
+        else
+        {
+            autofly::flyY -= autofly::kSinkRate * dt;
+            if(autofly::flyY < target)
+                autofly::flyY = target;
+        }
+        pos.y = autofly::flyY;
+    }
     cam->horAngle = east ? 0.0f : 270.0f;
     cam->upDownAngle = hovering ? autofly::kHoverPitch : autofly::kFlyPitch;
 
@@ -9681,14 +10258,21 @@ static void AutoFlyPlace(float dt, Vector3& pos, Camera* cam)
     if(autofly::logTimer >= 1.0f)
     {
         autofly::logTimer -= 1.0f;
-        Aurora::Utils::Logger::Instance()->LogMessage("fly t=%.1f pos=%.1f,%.1f,%.1f leg=%d %s\n",
-            autofly::t, pos.x, pos.y, pos.z, leg, hovering ? "hover" : "fly");
+        // Telemetry, not LogMessage: see the walk line in AutoWalkProgress.
+        // The pitch is logged next to the position so a capture can be checked against it: if the
+        // frame looks level while this reads -0.55, the pitch is not reaching the renderer.
+        Aurora::Utils::Logger::Instance()->LogTelemetryf("fly t=%.1f pos=%.1f,%.1f,%.1f leg=%d pitch=%.2f %s\n",
+            autofly::t, pos.x, pos.y, pos.z, leg, cam->upDownAngle, hovering ? "hover" : "fly");
     }
 }
 #endif
 
 void StatePlay::Update(StateManager* sManager)
 {
+    // A stamp, not a phase bracket: this function returns early in several places, and an unmatched
+    // PhaseBegin would leave the phase open for the rest of the run.
+    const unsigned int updateStartUs = sceKernelGetSystemTimeLow();
+    (void)updateStartUs;
     canFly = false;
     mSoundMgr->AudioSync();
     mChat.Update(dt);
@@ -9709,7 +10293,7 @@ void StatePlay::Update(StateManager* sManager)
             bool lf = mSystemMgr->KeyHold(PSP_CTRL_LEFT);
             bool rt = mSystemMgr->KeyHold(PSP_CTRL_RIGHT);
             if(ax > 0.05f || ax < -0.05f || ay > 0.05f || ay < -0.05f || up || dn || lf || rt)
-                Aurora::Utils::Logger::Instance()->LogMessage("[inputprobe] ax=%.3f ay=%.3f dpad=%d%d%d%d\n", ax, ay, up, dn, lf, rt);
+                Aurora::Utils::Logger::Instance()->LogTelemetryf("[inputprobe] ax=%.3f ay=%.3f dpad=%d%d%d%d\n", ax, ay, up, dn, lf, rt);
         }
     }
 #endif
@@ -9721,11 +10305,30 @@ void StatePlay::Update(StateManager* sManager)
     // would mean touching every one of their conditions.
     if(debugMenu.IsOpen() == true)
         debugMenu.Update(dt, mSystemMgr, mSoundMgr);
+    if(tradeScreen.IsOpen() == true)
+        tradeScreen.Update(dt, mSystemMgr, mSoundMgr);
 
     ApplyDebugMenuResult();
+    ApplyPendingDebugTeleport();
 
-    if(debugMenu.IsOpen() == true)
+#if MC_TEST_ENV
+    BreedWatch(dt);
+#endif
+
+    if(debugMenu.IsOpen() == true || tradeScreen.IsOpen() == true)
         return;
+
+#if MC_PANO_PROBE
+    if(panoramaProbeStarted == false && panoramaCapture.Active() == false && mWorld != NULL)
+    {
+        panoramaProbeDelay -= dt;
+        if(panoramaProbeDelay <= 0.0f)
+        {
+            panoramaProbeStarted = true;
+            StartPanoramaCapture();
+        }
+    }
+#endif
 
 #if MC_PERF_PROBE
     // Probe build only: keep the benchmark clock PerfProbeSelfTest left in the world flipping, so the
@@ -9787,9 +10390,10 @@ void StatePlay::Update(StateManager* sManager)
     }
 #endif
 
-    // Chat-button double-tap bookkeeping. A press that never became a double tap opens chat here,
-    // one window after it was pressed; the menu checks are repeated because the player has had that
-    // window to open something, and a chat open behind an inventory would strand the keyboard.
+    // Chat-button double-tap bookkeeping. A quick tap opens the chat *bar* (not the keyboard);
+    // holding Up past the window is the drop combo, so the pending open is cancelled -- the
+    // old code kept resetting the timer while Up was held, then opened chat on release after
+    // a drop. X on the bar opens the keyboard; O cancels.
     if(chatTapTimer > 0.0f)
     {
         chatTapTimer -= dt;
@@ -9799,10 +10403,11 @@ void StatePlay::Update(StateManager* sManager)
             if(chatTapPending)
             {
                 chatTapPending = false;
-                if(menuState == 0 && invEn == false && craft3xEn == false && chestEn == false && furnaceEn == false && sleepTime == 0.0f)
-                {
-                    mChat.TryOpen(mSystemMgr, mWorld);
-                }
+                // Still holding Up: that was a hold for drop (or a stuck tap), not a chat tap.
+                if(mSystemMgr->KeyHold(PSP_CTRL_UP))
+                    ;
+                else if(menuState == 0 && invEn == false && craft3xEn == false && chestEn == false && furnaceEn == false && sleepTime == 0.0f && !mChat.IsOpen())
+                    mChat.Open();
             }
         }
     }
@@ -9864,12 +10469,16 @@ void StatePlay::Update(StateManager* sManager)
         int y = (int)pendingCrackY;
         int z = (int)pendingCrackZ;
         mWorld->WakeBuriedAround(x, y, z);
+        pendingBreakChunk = mWorld->getChunkId(Vector3((float)x, (float)y, (float)z));
         if(pendingBreakChunk != -1)
         {
             if(pendingBreakWasLight)
                 mWorld->RemoveLigtSourceAtPosition(x, y, z, Torch::getID());
-            mWorld->RebuildFullMeshChunk(pendingBreakChunk);
-            mWorld->rebuildNearestChunks(pendingBreakChunk, Vector3((float)x, (float)y, (float)z));
+            mWorld->UpdateLightAreaIn(Vector3((float)x, (float)y, (float)z));
+            mWorld->RebuildFullMeshChunkNow(pendingBreakChunk);
+            mWorld->rebuildNearestChunksNow(pendingBreakChunk, Vector3((float)x, (float)y, (float)z));
+            mWorld->rebuildNearestChunksForLight(pendingBreakChunk, Vector3((float)x, (float)y, (float)z));
+            mWorld->RebuildStairNeighborMeshes(Vector3((float)x, (float)y, (float)z));
         }
         pendingBreakStage = 2;
     }
@@ -9943,7 +10552,7 @@ void StatePlay::Update(StateManager* sManager)
                             mWorld->GetBlock((*it)->furnaceX, (*it)->furnaceY, (*it)->furnaceZ) = FurnaceOn::getID();
                             mWorld->UpdateLightAreaIn(testPos5);
 
-                            mWorld->RebuildFullMeshChunk(chunkTarget2);
+                            mWorld->RebuildFullMeshChunkNow(chunkTarget2);
                             mWorld->rebuildNearestChunksForLight(chunkTarget2,testPos5);
 
                             fppCam->needUpdate = true;
@@ -9974,7 +10583,7 @@ void StatePlay::Update(StateManager* sManager)
 
                             mWorld->UpdateLightAreaIn(testPos5);
 
-                            mWorld->RebuildFullMeshChunk(chunkTarget2);
+                            mWorld->RebuildFullMeshChunkNow(chunkTarget2);
                             mWorld->rebuildNearestChunksForLight(chunkTarget2,testPos5);
 
                             fppCam->needUpdate = true;
@@ -9996,91 +10605,6 @@ void StatePlay::Update(StateManager* sManager)
                 }
             }
             furnaceTimes -= 0.5f;
-        }
-
-        if(mWorld->mMonsterSpawners.size() > 0)
-        {
-            BoundingBox playerBox = BoundingBox(Vector3(playerPosition.x - 0.15f,playerPosition.y - 1.60f,playerPosition.z - 0.15f),Vector3(playerPosition.x + 0.15f,playerPosition.y + 0.2f,playerPosition.z + 0.15f));
-
-            vector<MonsterSpawnerEntity*>::iterator it;
-            for(it = mWorld->mMonsterSpawners.begin(); it != mWorld->mMonsterSpawners.end(); ++it)
-            {
-                if(playerBox.intersect((*it)->actArea))
-                {
-                    (*it)->Update(dt);
-
-                    if((*it)->particleDelay1 <= 0)
-                    {
-                         (*it)->particleDelay1 = 0.5f+(rand() % 500)/1000.0f;
-
-                         for(int i = 0; i < 4; i++)
-                         {
-                            float particle_x = (*it)->GetX()+(rand()%(11)/10.0f);
-                            float particle_y = (*it)->GetY()+(rand()%(11)/10.0f);
-                            float particle_z = (*it)->GetZ()+(rand()%(11)/10.0f);
-
-                            Particle::Spawn(mWorld, "black smoke",Vector3(particle_x,particle_y,particle_z));
-                            Particle::Spawn(mWorld, "flame",Vector3(particle_x,particle_y,particle_z));
-                         }
-                    }
-                    if((*it)->particleDelay2 <= 0)
-                    {
-                         (*it)->particleDelay2 = 0.5f+(rand() % 500)/1000.0f;
-
-                         for(int i = 0; i < 6; i++)
-                         {
-                            float particle_x = (*it)->GetX()+(rand()%(11)/10.0f);
-                            float particle_y = (*it)->GetY()+(rand()%(11)/10.0f);
-                            float particle_z = (*it)->GetZ()+(rand()%(11)/10.0f);
-
-                            Particle::Spawn(mWorld, "black smoke",Vector3(particle_x,particle_y,particle_z));
-                            Particle::Spawn(mWorld, "flame",Vector3(particle_x,particle_y,particle_z));
-                         }
-                    }
-
-                    if((*it)->ItIsTimeToSpawn() && mWorld->BlockFinalLight((*it)->GetX(),(*it)->GetY()+1,(*it)->GetZ()) < 0.6f && mWorld->mainOptions.difficult != 0)
-                    {
-                        (*it)->forceSpawn = false;
-                        int nearbyEntityAmount = 0;
-
-                        if((*it)->MobToSpawn() == "zombie")
-                        {
-                            if(mWorld->mZombies.empty() == false)
-                            {
-                                for(int i = 0; i < mWorld->mZombies.size(); i++)
-                                {
-                                    if(nearbyEntityAmount == 4)
-                                    {
-                                        break;
-                                    }
-                                    Zombie* TestMob = mWorld->mZombies[i];
-                                    if(TestMob->bBox.intersect((*it)->actArea))
-                                    {
-                                        nearbyEntityAmount ++;
-                                    }
-                                }
-                            }
-
-                            if(nearbyEntityAmount < 4)
-                            {
-                                int count0 = (*it)->MobCountToSpawn();
-                                for(int i = 0; i < count0; i++)
-                                {
-                                    float spawn_x = (*it)->GetX()-2+(rand()%2)*4;
-                                    float spawn_z = (*it)->GetZ()-2+(rand()%2)*4;
-                                    spawn_x += 0.5f;
-                                    spawn_z += 0.5f;
-
-                                    float spawn_y = mWorld->groundHeight(spawn_x+0.5f,(*it)->GetY()+1,spawn_z+0.5f)+1.2f;
-
-                                    if(mWorld->CanSpawnHostile())
-                                        mWorld->SpawnZombie((*it)->GetX()-1+rand()%3,(*it)->GetY()+1,(*it)->GetZ()-1+rand()%3);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if(sleepTime > 0.0f)
@@ -10173,42 +10697,24 @@ void StatePlay::Update(StateManager* sManager)
             }
         }
 
-        animSpeed = dt*2.86*PI;
-        if(animGo == true)
-        {
-            if(animDest < PI)
-            {
-                animDest += animSpeed;
-            }
-            if(animDest >= PI)
-            {
-                animGo = false;
-                animDest = 0;
-            }
-        }
+        handMotion.update(dt, mWorld->invId[27+barPosition]);
 
         if(playerVelocity.y != 0.0f)
         {
             fppCam->needUpdate = true;
         }
 
-        if(fppCam->needUpdate)
+        // Always refresh the aimed-at block every frame (even when strafing without rotating).
         {
             showCube = false;
+            aimDistance = -1.0f;
 
             //show pick cube
             Vector3 rayDir = fppCam->m_vView - fppCam->m_vPosition;
             rayDir.normalize();
 
-            //we take position and view vector
-            Vector3 testPos ;
+            Vector3 testPos;
 
-            // collider
-            block_t aimBlock = mWorld->GetBlock(testPos.x,testPos.y,testPos.z);
-            BoundingBox collider = mWorld->GetBlockSelectionBox(testPos.x,testPos.y,testPos.z,aimBlock);
-            BoundingBox testBox = BoundingBox(testPos.x+collider.min.x, testPos.y+collider.min.y, testPos.z+collider.min.z, testPos.x+collider.max.x, testPos.y+collider.max.y, testPos.z+collider.max.z);
-
-            //moving slowly to the target
             // The aim itself. This loop is the only place the pick is decided -- cubePos feeds the
             // outline drawn here *and* the placement site at the top of this file -- so it is exact in
             // both halves: the loop visits every cell the look crosses, one step per cell wall
@@ -10223,13 +10729,9 @@ void StatePlay::Update(StateManager* sManager)
             {
                 testPos = fppCam->m_vPosition + (rayDir * i);
 
-                aimBlock = mWorld->GetBlock(testPos.x,testPos.y,testPos.z);
-                collider = mWorld->GetBlockSelectionBox(testPos.x,testPos.y,testPos.z,aimBlock);
-                testBox = BoundingBox(floorf(testPos.x)+0.5f+collider.min.x, floorf(testPos.y)+0.5f+collider.min.y, floorf(testPos.z)+0.5f+collider.min.z, floorf(testPos.x)+0.5f+collider.max.x, floorf(testPos.y)+0.5f+collider.max.y, floorf(testPos.z)+0.5f+collider.max.z);
-
                 //check if we touching something
                 float aimDist = -1.0f;
-                aimRay.hasIntersected(testBox, aimDist);
+                mWorld->SelectionRayHit(aimRay, testPos.x, testPos.y, testPos.z, aimDist);
 
                 if(mWorld->BlockEditable(testPos.x,testPos.y,testPos.z) && aimDist != -1.0f)
                 {
@@ -10239,6 +10741,7 @@ void StatePlay::Update(StateManager* sManager)
                     cubePos.z = (int)testPos.z + 0.5f;
 
                     showCube = true;
+                    aimDistance = aimDist;
                     break;
                 }
             }
@@ -10319,6 +10822,12 @@ void StatePlay::Update(StateManager* sManager)
                     tickHealth -= 5.0f;
                 }
 
+                if(footInWater || headInWater || mWorld->dimension!=1 || mWorld->HP<=0 || !mWorld->mainOptions.difficult)blazeBurn=0;
+                if(blazeBurn>0){
+                    int prior=(int)ceilf(blazeBurn);
+                    blazeBurn=fmaxf(0,blazeBurn-dt);
+                    if((int)ceilf(blazeBurn)<prior)HurtPlayer(1);
+                }
                 tickLavaDamage += dt;
                 if(tickLavaDamage >= 0.5f)
                 {
@@ -10484,7 +10993,21 @@ void StatePlay::Update(StateManager* sManager)
                 if(!canFly)
                 {
                 //check if we will stand on ground
-                Vector3 futureFootPosition = Vector3(footPosition.x,footPosition.y+playerVelocity.y*dt,footPosition.z);
+                // A long frame + fast fall used to test only the destination, so the
+                // feet skipped the floor and snapped to the dirt under the grass.
+                float fallDy = playerVelocity.y * dt;
+                if(fallDy < -0.9f)
+                {
+                    for(float s = -0.9f; s > fallDy; s -= 0.9f)
+                    {
+                        if(mWorld->SolidAtPointForPlayer(Vector3(footPosition.x, footPosition.y + s, footPosition.z)))
+                        {
+                            fallDy = s;
+                            break;
+                        }
+                    }
+                }
+                Vector3 futureFootPosition = Vector3(footPosition.x,footPosition.y+fallDy,footPosition.z);
                 if(mWorld->SolidAtPointForPlayer(futureFootPosition))
                 {
                     walkingOnGround = true;
@@ -10539,12 +11062,12 @@ void StatePlay::Update(StateManager* sManager)
                                     }
                                     if(!mWorld->ChunksEqual(Vector3(futureFootPosition.x, futureFootPosition.y-0.25f, futureFootPosition.z), Vector3(futureFootPosition.x, futureFootPosition.y+0.25f, futureFootPosition.z)))
                                     {
-                                        mWorld->RebuildFullMeshChunk(mWorld->getChunkId(Vector3(futureFootPosition.x, futureFootPosition.y-0.25f, futureFootPosition.z)));
-                                        mWorld->RebuildFullMeshChunk(mWorld->getChunkId(Vector3(futureFootPosition.x, futureFootPosition.y+0.25f, futureFootPosition.z)));
+                                        mWorld->RebuildFullMeshChunkNow(mWorld->getChunkId(Vector3(futureFootPosition.x, futureFootPosition.y-0.25f, futureFootPosition.z)));
+                                        mWorld->RebuildFullMeshChunkNow(mWorld->getChunkId(Vector3(futureFootPosition.x, futureFootPosition.y+0.25f, futureFootPosition.z)));
                                     }
                                     else
                                     {
-                                        mWorld->RebuildFullMeshChunk(mWorld->getChunkId(Vector3(futureFootPosition.x, futureFootPosition.y-0.25f, futureFootPosition.z)));
+                                        mWorld->RebuildFullMeshChunkNow(mWorld->getChunkId(Vector3(futureFootPosition.x, futureFootPosition.y-0.25f, futureFootPosition.z)));
                                     }
                                 }
                             }
@@ -10620,12 +11143,27 @@ void StatePlay::Update(StateManager* sManager)
                     walkingOnGround = false;
                 }
 
-                // If the player has their head stuck in a block, push them down.
-                Vector3 futureHeadPosition = Vector3(headPosition.x,headPosition.y+playerVelocity.y*dt,headPosition.z);
+                // Ceiling while jumping: push down. Buried after a fall: climb out.
+                Vector3 nowHead = playerPosition + Vector3(0.0f, 0.2f, 0.0f);
+                Vector3 futureHeadPosition = Vector3(nowHead.x,nowHead.y+playerVelocity.y*dt,nowHead.z);
                 if(mWorld->SolidAtPointForPlayerHead(futureHeadPosition))
                 {
+                    if(walkingOnGround)
+                    {
+                        for(int n = 0; n < 8; n++)
+                        {
+                            Vector3 head = playerPosition + Vector3(0.0f, 0.2f, 0.0f);
+                            Vector3 knees = playerPosition + Vector3(0.0f, -mWorld->playerGrowth + 0.65f, 0.0f);
+                            if(!mWorld->SolidAtPointForPlayerHead(head) && !mWorld->SolidAtPointForPlayer(knees))
+                                break;
+                            playerPosition.y += 1.0f;
+                        }
+                    }
+                    else
+                {
                     int blockIn = (int)(futureHeadPosition.y);
-                    playerPosition.y = (float)(blockIn-0.2f); //0.15
+                        playerPosition.y = (float)(blockIn-0.2f);
+                    }
                     playerVelocity.y = 0.0f;
                 }
                 }
@@ -10638,10 +11176,11 @@ void StatePlay::Update(StateManager* sManager)
 
             if(mWorld->kickedStart)
             {
-                if(mWorld->kickedBy == 1) // if you damaged by zombie
+                if(mWorld->kickedBy == 1 || (mWorld->kickedBy>=3 && mWorld->kickedBy<=7))
                 {
                     walkingOnGround = false;
                     playerVelocity.y = 0.9f * JUMPVELOCITY;
+                    if(mWorld->kickedBy==3)blazeBurn=5;
                     mWorld->kickedTimer = 0.5f;
                     fppCam->needUpdate = true;
 
@@ -10795,7 +11334,7 @@ void StatePlay::Update(StateManager* sManager)
 
             // Portal travel runs before the camera is placed: a swap moves the player, and the camera
             // has to follow it in the same frame rather than lag a frame behind.
-            mWorld->UpdatePortalTravel(dt);
+        mWorld->UpdatePortalTravel(dt);
             if(mWorld->travelledThisFrame)
             {
                 playerPosition = newPlayerPos = oldPlayerPos = mWorld->playerPos;
@@ -10803,7 +11342,7 @@ void StatePlay::Update(StateManager* sManager)
             }
 
 #if MC_AUTO_FLY
-            AutoFlyPlace(dt, playerPosition, fppCam);
+            AutoFlyPlace(dt, playerPosition, fppCam, mWorld->dimension == 1, mWorld);
             mWorld->HP = 20;
             // The menu's default (StateMenu); a probe never passes through it and the world's own
             // default of 1 leaves the ground outside the mesh zone at flying height.
@@ -10811,9 +11350,8 @@ void StatePlay::Update(StateManager* sManager)
 #endif
             //update camera
             fppCam->m_vPosition = playerPosition;
-            // The portal's wobble. Applied here rather than inside the camera update because
-            // RebuildView rebuilds the up vector from scratch every frame and would drop the roll.
-            fppCam->rollAngle = mWorld->GetPortalWobbleAngle();
+            fppCam->portalPhase = mWorld->portalWobble;
+            fppCam->portalStrength = mWorld->portalFade * mWorld->portalFade;
             fppCam->RebuildView();
             fppCam->m_vVelocity = Vector3(0,0,0);
             fppCam->needUpdate = true;
@@ -10823,7 +11361,10 @@ void StatePlay::Update(StateManager* sManager)
         }
 
         mWorld->UpdatePlayerZoneBB(playerPosition);
+        MC_PERF_PHASE_ADD(kPhUpdPre, (unsigned int)((int)sceKernelGetSystemTimeLow() - (int)updateStartUs));
+        MC_PERF_PHASE_BEGIN(kPhUpdProcess);
         mWorld->UpdateWorldProcesses(dt > 0.1f ? 0.1f : dt);
+        MC_PERF_PHASE_END(kPhUpdProcess);
 
         //walking sound & walking animation
         if(isWalking && walkingOnGround && !canFly && (!footInWater || !footInLava))
@@ -10922,7 +11463,14 @@ void StatePlay::Update(StateManager* sManager)
                 bobCycle += step * 0.6f * PI * cycleScale;
             }
 
-            float camBob = bobCamera * 10.0f;
+            // First person only. The bob is authored at the eye, which in third person is one boom
+            // length in front of the camera: the same world-space dip then reads as the player
+            // hopping against the ground rather than as scenery sway, and it fights the swing the
+            // third-person model is already playing. Vanilla's third person does not bob either, so
+            // the offset is driven to zero as soon as the view leaves first person -- through
+            // ApplyWalkBob rather than by skipping it, so a bob left over from the frame of the
+            // switch is cleared instead of frozen.
+            float camBob = (thirdPersonView == 0) ? (bobCamera * 10.0f) : 0.0f;
             fppCam->ApplyWalkBob(camBob, bobCycle);
         }
 
@@ -10942,22 +11490,46 @@ void StatePlay::Update(StateManager* sManager)
 
 
 void StatePlay::Draw(StateManager* sManager)
-{    // Sprint FOV. Java's EntityRenderer widens the FOV by 15% while sprinting, and eases it there
+{
+    if(panoramaCapture.Active() && fppCam != NULL)
+    {
+        panoramaCapture.ApplyCamera(fppCam);
+        panoramaCapture.TickBeforeDraw();
+    }
+
+    if(mWorld != NULL)
+    {
+        const bool sheets = (invEn || craft3xEn || chestEn || furnaceEn || tradeScreen.IsOpen());
+        TextureHelper::Instance()->SyncGameplaySheets(sheets);
+        TextureHelper::Instance()->SyncPumpkinMask(mWorld->armorId[0] == Pumpkin3::getID());
+    }
+
+    // Sprint FOV. Java's EntityRenderer widens the FOV by 15% while sprinting, and eases it there
     // rather than snapping, so the zoom reads as acceleration. Rebuilt before StartFrame because
     // SetupCameraMatrices loads the projection, and only touched when it actually changes: SetPerspective
     // rebuilds the projection matrix, which is not free.
     if(mWorld != NULL && mRender != NULL)
+    {
+        float wantFov;
+        if(panoramaCapture.Active())
+        {
+            // 90° vertical FOV so a center square crop is a true cubemap face.
+            wantFov = 90.0f;
+            sprintFovBoost = 0.0f;
+        }
+        else
     {
         float targetBoost = sprinting ? ((float)mWorld->mainOptions.fov * SPRINT_FOV_MULT) : 0.0f;
         float lerp = (dt > 0.0f) ? (12.0f * dt) : 1.0f;
         if(lerp > 1.0f)
             lerp = 1.0f;
         sprintFovBoost += (targetBoost - sprintFovBoost) * lerp;
-        float wantFov = (float)mWorld->mainOptions.fov + sprintFovBoost;
+            wantFov = (float)mWorld->mainOptions.fov + sprintFovBoost;
         if(wantFov < 40.0f)
             wantFov = 40.0f;
         if(wantFov > 120.0f)
             wantFov = 120.0f;
+        }
         if(fabsf(mRender->fovv - wantFov) > 0.01f)
         {
             mRender->fovv = wantFov;
@@ -10984,6 +11556,8 @@ void StatePlay::Draw(StateManager* sManager)
         // pivot and the crosshair keeps aiming where the player is looking.
         Vector3 wantBoom = Vector3(0.0f,0.0f,0.0f);
         bool wantMirror = false;
+        if(panoramaCapture.Active())
+            thirdPersonView = 0;
         if(thirdPersonView > 0)
         {
             float boomSide = (thirdPersonView == 2) ? 1.0f : -1.0f;
@@ -11089,6 +11663,9 @@ void StatePlay::Draw(StateManager* sManager)
     {
         nullFactor = 1.0f;
     }
+    // 1 in the open. Below y=48 used to scale the sky by (y/48)^2, which left a
+    // superflat world (ground at y=4) with a black sky and a full-bright sun.
+    const float skyOpen = mWorld->SkyOpenness(playerPosition.x, playerPosition.y, playerPosition.z);
 
     if(nether)
     {
@@ -11096,7 +11673,7 @@ void StatePlay::Draw(StateManager* sManager)
     }
     else if(playerPosition.y <= 48)
     {
-        Vector3 color = ((mWorld->startSkyColor*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*(playerPosition.y/48.0f)*(playerPosition.y/48.0f);
+        Vector3 color = ((mWorld->startSkyColor*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*skyOpen;
         mRender->StartFrame(color.x,color.y,color.z);
     }
     else
@@ -11120,7 +11697,7 @@ void StatePlay::Draw(StateManager* sManager)
     {
         if(playerPosition.y <= 48)
         {
-            Vector3 color = ((mWorld->startSkyColor*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*(playerPosition.y/48.0f)*(playerPosition.y/48.0f);
+            Vector3 color = ((mWorld->startSkyColor*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*skyOpen;
             sceGuFog(mWorld->mainOptions.horizontalViewDistance * 8, mWorld->mainOptions.horizontalViewDistance * 16 + 168.0f, GU_COLOR(color.x,color.y,color.z,1.0));
         }
         else
@@ -11138,7 +11715,7 @@ void StatePlay::Draw(StateManager* sManager)
 
             if(playerPosition.y <= 45)
             {
-                skyBox->Render(mWorld->endSkyColor*mWorld->brightFactor*(playerPosition.y/45.0f),playerPosition,fppCam->horAngle/180.0f*PI);
+                skyBox->Render(mWorld->endSkyColor*mWorld->brightFactor*skyOpen,playerPosition,fppCam->horAngle/180.0f*PI);
             }
             else
             {
@@ -11226,7 +11803,7 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(playerPosition.y <= 48)
                     {
-                        Vector3 color = (( mWorld->startSkyColor*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*(playerPosition.y/48.0f)*(playerPosition.y/48.0f);
+                        Vector3 color = (( mWorld->startSkyColor*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*skyOpen;
                         sceGuFog(mWorld->mainOptions.horizontalViewDistance * 8 + 48.0f, mWorld->mainOptions.horizontalViewDistance * 16 + 122.0f, GU_COLOR(color.x,color.y,color.z,1.0));
                     }
                     else
@@ -11244,49 +11821,17 @@ void StatePlay::Draw(StateManager* sManager)
 
             if(playerPosition.y <= 48)
             {
-                MatrixColor(GU_COLOR(mWorld->brightFactor*(playerPosition.y/48.0f),mWorld->brightFactor*(playerPosition.y/48.0f),mWorld->brightFactor*(playerPosition.y/48.0f),1-mWorld->rainyColorAlpha));
+                MatrixColor(GU_COLOR(mWorld->brightFactor*skyOpen,mWorld->brightFactor*skyOpen,mWorld->brightFactor*skyOpen,1-mWorld->rainyColorAlpha));
             }
             else
             {
                 MatrixColor(GU_COLOR(mWorld->brightFactor,mWorld->brightFactor,mWorld->brightFactor,1-mWorld->rainyColorAlpha));
             }
 
-            MatrixTranslation(Vector3(-114,140,-114));
-
             TextureManager::Instance()->SetTextureModeulate(cloudsTex);
 
             sceGuTexWrap(GU_REPEAT,GU_REPEAT);
-            sceGuTexOffset(cloudsOffset,0.0f); // fake movement
-            mWorld->drawClouds();
-            sceGuTexWrap(GU_CLAMP,GU_CLAMP);
-
-            MatrixPop();
-            MatrixColor(0xFFFFFFFF);
-
-            if(mWorld->mainOptions.fogRendering == 1)
-            {
-                sceGuDisable(GU_FOG);
-            }
-			/// Layer 2
-
-            MatrixPush();
-
-            if(playerPosition.y <= 48)
-            {
-                MatrixColor(GU_COLOR(mWorld->brightFactor*(playerPosition.y/28.0f),mWorld->brightFactor*(playerPosition.y/28.0f),mWorld->brightFactor*(playerPosition.y/28.0f),1-mWorld->rainyColorAlpha));
-            }
-            else
-            {
-                MatrixColor(GU_COLOR(mWorld->brightFactor,mWorld->brightFactor,mWorld->brightFactor,1-mWorld->rainyColorAlpha));
-            }
-
-            MatrixTranslation(Vector3(-114,141,-114));
-
-            TextureManager::Instance()->SetTextureModeulate(cloudsTex);
-
-            sceGuTexWrap(GU_REPEAT,GU_REPEAT);
-            sceGuTexOffset(cloudsOffset,0.0f); // fake movement
-            mWorld->drawClouds();
+            mWorld->drawClouds(playerPosition.x, playerPosition.z, cloudsOffset);
             sceGuTexWrap(GU_CLAMP,GU_CLAMP);
 
             MatrixPop();
@@ -11307,28 +11852,22 @@ void StatePlay::Draw(StateManager* sManager)
         }
         else
         {
-            float fog_start = 20.0f;
-            float fog_end = mWorld->EffectiveViewDistance() * 4 + 40.00f;
+            float fog_start = mWorld->WorldFogStart();
+            float fog_end = mWorld->WorldFogEnd();
             if(fog_start < 0.0f)
             {
                 fog_start = 0.0f;
             }
             if(nether)
             {
-                // Pulled in closer than the overworld's: the nether should feel enclosed, and the fog
-                // is what stops the far wall of a cavern reading as flat untextured rock. The 0.6 also
-                // keeps the fog inside the mesh zone now that the nether's effective view is one chunk
-                // shorter -- see CraftWorld::EffectiveViewDistance -- so the shorter view cannot show
-                // an edge of unmeshed terrain past the fog.
-                float nether_end = fog_end * 0.6f;
-                float mesh_edge = (float)(mWorld->EffectiveViewDistance() * CHUNK_SIZE);
-                if(nether_end > mesh_edge)
-                    nether_end = mesh_edge;
-                sceGuFog(fog_start, nether_end, GU_COLOR(netherSky.x,netherSky.y,netherSky.z,1.0));
+                // RD2 already becomes one visible ring. Scaling just the far
+                // distance used to invert the range (12 .. 10.8) at RD2.
+                const float end=(float)(mWorld->EffectiveViewDistance()*CHUNK_SIZE);
+                sceGuFog(end*0.38f,end,GU_COLOR(netherSky.x,netherSky.y,netherSky.z,1.0));
             }
             else if(playerPosition.y <= 48)
             {
-                Vector3 color = ((Vector3(0.8f-(mWorld->rainyColorAlpha/10.0f)*3,0.8f-(mWorld->rainyColorAlpha/10.0f)*3,0.8f-(mWorld->rainyColorAlpha/10.0f)*3)*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*(playerPosition.y/48.0f)*(playerPosition.y/48.0f);
+                Vector3 color = ((Vector3(0.8f-(mWorld->rainyColorAlpha/10.0f)*3,0.8f-(mWorld->rainyColorAlpha/10.0f)*3,0.8f-(mWorld->rainyColorAlpha/10.0f)*3)*mWorld->brightFactor)*nullFactor+(mWorld->dawnSunsetSkyColor*mWorld->dawnSunsetFactor*angleFactor))*skyOpen;
                 sceGuFog(fog_start, fog_end, GU_COLOR(color.x,color.y,color.z,1.0));
             }
             else
@@ -11345,6 +11884,7 @@ void StatePlay::Draw(StateManager* sManager)
     DrawSetBlend(true);
     DrawSetDepthMask(false);
 
+    mWorld->UpdateChestLid(chestEn ? UseChest : NULL,dt);
     /// DRAW WORLD
     {
         sceGuEnable(GU_TEXTURE_2D);
@@ -11359,8 +11899,10 @@ void StatePlay::Draw(StateManager* sManager)
 
         sceGumPushMatrix();
         MC_PERF_PHASE_BEGIN(kPhDrawWorld);
-        mWorld->drawWorld(fppCam->mFrustum,needUpdate);
+        mWorld->drawWorld(fppCam->mFrustum, needUpdate,
+            fppCam->m_vPosition + fppCam->m_vOffset + fppCam->m_vBoom);
         MC_PERF_PHASE_END(kPhDrawWorld);
+        mWorld->DrawChestLid();
         sceGumPopMatrix();
         sceGuDisable(GU_TEXTURE_2D);
     }
@@ -11483,6 +12025,11 @@ void StatePlay::Draw(StateManager* sManager)
         }
     }
 
+    if(WorldRunning())
+        mWorld->UpdateFallingBlocks(dt);
+    mWorld->RenderFallingBlocks();
+    mWorld->RenderPistonStrokes();
+
     /// THIRD-PERSON PLAYER MODEL
     // Drawn where the mobs are drawn, so it sits in the world pass with the same lighting and its own
     // depth. Only in third person: in first person the player is the camera and the hand/model pass
@@ -11509,11 +12056,7 @@ void StatePlay::Draw(StateManager* sManager)
 
         float playerLight = mWorld->BlockFinalLight((int)floorf(feet.x),(int)floorf(feet.y + 1.0f),(int)floorf(feet.z));
 
-        // Punch and place. animDest runs 0..PI over a swing, so sin() of it is the 0..1..0 arc, which
-        // is Java's swingProgress*PI exactly -- the same curve the first-person hand uses. 1.3 rad at
-        // the peak puts the arm a little past horizontal, less than the first-person hand's 1.5
-        // because this arm cannot also turn across the body without a second axis.
-        float hitSwing = sinf(animDest) * 1.3f;
+        const float hitSwing = handMotion.stroke() * 1.3f;
 
         TextureManager::Instance()->SetTextureModeulate(invPlayerTex);
         invPlayer->RenderInWorld(mWorld, feet, faceAngle, walkSwing, -walkSwing, playerLight,
@@ -11525,6 +12068,7 @@ void StatePlay::Draw(StateManager* sManager)
                                  bowCharging == true ? BowDrawStage(bowCharge) : -1);
     }
 
+    mWorld->DrawSpawnerMobs(fppCam->mFrustum,WorldRunning()?dt:0);
     /// ZOMBIE
     if(mWorld->mZombies.empty() == false)
     {
@@ -11540,13 +12084,13 @@ void StatePlay::Draw(StateManager* sManager)
                 }
                 TestZombie->Render(fppCam->mFrustum, dt);
 
-                if(TestZombie->playHurtSound)
+                if(!TestZombie->netherType && TestZombie->playHurtSound)
                 {
                     mSoundMgr->PlayZombieHurtSound(TestZombie->FastDistanceToPlayer());
                     TestZombie->playHurtSound = false;
                 }
 
-                if(TestZombie->playSaySound)
+                if(!TestZombie->netherType && TestZombie->playSaySound)
                 {
                     mSoundMgr->PlayZombieSaySound(TestZombie->FastDistanceToPlayer());
                     TestZombie->playSaySound = false;
@@ -11554,7 +12098,7 @@ void StatePlay::Draw(StateManager* sManager)
 
                 if(TestZombie->killed == true)
                 {
-                    if(TestZombie->playDieSound)
+                    if(!TestZombie->netherType && TestZombie->playDieSound)
                     {
                         mSoundMgr->PlayZombieDieSound(TestZombie->FastDistanceToPlayer());
                         TestZombie->playDieSound = false;
@@ -11563,26 +12107,29 @@ void StatePlay::Draw(StateManager* sManager)
 
                 if(TestZombie->toDestroy == true || (TestZombie->killed == true && TestZombie->deathTimer <= 0.0f))
                 {
-                    if(TestZombie->killed == true)
+                    if(TestZombie->killed && TestZombie->netherType) TestZombie->DropNetherLoot();
+                    else if(TestZombie->killed == true)
                     {
-                        if(TestZombie->lastKickType != 2) // kicked by player or other death
-                        {
+                        // Vanilla EntityZombie.dropFewItems, for every cause of death. This used to
+                        // branch on lastKickType, and the exploded branch dropped two or three BONES
+                        // -- a skeleton's table, not a zombie's -- so an exploded zombie gave bones and
+                        // no flesh at all. Loot does not depend on what killed it.
                             int rfAmount = rand() % 3;
                             if(rfAmount != 0)
                             {
                                 mWorld->DropThis(RottenFlesh::getID(),rfAmount,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
                             }
 
-                            // rare drop
-                            if(rand() % 100 <= 2)
+                        // rare drop: 2.5% iron, 2.5% potato, 2.5% carrot
+                        if(rand() % 100 < 2)
                             {
                                 mWorld->DropThis(IronBar::getID(),1,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
                             }
-                            if(rand() % 100 <= 3)
+                        if(rand() % 100 < 3)
                             {
                                 mWorld->DropThis(Potato::getID(),1,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
                             }
-                            if(rand() % 100 <= 3)
+                        if(rand() % 100 < 3)
                             {
                                 mWorld->DropThis(Carrot::getID(),1,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
                             }
@@ -11603,16 +12150,6 @@ void StatePlay::Draw(StateManager* sManager)
                             if(TestZombie->bootsId != -1 && rand() % 4 <= 2)
                             {
                                 mWorld->DropThis(TestZombie->bootsId,30+rand()%20,false,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
-                            }
-                        }
-                        else // killed by explosion
-                        {
-                            mWorld->DropThis(Bone::getID(),1,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
-                            mWorld->DropThis(Bone::getID(),1,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
-                            if(rand()%3 == 0)
-                            {
-                                mWorld->DropThis(Bone::getID(),1,true,Vector3(TestZombie->position.x,TestZombie->position.y+0.3f,TestZombie->position.z));
-                            }
                         }
                     }
 
@@ -11659,8 +12196,9 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(TestCow->killed == true && TestCow->IsBaby() == false)
                     {
-                        mWorld->DropThis(RawBeef::getID(),1+rand()%2,true,Vector3(TestCow->position.x,TestCow->position.y+0.3f,TestCow->position.z));
-                        mWorld->DropThis(Leather::getID(),1+rand()%2,true,Vector3(TestCow->position.x,TestCow->position.y+0.3f,TestCow->position.z));
+                        // Vanilla EntityCow: 1-3 beef (steak if it died burning), 0-2 leather.
+                        mWorld->DropThis((TestCow->burning == true) ? Steak::getID() : RawBeef::getID(),1+rand()%3,true,Vector3(TestCow->position.x,TestCow->position.y+0.3f,TestCow->position.z));
+                        mWorld->DropThis(Leather::getID(),rand()%3,true,Vector3(TestCow->position.x,TestCow->position.y+0.3f,TestCow->position.z));
                     }
 
                     for(int k = 0; k <= 7; k++)
@@ -11706,10 +12244,13 @@ void StatePlay::Draw(StateManager* sManager)
 
                 if(TestSheep->toDestroy == true || (TestSheep->killed == true && TestSheep->deathTimer < 0.0f))
                 {
-                    if(TestSheep->killed == true && TestSheep->sheared == false && TestSheep->IsBaby() == false)
+                    if(TestSheep->killed == true && TestSheep->IsBaby() == false)
                     {
+                        // Vanilla: the wool only if it was not sheared, but the mutton always. The
+                        // sheared test used to guard both, so a sheared sheep was killed for nothing.
+                        if(TestSheep->sheared == false)
                         mWorld->DropThis(BlackWoolBlock::getID()+TestSheep->GetFurColor(),1,true,Vector3(TestSheep->position.x,TestSheep->position.y+0.3f,TestSheep->position.z));
-					mWorld->DropThis(RawMutton::getID(),1+rand()%2,true,Vector3(TestSheep->position.x,TestSheep->position.y+0.3f,TestSheep->position.z));
+                        mWorld->DropThis((TestSheep->burning == true) ? CookedMutton::getID() : RawMutton::getID(),1+rand()%2,true,Vector3(TestSheep->position.x,TestSheep->position.y+0.3f,TestSheep->position.z));
                     }
 
                     for(int k = 0; k <= 7; k++)
@@ -11756,25 +12297,11 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(TestCreeper->killed == true)
                     {
-                        if(TestCreeper->lastKickType != 2) // killed by player or other death
-                        {
-                            mWorld->DropThis(Gunpowder::getID(),1,true,Vector3(TestCreeper->position.x,TestCreeper->position.y+0.3f,TestCreeper->position.z));
+                        // 0-2 gunpowder, whatever killed it. A music disc is added only when a skeleton's
+                        // arrow was the killing blow.
                             mWorld->DropThis(Gunpowder::getID(),rand()%3,true,Vector3(TestCreeper->position.x,TestCreeper->position.y+0.3f,TestCreeper->position.z));
-                        }
-                        else
-                        {
-                            int drop_id = 1;
-                            int disk_number = rand()%12;
-                            if(disk_number <= 2)
-                            {
-                                drop_id = Disk1::getID() + disk_number;
-                            }
-                            else
-                            {
-                                drop_id = Disk4::getID() + disk_number-3;
-                            }
-                            mWorld->DropThis(drop_id,1,false,Vector3(TestCreeper->position.x,TestCreeper->position.y+0.3f,TestCreeper->position.z));
-                        }
+                        if(TestCreeper->killedBySkeletonArrow)
+                            DropRandomMusicDisc(mWorld, TestCreeper->position.x, TestCreeper->position.y+0.3f, TestCreeper->position.z);
                     }
 
                     for(int k = 0; k <= 7; k++)
@@ -11855,7 +12382,8 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(TestPig->killed == true && TestPig->IsBaby() == false)
                     {
-                        mWorld->DropThis(RawPorkchop::getID(),1+rand()%2,true,Vector3(TestPig->position.x,TestPig->position.y+0.3f,TestPig->position.z));
+                        // Vanilla EntityPig: 1-3 porkchops, cooked if it died burning.
+                        mWorld->DropThis((TestPig->burning == true) ? CookedPorkchop::getID() : RawPorkchop::getID(),1+rand()%3,true,Vector3(TestPig->position.x,TestPig->position.y+0.3f,TestPig->position.z));
                     }
 
                     for(int k = 0; k <= 7; k++)
@@ -11913,8 +12441,9 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(TestChicken->killed == true && TestChicken->IsBaby() == false)
                     {
-                        mWorld->DropThis(Feather::getID(),1+rand()%2,true,Vector3(TestChicken->position.x,TestChicken->position.y+0.3f,TestChicken->position.z));
-                        mWorld->DropThis(RawChicken::getID(),1,true,Vector3(TestChicken->position.x,TestChicken->position.y+0.3f,TestChicken->position.z));
+                        // Vanilla EntityChicken: 0-2 feathers, 1 raw chicken (cooked if it died burning).
+                        mWorld->DropThis(Feather::getID(),rand()%3,true,Vector3(TestChicken->position.x,TestChicken->position.y+0.3f,TestChicken->position.z));
+                        mWorld->DropThis((TestChicken->burning == true) ? CookedChicken::getID() : RawChicken::getID(),1,true,Vector3(TestChicken->position.x,TestChicken->position.y+0.3f,TestChicken->position.z));
                     }
 
                     for(int k = 0; k <= 7; k++)
@@ -11930,6 +12459,109 @@ void StatePlay::Draw(StateManager* sManager)
         }
     }
 
+    /// villagers. Passive, profession skins, spawn-egg only until villages exist. No drops.
+    if (mWorld->mVillagers.empty() == false)
+    {
+        for(int d = 0; d < mWorld->mVillagers.size(); d++)
+        {
+            if(d < mWorld->mVillagers.size() && mWorld->mVillagers.empty() == false)
+            {
+                Villager* TestVillager = mWorld->mVillagers[d];
+
+                if(WorldRunning())
+                {
+                    TestVillager->handItemId = mWorld->invId[27+barPosition];
+                    TestVillager->Update(mWorld, playerPosition, dt);
+                }
+                TestVillager->Render(fppCam->mFrustum, dt);
+
+                if(TestVillager->playHurtSound)
+                    mSoundMgr->PlayVillagerHurtSound(TestVillager->FastDistanceToPlayer());
+                if(TestVillager->playSaySound)
+                {
+                    if(TestVillager->IsTrading())
+                        mSoundMgr->PlayVillagerHaggleSound();
+                    else
+                        mSoundMgr->PlayVillagerSaySound(TestVillager->FastDistanceToPlayer());
+                }
+                if(TestVillager->killed == true && TestVillager->playDieSound)
+                {
+                    mSoundMgr->PlayVillagerDeathSound(TestVillager->FastDistanceToPlayer());
+                    TestVillager->playDieSound = false;
+                }
+
+                TestVillager->playHurtSound = false;
+                TestVillager->playSaySound = false;
+
+                if(TestVillager->toDestroy == true || (TestVillager->killed == true && TestVillager->deathTimer < 0.0f))
+                {
+                    for(int k = 0; k <= 7; k++)
+                    {
+                        Particle* Smoke = Particle::Spawn(mWorld, "smoke",Vector3(TestVillager->position.x-0.5+(rand()%11/10.0f),TestVillager->position.y+0.2+(rand()%4/5.0f),TestVillager->position.z-0.5+(rand()%11/10.0f)));
+                        k % 2 == 0 ? Smoke->SetVelocity(Vector3(-3*rand()%2,0,-3*rand()%2)) : Smoke->SetVelocity(Vector3(3*rand()%2,0,3*rand()%2));
+                    }
+
+                    mWorld->DestroyVillager(d);
+                    d --;
+                }
+            }
+        }
+    }
+
+    /// iron golems. Village defenders and player builds. Drops iron ingots and a red flower (Java).
+    if (mWorld->mIronGolems.empty() == false)
+    {
+        for(int d = 0; d < (int)mWorld->mIronGolems.size(); d++)
+        {
+            if(d < (int)mWorld->mIronGolems.size() && mWorld->mIronGolems.empty() == false)
+            {
+                IronGolem* TestGolem = mWorld->mIronGolems[d];
+
+                if(WorldRunning())
+                {
+                    TestGolem->Update(mWorld, playerPosition, dt);
+                }
+                TestGolem->Render(fppCam->mFrustum, dt);
+
+                if(TestGolem->playHurtSound)
+                    mSoundMgr->PlayIronGolemHurtSound(TestGolem->FastDistanceToPlayer());
+                if(TestGolem->playThrowSound)
+                    mSoundMgr->PlayIronGolemThrowSound(TestGolem->FastDistanceToPlayer());
+                if(TestGolem->playStepSound)
+                    mSoundMgr->PlayIronGolemStepSound(TestGolem->FastDistanceToPlayer());
+                if(TestGolem->killed == true && TestGolem->playDieSound)
+                {
+                    mSoundMgr->PlayIronGolemDeathSound(TestGolem->FastDistanceToPlayer());
+                    TestGolem->playDieSound = false;
+                }
+
+                TestGolem->playHurtSound = false;
+                TestGolem->playThrowSound = false;
+                TestGolem->playStepSound = false;
+
+                if(TestGolem->toDestroy == true || (TestGolem->killed == true && TestGolem->deathTimer < 0.0f))
+                {
+                    if(TestGolem->killed == true)
+                    {
+                        const int ingots = 3 + rand() % 3;
+                        for(int k = 0; k < ingots; k++)
+                            mWorld->DropThis(IronBar::getID(), 1, true, Vector3(TestGolem->position.x, TestGolem->position.y + 0.3f, TestGolem->position.z));
+                        const int flowers = rand() % 3;
+                        for(int k = 0; k < flowers; k++)
+                            mWorld->DropThis(Flower1::getID(), 1, true, Vector3(TestGolem->position.x, TestGolem->position.y + 0.3f, TestGolem->position.z));
+                    }
+                    for(int k = 0; k <= 7; k++)
+                    {
+                        Particle* Smoke = Particle::Spawn(mWorld, "smoke", Vector3(TestGolem->position.x - 0.5 + (rand() % 11 / 10.0f), TestGolem->position.y + 0.2 + (rand() % 4 / 5.0f), TestGolem->position.z - 0.5 + (rand() % 11 / 10.0f)));
+                        k % 2 == 0 ? Smoke->SetVelocity(Vector3(-3 * rand() % 2, 0, -3 * rand() % 2)) : Smoke->SetVelocity(Vector3(3 * rand() % 2, 0, 3 * rand() % 2));
+                    }
+
+                    mWorld->DestroyIronGolem(d);
+                    d--;
+                }
+            }
+        }
+    }
 
     /// SPIDERS. Four-footed like the pig on the API side, but hostile and with its own walk cycle:
     /// the class drives all eight legs off one phase, so the loop only has to feed it the player and
@@ -11983,7 +12615,8 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(TestSpider->killed == true && TestSpider->IsBaby() == false)
                     {
-                        mWorld->DropThis(String::getID(),1+rand()%2,true,Vector3(TestSpider->position.x,TestSpider->position.y+0.3f,TestSpider->position.z));
+                        // Vanilla EntitySpider: 0-2 string, then one spider eye one time in three.
+                        mWorld->DropThis(String::getID(),rand()%3,true,Vector3(TestSpider->position.x,TestSpider->position.y+0.3f,TestSpider->position.z));
                         if(rand() % 3 == 0)
                         {
                             mWorld->DropThis(SpiderEye::getID(),1,true,Vector3(TestSpider->position.x,TestSpider->position.y+0.3f,TestSpider->position.z));
@@ -12052,8 +12685,8 @@ void StatePlay::Draw(StateManager* sManager)
                 {
                     if(TestSkeleton->killed == true)
                     {
-                        // Vanilla EntitySkeleton.dropFewItems: 0-2 bones, then 0-2 arrows, and a bow
-                        // on roughly one death in twelve.
+                        // Vanilla EntitySkeleton.dropFewItems: 0-2 bones, then 0-2 arrows, and a bow on
+                        // one death in twelve (8.5%).
                         int bones = rand() % 3;
                         for(int b = 0; b < bones; b++)
                         {
@@ -12064,7 +12697,7 @@ void StatePlay::Draw(StateManager* sManager)
                         {
                             mWorld->DropThis(Arrow::getID(),1,true,Vector3(TestSkeleton->position.x,TestSkeleton->position.y+0.3f,TestSkeleton->position.z));
                         }
-                        if(rand() % 4 == 0)
+                        if(rand() % 12 == 0)
                         {
                             // Dropped as a usable bow, not a one-use one: a non-stacking item carries
                             // its durability in the drop's amount field, the same way a worn tool
@@ -12237,6 +12870,20 @@ void StatePlay::Draw(StateManager* sManager)
         mWorld->worldWeather->Render(mWorld, fppCam->mFrustum, fppCam->upDownAngle, playerPosition, dt);
     }
 
+    // Title panorama: capture the world only — no hand, HUD, masks, chat, or hints in the faces.
+    // TakeScreenshot already presents the frame; skip the trailing EndFrame on shot frames.
+    bool panoramaPresented = false;
+    if(panoramaCapture.Active())
+    {
+        const int shot = panoramaCapture.TryShotAfterWorld(mRender, fppCam);
+        if(shot != 0)
+            panoramaPresented = true;
+        if(shot == 2)
+            FinishPanoramaCapture();
+    }
+    else
+    {
+
     /// render destroy model
     if (((startDt == 1 && dStd >= 0 && dStd <= 9) || showCube == true) && makeScreen == false && sleepTime <= 0.0f)
 	{
@@ -12248,13 +12895,22 @@ void StatePlay::Draw(StateManager* sManager)
 
 		sceGuDepthMask(1);
 
-		MatrixTranslation(Vector3(cubePos.x,cubePos.y,cubePos.z));
+		// While a break is running the crack stays on that cell. cubePos is the outline,
+		// and it follows the crosshair, so using it here put the original crack on the next block.
+		Vector3 crackPos = cubePos;
+		if(startDt == true && dStd >= 0 && dStd <= 9)
+		{
+			crackPos.x = (int)testPos1.x + 0.5f;
+			crackPos.y = (int)testPos1.y + 0.5f;
+			crackPos.z = (int)testPos1.z + 0.5f;
+		}
+		MatrixTranslation(Vector3(crackPos.x,crackPos.y,crackPos.z));
 		MatrixColor(0xFFFFFFFF);
 
         sceGuTexFilter(GU_NEAREST,GU_NEAREST);
         TextureManager::Instance()->SetTextureModeulate(texture);
 
-		destroyer->Update(dStd, mWorld, mWorld->GetBlock(cubePos.x,cubePos.y,cubePos.z), (int)cubePos.x, (int)cubePos.y, (int)cubePos.z);
+		destroyer->Update(dStd, mWorld, mWorld->GetBlock(crackPos.x,crackPos.y,crackPos.z), (int)crackPos.x, (int)crackPos.y, (int)crackPos.z);
 		destroyer->Render(dStd);
 
 		sceGuDepthMask(0);
@@ -12270,119 +12926,64 @@ void StatePlay::Draw(StateManager* sManager)
     // already holding the item, so drawing this too would put it inside the camera as well.
 	if(mWorld->mainOptions.guiDrawing == 1 && mWorld->HP > 0 && thirdPersonView == 0)
 	{
-        float cubeBob = 0.0f;
+        const int visibleId = handMotion.visible(mWorld->invId[27+barPosition]);
+        const float drop = handMotion.drop();
+        const float swing = handMotion.stroke() * (1.f - drop);
+        const float motionY = handMotion.lift() * (1.f - drop) - 0.98f * drop;
         // No hand bob while flying; see StatePlayCreative's copy for the reasoning. canFly is always
         // false in survival today, so this is a no-op here -- it is written the same way so the two
         // hand blocks cannot drift apart if that ever changes.
-        float cubeBob2 = canFly ? 0.0f : (-fabsf(cosf(bobCycle)) * bobWalk / 18);
+        const float bobY = canFly ? 0.0f : (-fabsf(cosf(bobCycle)) * bobWalk / 18);
 
         sceGuColor(GU_COLOR(cubeLight,cubeLight,cubeLight,1)); // set color to drawing model
         if(sleepTime <= 0.0f)
         {
-            if(mWorld->invId[27+barPosition] == -1) // slot is empty so we need to draw steve's hand
+            if(visibleId == -1) // slot is empty so we need to draw steve's hand
             {
                 TextureManager::Instance()->SetTextureModeulate(invPlayerTex);
-                sceGumPushMatrix();
-                sceGumLoadIdentity(); // hand is drawn in view space: drop the world-origin shift
-
-                //set view matrix to identity
-                sceGumMatrixMode(GU_VIEW);
-                sceGumLoadIdentity();
-                //translate
-                ScePspFVector3 move = {0.53f+cubeBob+shift_x+(mWorld->mainOptions.fov-70)/200.0f+sinf(animDest)*-0.35,-0.42f+shift_y+cubeBob2+changeY,-0.5f+(mWorld->mainOptions.fov-70)/130.0f}; //446
-                sceGumTranslate(&move);
-                //rotate
-                sceGumRotateX(-0.72f+sinf(animDest)*-1.5);//0.1
-                sceGumRotateY(3.4839f+sinf(animDest)*-0.3); //0.9
-                sceGumRotateZ(0.57f); //0.9
-                //scale
-                ScePspFVector3 scale = {0.49f,0.49f,0.49f};
-                sceGumScale(&scale);
-                //draw hand
+                HeldItemPose pose(HeldItemPose::Empty, shift_x, shift_y + bobY + changeY + motionY, swing);
                 sceGuDisable(GU_DEPTH_TEST);
                 sceGuDepthMask(1);
                 mWorld->drawHand();
                 sceGuEnable(GU_DEPTH_TEST);
                 sceGuDepthMask(0);
-
-                sceGumMatrixMode(GU_MODEL);
-                sceGumPopMatrix();
             }
 
-            if(IsBlockId(mWorld->invId[27+barPosition]) && mWorld->invId[27+barPosition] != -1)
+            const int heldId = HeldModel::displayId(visibleId);
+            const bool thin = HeldModel::thinSwitch(heldId);
+            if(heldId != -1 && IsBlockId(heldId) && !thin)
             {
                 TextureManager::Instance()->SetTextureModeulate(texture);
-                sceGumPushMatrix();
-                sceGumLoadIdentity(); // hand is drawn in view space: drop the world-origin shift
-
-                //set view matrix to identity
-                sceGumMatrixMode(GU_VIEW);
-                sceGumLoadIdentity();
-                //translate
-                ScePspFVector3 move = {0.62f+cubeBob+shift_x+(mWorld->mainOptions.fov-70)/200.0f+sinf(animDest)*-0.35,-0.35f+shift_y+cubeBob2+changeY+sinf(animDest)*-0.1,-0.7f+(mWorld->mainOptions.fov-70)/130.0f}; //446
-                sceGumTranslate(&move);
-                //rotate
-                sceGumRotateX(0.169+sinf(animDest)*-1.5);
-                sceGumRotateY(0.934+sinf(animDest)*-0.3); //3
-                //scale
-                ScePspFVector3 scale = {0.32f,0.32f,0.32f};
-                sceGumScale(&scale);
-                //draw cube
+                HeldItemPose pose(HeldModel::chest(heldId) ? HeldItemPose::Chest : HeldItemPose::Block,
+                                  shift_x, shift_y + bobY + changeY - .98f*drop, swing, handMotion.phase());
                 sceGuDisable(GU_DEPTH_TEST);
                 sceGuDepthMask(1);
-                mWorld->drawCubes(mWorld->invId[27+barPosition],cubeLight);
+                if((unsigned int)heldId < mWorld->blockTypes.size())
+                    HeldModel::centerBlock(heldId,mWorld->blockTypes[heldId].blockModel);
+                mWorld->drawCubes(heldId,cubeLight);
                 sceGuEnable(GU_DEPTH_TEST);
                 sceGuDepthMask(0);
-
-                sceGumMatrixMode(GU_MODEL);
-                sceGumPopMatrix();
             }
 
-            if(IsItemId(mWorld->invId[27+barPosition]))
+            else if(IsItemId(heldId) || thin)
             {
                 // A held bow is drawn as a weapon, and while the string is pulled it is drawn as one of
                 // its three pulling frames. Those frames are item types of their own, because an item's
                 // atlas cell is baked into its mesh at load and this is the only way to get a different
                 // cell into the hand. Both facts are shared with the skeleton and the third-person
                 // model, so a bow looks the same in every hand that holds one.
-                const int heldId = mWorld->invId[27+barPosition];
                 const bool holdingBow = IsBowItem(heldId);
                 const int drawId = holdingBow ? BowHeldMeshId(bowCharging == true ? BowDrawStage(bowCharge) : 0) : heldId;
 
-                mWorld->ItemHaveTerrainTexture(mWorld->invId[27+barPosition]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-                sceGumPushMatrix();
-                sceGumLoadIdentity(); // hand is drawn in view space: drop the world-origin shift
-
-                //set view matrix to identity
-                sceGumMatrixMode(GU_VIEW);
-                sceGumLoadIdentity();
-
-                //translate
-                ScePspFVector3 move = {0.523f+cubeBob+shift_x+(mWorld->mainOptions.fov-70)/250.0f+sinf(animDest)*-0.25,-0.24f+cubeBob2+shift_y+changeY,-0.6f+(mWorld->mainOptions.fov-70)/180.0f};//-0.17
-                sceGumTranslate(&move); //-0.22
-                //rotate
-                sceGumRotateX(-0.33f);
-                sceGumRotateY(-1.47+sinf(animDest)*-0.3+PI); //-1.47
-                // ~-PI stands the sprite up (GetItemVerts authors it upside down); the tilt is this
-                // hand's own solved angle, which puts the artwork's arrow in the plane the shot leaves
-                // along. The third person and the skeleton need different numbers -- their chains are
-                // different chains. See kHeldBowFirstPersonTilt.
-                sceGumRotateZ(-3.13-sinf(animDest)*1.4+(holdingBow ? kHeldBowFirstPersonTilt : 0.0f)); //-3.8
-                //scale. A bow is drawn at weapon size; every other item keeps the size its 16x16 face
-                // was tuned for. See kHeldBowScale.
-                float heldScale = (holdingBow == true) ? kHeldBowScale : 0.435f;
-                ScePspFVector3 scale = {heldScale,heldScale,heldScale};
-                sceGumScale(&scale);
-
-                //draw item
+                (thin || mWorld->ItemHaveTerrainTexture(heldId)) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
+                HeldItemPose pose(HeldItemPose::Item, shift_x, shift_y + bobY + changeY - .98f*drop,
+                                  swing, handMotion.phase(), holdingBow && bowCharging ? bowCharge : -1.f);
                 sceGuDisable(GU_DEPTH_TEST);
                 sceGuDepthMask(1);
-                mWorld->drawHandItems(drawId,cubeLight);
+                if(thin) mWorld->drawHeldSwitch(heldId, cubeLight);
+                else mWorld->drawHandItems(drawId,cubeLight);
                 sceGuEnable(GU_DEPTH_TEST);
                 sceGuDepthMask(0);
-
-                sceGumMatrixMode(GU_MODEL);
-                sceGumPopMatrix();
             }
         }
         MatrixColor(0xFFFFFFFF);
@@ -12397,8 +12998,36 @@ void StatePlay::Draw(StateManager* sManager)
     DrawSetBlend(true);
     DrawPlaceTexture(true);
 
-    TextureManager::Instance()->SetTextureModeulate(Xpbar);
-	advancedBlit(0,0,SCR_WIDTH,SCR_HEIGHT,0,0,32);
+    // The xp strip: the loader's crop of hud/xpbar.png, drawn where the loader says it belongs.
+    //
+    // hud/xpbar.png is a full-screen 480x272 sheet whose actual paint is five rows (207..211) across
+    // the middle. LoadPng keeps only that rectangle -- measured at 261x5 for the shipped art -- and
+    // records its origin in placeX/placeY, so the sheet is NOT a screen-sized texture any more.
+    // Blitting it as one (0,0,480,272, UV 0..480 x 0..272 against a 512x8 allocation) clamps the v
+    // range and smears those five rows across the top of the screen, which is the green bar that kept
+    // appearing at 0,0. Drawing it at its placement rectangle puts it back between the hearts' ink
+    // (ends at 205.8) and the hotbar frame (starts at 214) for every pack, wherever that pack paints
+    // the bar in its file.
+    //
+    // Ortho, not advancedBlit: GU_TRANSFORM_2D ignores the projection matrix and depends on the GU
+    // viewport still holding the values set at boot. FlushOrtho2D inside DrawTexRect reloads all
+    // three matrices, so the strip cannot drift.
+    {
+        TextureManager* tm = TextureManager::Instance();
+        float px = 0.0f, py = 0.0f, pw = (float)SCR_WIDTH, ph = (float)SCR_HEIGHT;
+        if(tm->getPlacement(Xpbar, &px, &py, &pw, &ph) == false)
+        {
+            // An uncropped sheet (a pack that paints the whole screen) is its own full-screen image.
+            pw = (float)tm->getWidth(Xpbar);
+            ph = (float)tm->getHeight(Xpbar);
+            if(pw <= 0.0f || ph <= 0.0f)
+            {
+                pw = (float)SCR_WIDTH;
+                ph = (float)SCR_HEIGHT;
+            }
+        }
+        MenuChrome::DrawTexRect(Xpbar, px, py, pw, ph, 0.0f, 0.0f, pw, ph);
+    }
 
     DrawPlaceTexture(false);
     DrawSetBlend(false);
@@ -12459,7 +13088,8 @@ void StatePlay::Draw(StateManager* sManager)
         DrawSetDepthTest(true);
 	}
 	// draw dark mask
-    if((invEn == 1 || craft3xEn == 1 || chestEn == 1 || menuState != 0 || furnaceEn == 1) && makeScreen == false)
+    const bool showChestPanel=chestEn && (!mWorld->lidOpening || mWorld->lidProgress>=.64f);
+    if((invEn == 1 || craft3xEn == 1 || showChestPanel == 1 || menuState != 0 || furnaceEn == 1) && makeScreen == false)
     {
         DrawSetDepthTest(false);
         DrawSetDepthMask(true);
@@ -12545,6 +13175,8 @@ void StatePlay::Draw(StateManager* sManager)
         DrawSetDepthTest(true);
     }
 
+    // The effect belongs behind the HUD, including the hotbar and chat.
+    mWorld->DrawPortalOverlay();
 	/// GUI
 	DrawSetDepthTest(false);
 	DrawSetDepthMask(true);
@@ -12553,7 +13185,7 @@ void StatePlay::Draw(StateManager* sManager)
 	MatrixColor(GU_COLOR(1,1,1,1.0f));
 	
 
-	if ((invEn == false && craft3xEn == false && chestEn == false && furnaceEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
+	if ((invEn == false && craft3xEn == false && showChestPanel == false && furnaceEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
     {
         hpAnim += dt * 5.9 * PI;
         if(hpAnim >= 10 * PI)
@@ -12707,7 +13339,7 @@ void StatePlay::Draw(StateManager* sManager)
         {
             crtSprite->Draw();
         }
-        if (chestEn == true)
+        if (showChestPanel == true)
         {
             chtSprite->Draw();
         }
@@ -12761,7 +13393,7 @@ void StatePlay::Draw(StateManager* sManager)
 	DrawSetBlend(false);
 
     /// 3D BLOCKS AND ITEMS ON 2D PANEL
-    if ((invEn == false && craft3xEn == false && chestEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1 && furnaceEn == false) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
+    if ((invEn == false && craft3xEn == false && showChestPanel == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1 && furnaceEn == false) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
     {
         for(int k = 0; k <= 8; k++)
         {
@@ -12774,12 +13406,9 @@ void StatePlay::Draw(StateManager* sManager)
 					MatrixTranslation(Vector3(108.0f + (11.0f + k * 20.0f) * (264.0f / 182.0f), 230, 0));
                     TextureManager::Instance()->SetTextureModeulate(texture);
 
-                    sceGuDisable(GU_DEPTH_TEST);
-                    DrawSetDepthMask(true);
-
                     if(k == slotForChangeScale)
                     {
-                        MatrixScale(Vector3(18-changeScale*5,18+changeScale*10,18-changeScale*5));
+                        MatrixScale(Vector3(1-changeScale*5/18.f,1+changeScale*10/18.f,1-changeScale*5/18.f));
 
                         changeScale -= dt*3.4f;
                         if(changeScale < 0.0f)
@@ -12790,17 +13419,10 @@ void StatePlay::Draw(StateManager* sManager)
                     }
                     else
                     {
-                        MatrixScale(Vector3(14,14,14));
+                        MatrixScale(Vector3(14/18.f,14/18.f,14/18.f));
                     }
 
-                    MatrixAngle(Vector3(150,44.6f,0));
-
-                    DrawSetCulling(true);
-                    mWorld->drawCubes(mWorld->invId[27+k],1.0f);
-                    DrawSetCulling(false);
-
-                    DrawSetDepthMask(false);
-                    sceGuEnable(GU_DEPTH_TEST);
+                    mWorld->drawHudCubes(mWorld->invId[27+k]);
                 }
 
                 if(IsItemId(mWorld->invId[27+k]))
@@ -12837,31 +13459,14 @@ void StatePlay::Draw(StateManager* sManager)
     /// INVENTORY CRAFT MENU
     if(invEn == true)
     {
+        float ix, iy;
+
         for(int i = 0; i <= 1; i++)
         {
             for(int j = 0; j <= 1; j++)
             {
-                if(craftSlotId[i*2+j] != -1)
-                {
-                    MatrixPush();
-
-                    MatrixTranslation(Vector3(GuiSlotX(guiInvW, guiScale, 97.0f + j * 18.0f), GuiSlotY(guiInvH, guiScale, 14.0f + i * 18.0f), 0.0f));
-
-                    if(IsBlockId(craftSlotId[i*2+j]))
-                    {
-                        TextureManager::Instance()->SetTextureModeulate(texture);
-
-                        mWorld->drawHudCubes(craftSlotId[i*2+j]);
-                    }
-
-                    if(IsItemId(craftSlotId[i*2+j]))
-                    {
-                        mWorld->ItemHaveTerrainTexture(craftSlotId[i*2+j]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                        mWorld->drawHudItems(craftSlotId[i*2+j]);
-                    }
-                    MatrixPop();
-                }
+                InvPoint(kInvCraft2, j, i, ix, iy);
+                DrawInvIcon(craftSlotId[i*2+j], ix, iy);
             }
         }
 
@@ -12872,67 +13477,21 @@ void StatePlay::Draw(StateManager* sManager)
         {
             for(int aCol = 0; aCol <= 1; aCol++)
             {
-                int a = aRow * 2 + aCol;
-
-                if(mWorld->armorId[a] != -1)
-                {
-                    MatrixPush();
-
-                    MatrixTranslation(Vector3(GuiSlotX(guiInvW, guiScale, 7.0f + aCol * 54.0f), GuiSlotY(guiInvH, guiScale, 4.0f + aRow * 36.0f), 0.0f));
-
-                    if(IsBlockId(mWorld->armorId[a]))
-                    {
-                        TextureManager::Instance()->SetTextureModeulate(texture);
-
-                        mWorld->drawHudCubes(mWorld->armorId[a]);
-                    }
-
-                    if(IsItemId(mWorld->armorId[a]))
-                    {
-                        mWorld->ItemHaveTerrainTexture(mWorld->armorId[a]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                        mWorld->drawHudItems(mWorld->armorId[a]);
-                    }
-                    MatrixPop();
-                }
+                InvPoint(kInvArmor, aCol, aRow, ix, iy);
+                DrawInvIcon(mWorld->armorId[aRow * 2 + aCol], ix, iy);
             }
         }
-
 
         //Item which we are crafting
-        if (craftItemId != -1)
-        {
-            MatrixPush();
+        InvPoint(kInvCraft2Out, 0, 0, ix, iy);
+        DrawInvIcon(craftItemId, ix, iy);
 
-            MatrixTranslation(Vector3(GuiSlotX(guiInvW, guiScale, 151.0f), GuiSlotY(guiInvH, guiScale, 24.0f), 0.0f));
-
-            if(IsBlockId(craftItemId))
-            {
-                TextureManager::Instance()->SetTextureModeulate(texture);
-
-                mWorld->drawHudCubes(craftItemId);
-            }
-
-            if(IsItemId(craftItemId))
-            {
-                mWorld->ItemHaveTerrainTexture(craftItemId) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                mWorld->drawHudItems(craftItemId);
-            }
-            MatrixPop();
-        }
-
+        // The preview looks toward the cursor: square on to the viewer with the cursor in the middle
+        // of the grid, turning up to InvAvatarTurnMax either way as it moves out. It used to run 0..48
+        // from the left edge to the right edge, so the model was never facing front except with the
+        // cursor in the far-left column.
         if(upEn == false)
-        {
-            if(invSteveAngle < invXPosition/8.0f*48)
-            {
-                invSteveAngle += (invXPosition/8.0f*48-invSteveAngle)*0.05;
-            }
-            if(invSteveAngle > invXPosition/8.0f*48)
-            {
-                invSteveAngle -= (invSteveAngle-invXPosition/8.0f*48)*0.05;
-            }
-        }
+            invSteveAngle += (InvAvatarTargetAngle(armorEn ? 4 : invXPosition) - invSteveAngle) * 0.05f;
 
         MatrixPush();
 
@@ -12942,297 +13501,107 @@ void StatePlay::Draw(StateManager* sManager)
 
         TextureManager::Instance()->SetTextureModeulate(invPlayerTex);
 
-        invPlayer->mainAngle = 0.45f;
+        invPlayer->mainAngle = InvAvatarRestYaw;
 
-        DrawSetDepthMask(false);
-        DrawSetCulling(true);
-        invPlayer->Render(mWorld, dt, invSteveAngle, invPlayerTex, mWorld->invId[27+barPosition]);
-        DrawSetCulling(false);
+        // The model is a stack of boxes drawn limbs first, body and head last. With depth writes off
+        // (as it was) the later boxes simply paint over the earlier ones, so an arm that is in front of
+        // the torso gets hidden by it and the figure reads inside out. Give it a depth buffer of its
+        // own: clear, draw with depth test and writes on, clear again so the icons drawn afterwards
+        // are not occluded by it.
+        sceGuClear(GU_DEPTH_BUFFER_BIT);
         DrawSetDepthMask(true);
+        // The player meshes are wound CCW -- that is the front face GU init sets and the one every
+        // mob draw in the world leaves in place. Asking for CW here (`DrawSetCulling(true)` sets
+        // sceGuFrontFace, not a cull toggle) culled every outward face of the preview and drew the
+        // inside of each box instead, which is why the head's side walls showed through its face.
+        // Render() enables the depth test itself; the GUI pass is CCW, so nothing to restore.
+        DrawSetCulling(false);
+        invPlayer->Render(mWorld, dt, invSteveAngle, invPlayerTex, mWorld->invId[27+barPosition]);
+        sceGuClear(GU_DEPTH_BUFFER_BIT);
 
         MatrixPop();
     }
 
 
-    ///CRAFTING TABLE
+    ///CRAFTING TABLE, CHEST, FURNACE
+    {
+        float ix, iy;
+
     if(craft3xEn == true)
     {
         for(int i = 0; i <= 2; i++)
         {
             for(int j = 0; j <= 2; j++)
             {
-                if(craftSlotId3[i*3+j] != -1)
-                {
-                    MatrixPush();
-
-                    MatrixTranslation(Vector3(GuiSlotX(guiCrtW, guiScale, 61.0f + j * 18.0f), GuiSlotY(guiCrtH, guiScale, 4.0f + i * 18.0f), 0.0f));
-
-                    if(IsBlockId(craftSlotId3[i*3+j]))
-                    {
-                        TextureManager::Instance()->SetTextureModeulate(texture);
-
-                        mWorld->drawHudCubes(craftSlotId3[i*3+j]);
-                    }
-
-                    if(IsItemId(craftSlotId3[i*3+j]))
-                    {
-                        mWorld->ItemHaveTerrainTexture(craftSlotId3[i*3+j] ) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                        mWorld->drawHudItems(craftSlotId3[i*3+j]);
-                    }
-                    MatrixPop();
+                    InvPoint(kInvCraft3, j, i, ix, iy);
+                    DrawInvIcon(craftSlotId3[i*3+j], ix, iy);
                 }
             }
-        }
-        //End
 
         //Item which we are crafting 3x
-        if (craftItemId3 != -1)
-        {
-            MatrixPush();
-
-            MatrixTranslation(Vector3(GuiSlotX(guiCrtW, guiScale, 133.0f), GuiSlotY(guiCrtH, guiScale, 22.0f), 0.0f));
-
-            if(IsBlockId(craftItemId3))
-            {
-                TextureManager::Instance()->SetTextureModeulate(texture);
-
-                mWorld->drawHudCubes(craftItemId3);
-            }
-
-            if(IsItemId(craftItemId3))
-            {
-                mWorld->ItemHaveTerrainTexture(craftItemId3) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                mWorld->drawHudItems(craftItemId3);
-            }
-            MatrixPop();
+            InvPoint(kInvCraft3Out, 0, 0, ix, iy);
+            DrawInvIcon(craftItemId3, ix, iy);
         }
-    }
 
-    ///CHEST
-    if(chestEn == true)
+    if(showChestPanel == true)
     {
         for(int i = 0; i <= 2; i++)
         {
             for(int j = 0; j <= 8; j++)
             {
-                if(UseChest->chestSlotId[i*9+j] != -1)
-                {
-                    MatrixPush();
-
-                    MatrixTranslation(Vector3(GuiSlotX(guiChtW, guiScale, 7.0f + j * 18.0f), GuiSlotY(guiChtH, guiScale, 4.0f + i * 18.0f), 0.0f));
-
-                    if(IsBlockId(UseChest->chestSlotId[i*9+j]))
-                    {
-                        TextureManager::Instance()->SetTextureModeulate(texture);
-
-                        mWorld->drawHudCubes(UseChest->chestSlotId[i*9+j]);
-                    }
-
-                    if(IsItemId(UseChest->chestSlotId[i*9+j]))
-                    {
-                        mWorld->ItemHaveTerrainTexture(UseChest->chestSlotId[i*9+j]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                        mWorld->drawHudItems(UseChest->chestSlotId[i*9+j]);
-                    }
-                    MatrixPop();
+                    InvPoint(kInvChest, j, i, ix, iy);
+                    DrawInvIcon(UseChest->chestSlotId[i*9+j], ix, iy);
                 }
             }
         }
-    }
 
-    ///FURNACE
     if(furnaceEn == true)
     {
-        if(UseFurnace->furnaceSlotId[0] != -1)
-        {
-            sceGumPushMatrix();
-            ScePspFVector3 loc = {GuiSlotX(guiFurW, guiScale, 61.0f), GuiSlotY(guiFurH, guiScale, 4.0f), 0.0f};
-            sceGumTranslate(&loc);
-
-            if(IsBlockId(UseFurnace->furnaceSlotId[0]))
-            {
-                TextureManager::Instance()->SetTextureModeulate(texture);
-
-                mWorld->drawHudCubes(UseFurnace->furnaceSlotId[0]);
-            }
-
-            if(IsItemId(UseFurnace->furnaceSlotId[0]))
-            {
-                mWorld->ItemHaveTerrainTexture(UseFurnace->furnaceSlotId[0]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                mWorld->drawHudItems(UseFurnace->furnaceSlotId[0]);
-            }
-            sceGumPopMatrix();
-        }
-
-        if(UseFurnace->furnaceSlotId[1] != -1)
-        {
-            sceGumPushMatrix();
-            ScePspFVector3 loc = {GuiSlotX(guiFurW, guiScale, 61.0f), GuiSlotY(guiFurH, guiScale, 40.0f), 0.0f};
-            sceGumTranslate(&loc);
-
-            if(IsBlockId(UseFurnace->furnaceSlotId[1]))
-            {
-                TextureManager::Instance()->SetTextureModeulate(texture);
-
-                mWorld->drawHudCubes(UseFurnace->furnaceSlotId[1]);
-            }
-
-            if(IsItemId(UseFurnace->furnaceSlotId[1]))
-            {
-                mWorld->ItemHaveTerrainTexture(UseFurnace->furnaceSlotId[1]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                mWorld->drawHudItems(UseFurnace->furnaceSlotId[1]);
-            }
-            sceGumPopMatrix();
-        }
-
-        if(UseFurnace->furnaceSlotId[2] != -1)
-        {
-            sceGumPushMatrix();
-            ScePspFVector3 loc = {GuiSlotX(guiFurW, guiScale, 115.0f), GuiSlotY(guiFurH, guiScale, 22.0f), 0.0f};
-            sceGumTranslate(&loc);
-
-            if(IsBlockId(UseFurnace->furnaceSlotId[2]))
-            {
-                TextureManager::Instance()->SetTextureModeulate(texture);
-
-                mWorld->drawHudCubes(UseFurnace->furnaceSlotId[2]);
-            }
-
-            if(IsItemId(UseFurnace->furnaceSlotId[2]))
-            {
-                mWorld->ItemHaveTerrainTexture(UseFurnace->furnaceSlotId[2]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                mWorld->drawHudItems(UseFurnace->furnaceSlotId[2]);
-            }
-            sceGumPopMatrix();
+            InvPoint(kInvFurnace, 0, 0, ix, iy);
+            DrawInvIcon(UseFurnace->furnaceSlotId[0], ix, iy);
+            InvPoint(kInvFurnace, 0, 1, ix, iy);
+            DrawInvIcon(UseFurnace->furnaceSlotId[1], ix, iy);
+            InvPoint(kInvFurnaceOut, 0, 0, ix, iy);
+            DrawInvIcon(UseFurnace->furnaceSlotId[2], ix, iy);
         }
     }
 
-    if (invEn == true || craft3xEn == true || chestEn == true || furnaceEn == true)
+    if (invEn == true || craft3xEn == true || showChestPanel == true || furnaceEn == true)
     {
+        // The player's own grid and hotbar row, on whichever sheet is open.
+        float ix, iy;
         for(int i = 0; i <= 3; i++)
         {
             for(int j = 0; j <= 8; j++)
             {
-                if(mWorld->invId[i*9+j] != -1)
-                {
-                    MatrixPush();
-                    float panelW = guiInvW;
-                    float panelH = guiInvH;
-                    if(craft3xEn)
-                    {
-                        panelW = guiCrtW;
-                        panelH = guiCrtH;
-                    }
-                    else if(chestEn)
-                    {
-                        panelW = guiChtW;
-                        panelH = guiChtH;
-                    }
-                    else if(furnaceEn)
-                    {
-                        panelW = guiFurW;
-                        panelH = guiFurH;
-                    }
-                    MatrixTranslation(Vector3(GuiSlotX(panelW, guiScale, 7.0f + j * 18.0f), GuiPlayerInvItemY(panelH, guiScale, i), 0.0f));
-
-                    if(IsBlockId(mWorld->invId[i*9+j]))
-                    {
-                        TextureManager::Instance()->SetTextureModeulate(texture);
-
-                        mWorld->drawHudCubes(mWorld->invId[i*9+j]);
-                    }
-
-                    if(IsItemId(mWorld->invId[i*9+j]))
-                    {
-                        mWorld->ItemHaveTerrainTexture(mWorld->invId[i*9+j]) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                        mWorld->drawHudItems(mWorld->invId[i*9+j]);
-                    }
-                    MatrixPop();
-                }
+                InvPoint(kInvGrid, j, i, ix, iy);
+                DrawInvIcon(mWorld->invId[i*9+j], ix, iy);
             }
         }
 
         DrawSetBlend(true);
 
-        invCellSprite->SetPosition(selectInvSprite->GetPositionX(),selectInvSprite->GetPositionY());
-        invCellSprite->Draw();
-
-        if (mWorld->mId != -1) //MOUSE ITEM
+        // The selection box sits on a slot, and only while there is one under the pointer; dragged
+        // off the panel there is nothing to select.
+        if(invOnSlot)
         {
-            MatrixPush();
-            if (upEn == 1)
-            {
-                if (invEn == 1)
-                {
-                    MatrixTranslation(Vector3(GuiSlotX(guiInvW, guiScale, 97.0f + invXPosition * 18.0f), GuiSlotY(guiInvH, guiScale, 14.0f + invYPosition * 18.0f) - 8.0f, 0.0f));
-                }
-                if (craft3xEn == 1)
-                {
-                    MatrixTranslation(Vector3(GuiSlotX(guiCrtW, guiScale, 61.0f + invXPosition * 18.0f), GuiSlotY(guiCrtH, guiScale, 4.0f + invYPosition * 18.0f) - 8.0f, 0.0f));
-                }
-                if (chestEn == 1)
-                {
-                    MatrixTranslation(Vector3(GuiSlotX(guiChtW, guiScale, 7.0f + invXPosition * 18.0f), GuiSlotY(guiChtH, guiScale, 4.0f + invYPosition * 18.0f) - 8.0f, 0.0f));
-                }
-                if (furnaceEn == 1)
-                {
-                    MatrixTranslation(Vector3(GuiSlotX(guiFurW, guiScale, 61.0f), GuiSlotY(guiFurH, guiScale, 4.0f + invYPosition * 36.0f) - 8.0f, 0.0f));
-                }
-            }
-            else
-            {
-                if(armorEn == false)
-                {
-                    float panelW = guiInvW;
-                    float panelH = guiInvH;
-                    if(craft3xEn)
-                    {
-                        panelW = guiCrtW;
-                        panelH = guiCrtH;
-                    }
-                    else if(chestEn)
-                    {
-                        panelW = guiChtW;
-                        panelH = guiChtH;
-                    }
-                    else if(furnaceEn)
-                    {
-                        panelW = guiFurW;
-                        panelH = guiFurH;
-                    }
-                    MatrixTranslation(Vector3(GuiSlotX(panelW, guiScale, 7.0f + invXPosition * 18.0f), GuiPlayerInvSlotY(panelH, guiScale, invYPosition) - 8.0f, 0.0f));
-                }
-                else
-                {
-                    // The item held on the cursor while it is over the armour grid. This is the same
-                    // 2x2 the armour icons and the cursor use -- it was still on the old 1-D column
-                    // (x pinned at 7, y = 8 + row*18), so a carried item followed a place the grid no
-                    // longer is. The -8.0f matches the inventory branch above: the HUD item draw
-                    // centres half a slot low, so every caller pulls it up by the same amount.
-                    MatrixTranslation(Vector3(GuiSlotX(guiInvW, guiScale, 7.0f + invXPosition * 54.0f), GuiSlotY(guiInvH, guiScale, 4.0f + invYPosition * 36.0f) - 8.0f, 0.0f));
-                }
-            }
+            invCellSprite->SetPosition(invSlotX,invSlotY);
+            invCellSprite->Draw();
+        }
 
-            if (IsBlockId(mWorld->mId))
-            {
-                TextureManager::Instance()->SetTextureModeulate(texture);
-
-                mWorld->drawHudCubes(mWorld->mId);
-            }
-
-            if (IsItemId(mWorld->mId))
-            {
-                mWorld->ItemHaveTerrainTexture(mWorld->mId) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
-
-                mWorld->drawHudItems(mWorld->mId);
-            }
-            MatrixPop();
+        // The carried stack is drawn where the cursor is, whatever put it there: a grid slot, a crafting
+        // output, or the free analog pointer. It used to be placed by a second copy of the geometry with a
+        // hand-tuned 8 px lift, which is why it sat above the box it was supposed to be in.
+        //
+        // On a slot it sits *in* the slot, not under the pointer -- see InvCarriedPos. The analog
+        // pointer has sub-pixel freedom, and a stack that slides half a texel off its own highlight
+        // reads as a rendering bug rather than as a held item. Off every slot there is nothing to sit
+        // in, so it goes back to the pointer and can be dragged out of the panel to be dropped there.
+        if (mWorld->mId != -1)
+        {
+            float cx, cy;
+            InvCarriedPos(cx, cy);
+            DrawInvIcon(mWorld->mId, cx, cy);
         }
     }
 
@@ -13241,7 +13610,7 @@ void StatePlay::Draw(StateManager* sManager)
 	DrawSetBlend(true);
 	MatrixColor(GU_COLOR(1,1,1,1.0f));
     // durability strip drawing
-    if ((invEn == false && craft3xEn == false && chestEn == false && furnaceEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
+    if ((invEn == false && craft3xEn == false && showChestPanel == false && furnaceEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
     {
         for(int k = 0; k <= 8; k++)
         {
@@ -13286,14 +13655,14 @@ void StatePlay::Draw(StateManager* sManager)
             {
                 int a = aRow * 2 + aCol;
 
-                if(IsItemId(mWorld->armorId[a]) && mWorld->DurabilityPointsItem(mWorld->armorId[a]) != -1)
+            if(IsItemId(mWorld->armorId[a]) && mWorld->DurabilityPointsItem(mWorld->armorId[a]) != -1)
+            {
+                if(mWorld->armorAm[a] != mWorld->DurabilityPointsItem(mWorld->armorId[a])) // checking durability
                 {
-                    if(mWorld->armorAm[a] != mWorld->DurabilityPointsItem(mWorld->armorId[a])) // checking durability
-                    {
-                        unsigned int toolPointStd = roundf((float)(mWorld->armorAm[a]) / (float)(mWorld->DurabilityPointsItem(mWorld->armorId[a])) * 13);
+                    unsigned int toolPointStd = roundf((float)(mWorld->armorAm[a]) / (float)(mWorld->DurabilityPointsItem(mWorld->armorId[a])) * 13);
 
                         toolPointSprite[toolPointStd]->SetPosition(GuiDurX(GuiSlotX(guiInvW, guiScale, 7.0f + aCol * 54.0f)), GuiDurY(GuiSlotY(guiInvH, guiScale, 4.0f + aRow * 36.0f)));
-                        toolPointSprite[toolPointStd]->Draw();
+                    toolPointSprite[toolPointStd]->Draw();
                     }
                 }
             }
@@ -13320,7 +13689,7 @@ void StatePlay::Draw(StateManager* sManager)
         }
     }
 
-    if(chestEn == true)
+    if(showChestPanel == true)
     {
         for(int i = 0; i <= 2; i++)
         {
@@ -13371,7 +13740,7 @@ void StatePlay::Draw(StateManager* sManager)
         }
     }
 
-    if (invEn == true || craft3xEn == true || chestEn == true || furnaceEn == true)
+    if (invEn == true || craft3xEn == true || showChestPanel == true || furnaceEn == true)
     {
         for(int i = 0; i <= 3; i++)
         {
@@ -13392,7 +13761,7 @@ void StatePlay::Draw(StateManager* sManager)
                                 panelW = guiCrtW;
                                 panelH = guiCrtH;
                             }
-                            else if(chestEn)
+                            else if(showChestPanel)
                             {
                                 panelW = guiChtW;
                                 panelH = guiChtH;
@@ -13425,7 +13794,7 @@ void StatePlay::Draw(StateManager* sManager)
                     {
                         toolPointSprite[toolPointStd]->SetPosition(192+invXPosition*36,28+invYPosition*36);
                     }
-                    if (chestEn == 1)
+                    if (showChestPanel == 1)
                     {
                         toolPointSprite[toolPointStd]->SetPosition(84+invXPosition*36,28+invYPosition*36);
 
@@ -13458,42 +13827,27 @@ void StatePlay::Draw(StateManager* sManager)
 	sceGuDepthMask(0);
 
     //text
-    if(mWorld->HP <= 0)
-    {
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuEnable(GU_BLEND);
-        sceGuColor(GU_COLOR(1,1,1,1.0f));
-
-        if(mRender->GetFontLanguage() == ENGLISH)
-        {
-            if(mWorld->gameModeWorld == 2)
-            {
-                mRender->SetFontStyle(default_big_size,GU_COLOR(0.25f,0.25f,0.25f,1),0,0x00000200);
-
-                mRender->DebugPrint(242,52,"Game Over!");
-                mRender->DebugPrint(242,152,"Press X to delete your world!");
-
-                mRender->SetFontStyle(default_big_size,GU_COLOR(1,0,0,1),0,0x00000200);
-
-                mRender->DebugPrint(240,50,"Game Over!");
-                mRender->DebugPrint(240,150,"Press X to delete your world!");
-            }
-            else
-            {
-                mRender->SetFontStyle(default_big_size,GU_COLOR(0.25f,0.25f,0.25f,1),0,0x00000200);
-
-                mRender->DebugPrint(242,52,"You Died!");
-                mRender->DebugPrint(242,152,"Press X to respawn!");
-
-                mRender->SetFontStyle(default_big_size,GU_COLOR(1,0,0,1),0,0x00000200);
-
-                mRender->DebugPrint(240,50,"You Died!");
-                mRender->DebugPrint(240,150,"Press X to respawn!");
-            }
-        }
+    if(mWorld->HP<=0){
+        bool hard=mWorld->gameModeWorld==2;
+        sceGuDisable(GU_DEPTH_TEST);sceGuEnable(GU_BLEND);
+        sceGuColor(0xffffffff);
+        DrawPlaceTexture(true);
+        sbuttonSprite->SetPosition(240,167);
+        sbuttonSprite->Draw();
+        auto line=[&](int y,float size,const char* text,unsigned color){
+            mRender->SetFontStyle(size,0xff292023,0,0x00000200);
+            mRender->DebugPrint(242,y+2,"%s",text);
+            mRender->SetFontStyle(size,color,0,0x00000200);
+            mRender->DebugPrint(240,y,"%s",text);
+        };
+        line(75,.93f,hard?"Game Over!":"You Died!",0xffffffff);
+        line(104,default_size,deathReason,0xffffffff);
+        line(128,default_size,hard?"Hardcore world":mWorld->dimension==1?"The Nether":"Overworld",0xff55ddff);
+        line(172,default_size,hard?"X   Delete world":"X   Respawn",0xffffffff);
+        if(hard)line(202,default_size,"This cannot be undone",0xffaaaaFF);
     }
 
-    if(sleepMessageTime > 0.0f)
+    if(mWorld->HP>0 && sleepMessageTime > 0.0f)
     {
         sceGuDisable(GU_DEPTH_TEST);
         sceGuEnable(GU_BLEND);
@@ -13537,244 +13891,35 @@ void StatePlay::Draw(StateManager* sManager)
 
     mRender->SetFontStyle(default_size,0xFFFFFFFF,0xFF000000,0x00000200);
 
-    if(invEn == true || craft3xEn == true || chestEn == true || furnaceEn == true)
+    if(invEn == true || craft3xEn == true || showChestPanel == true || furnaceEn == true)
     {
         sceGuDisable(GU_DEPTH_TEST);
         sceGuEnable(GU_BLEND);
         sceGuColor(GU_COLOR(1,1,1,1.0f));
 
-        for(int i = 0; i <= 3; i++)
-        {
-            for(int j = 0; j <= 8; j++)
-            {
-                if(mWorld->invId[i*9+j] != -1 && mWorld->invAm[i*9+j] > 1)
-                {
-                    if(IsItemId(mWorld->invId[i*9+j]))
-                    {
-                        if(mWorld->DurabilityPointsItem(mWorld->invId[i*9+j]) == -1)
-                        {
-                            DrawAmount((int)GuiAmtX(GuiSlotX(guiInvW, guiScale, 7.0f + j * 18.0f)), (int)GuiAmtY(GuiPlayerInvSlotY(guiInvH, guiScale, i)), mWorld->invAm[i*9+j]);
-                        }
-                    }
-                    else
-                    {
-                        DrawAmount((int)GuiAmtX(GuiSlotX(guiInvW, guiScale, 7.0f + j * 18.0f)), (int)GuiAmtY(GuiPlayerInvSlotY(guiInvH, guiScale, i)), mWorld->invAm[i*9+j]);
-                    }
-                }
-            }
-        }
-
-        if (mWorld->mId != -1)
-        {
-            bool canDraw = false;
-
-            if(IsItemId(mWorld->mId))
-            {
-                if(mWorld->DurabilityPointsItem(mWorld->mId) == -1)
-                {
-                    canDraw = true;
-                }
-            }
-            else
-            {
-                canDraw = true;
-            }
-
-            if(canDraw == true)
-            {
-                if (upEn == 0)
-                {
-                    if(armorEn == false)
-                    {
-                        DrawAmount(106+(invXPosition * 36),156+(invYPosition * 36),mWorld->mAm);
-                    }
-                    else
-                    {
-                        DrawAmount(106+(invXPosition * 108),44+(invYPosition * 72),mWorld->mAm);
-                    }
-                }
-                else
-                {
-                    if(invEn == 1)
-                    {
-                        DrawAmount(286+(invXPosition * 36),64+(invYPosition * 36),mWorld->mAm);
-                    }
-                    if(craft3xEn == 1)
-                    {
-                        DrawAmount(214+(invXPosition * 36),44+(invYPosition * 36),mWorld->mAm);
-                    }
-                    if(chestEn == 1)
-                    {
-                        DrawAmount(106+(invXPosition * 36),44+(invYPosition * 36),mWorld->mAm);
-                    }
-                    if(furnaceEn == 1)
-                    {
-                        DrawAmount(214,44+(invYPosition * 72),mWorld->mAm);
-                    }
-                }
-            }
-        }
+        DrawInvCounts();
 
         sceGuEnable(GU_BLEND);
         selectInvSprite->Draw();
+
+        // The stack on the cursor, on the cursor -- or in the slot when it is over one, so the count
+        // lands with the icon it belongs to and not a few pixels away from it.
+        if(InvGuiShowCount(mWorld, mWorld->mId, mWorld->mAm))
+        {
+            float cx, cy;
+            InvCarriedPos(cx, cy);
+            InvGuiDrawCount(cx, cy, mWorld->mAm);
+        }
     }
 
-    if((invEn == false && craft3xEn == false && chestEn == false && furnaceEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
+    if((invEn == false && craft3xEn == false && showChestPanel == false && furnaceEn == false && menuState == 0 && mWorld->mainOptions.guiDrawing == 1) || (makeScreen == true && mWorld->mainOptions.guiDrawing == 1))
     {
+        // Hotbar icons sit at 108 + (11 + k * 20) * (264 / 182), y 230 (see the hotbar draw above); the
+        // number goes under the icon, as it always has on the HUD.
         for(int k = 0; k <= 8; k++)
         {
-            if (mWorld->invAm[27+k] > 1)
-            {
-                if(IsItemId(mWorld->invId[27+k])) // if it is item but not a tool
-                {
-                    if(mWorld->DurabilityPointsItem(mWorld->invId[27+k]) == -1)
-                    {
-                        DrawAmount(128+k*29,251,mWorld->invAm[27+k]);
-                    }
-                }
-                else
-                {
-                    DrawAmount(128+k*29,251,mWorld->invAm[27+k]);
-                }
-            }
-        }
-    }
-
-    if(invEn == true)
-    {
-        for(int i = 0; i <= 1; i++)
-        {
-            for(int j = 0; j <= 1; j++)
-            {
-                if(craftSlotId[i*2+j] != -1 && craftSlotAm[i*2+j] > 1)
-                {
-                    if(IsItemId(craftSlotId[i*2+j]))
-                    {
-                        if(mWorld->DurabilityPointsItem(craftSlotId[i*2+j]) == -1)
-                        {
-                            DrawAmount(286+j*36,72+i*36,craftSlotAm[i*2+j]);
-                        }
-                    }
-                    else
-                    {
-                        DrawAmount(286+j*36,72+i*36,craftSlotAm[i*2+j]);
-                    }
-                }
-            }
-        }
-
-        if(craftItemId != -1)
-        {
-            if(IsItemId(craftItemId))
-            {
-                if(mWorld->DurabilityPointsItem(craftItemId) == -1)
-                {
-                    DrawAmount(394,92,craftItemAm);
-                }
-            }
-            else
-            {
-                DrawAmount(394,92,craftItemAm);
-            }
-        }
-    }
-
-    if(craft3xEn == true)
-    {
-        for(int i = 0; i <= 2; i++)
-        {
-            for(int j = 0; j <= 2; j++)
-            {
-                if(craftSlotId3[i*3+j] != -1 && craftSlotAm3[i*3+j] > 1)
-                {
-                    if(IsItemId(craftSlotId3[i*3+j]))
-                    {
-                        if(mWorld->DurabilityPointsItem(craftSlotId3[i*3+j]) == -1)
-                        {
-                            DrawAmount(214+j*36,52+i*36,craftSlotAm3[i*3+j]);
-                        }
-                    }
-                    else
-                    {
-                        DrawAmount(214+j*36,52+i*36,craftSlotAm3[i*3+j]);
-                    }
-                }
-            }
-        }
-
-        if(craftItemId3 != -1)
-        {
-            if(IsItemId(craftItemId3))
-            {
-                if(mWorld->DurabilityPointsItem(craftItemId3) == -1)
-                {
-                    DrawAmount(358,88,craftItemAm3);
-                }
-            }
-            else
-            {
-                DrawAmount(358,88,craftItemAm3);
-            }
-        }
-    }
-
-    if(chestEn == true)
-    {
-        for(int i = 0; i <= 2; i++)
-        {
-            for(int j = 0; j <= 8; j++)
-            {
-                if(UseChest->chestSlotId[i*9+j] != -1 && UseChest->chestSlotAm[i*9+j] > 1)
-                {
-                    if(IsItemId(UseChest->chestSlotId[i*9+j]))
-                    {
-                        if(mWorld->DurabilityPointsItem(UseChest->chestSlotId[i*9+j]) == -1)
-                        {
-                            DrawAmount(106+j*36,52+i*36,UseChest->chestSlotAm[i*9+j]);
-                        }
-                    }
-                    else
-                    {
-                        DrawAmount(106+j*36,52+i*36,UseChest->chestSlotAm[i*9+j]);
-                    }
-                }
-            }
-        }
-    }
-
-    if(furnaceEn == true)
-    {
-        if(UseFurnace->furnaceSlotId[0] != -1 && UseFurnace->furnaceSlotAm[0] > 1)
-        {
-            if(IsItemId(UseFurnace->furnaceSlotId[0]))
-            {
-                if(mWorld->DurabilityPointsItem(UseFurnace->furnaceSlotId[0]) == -1)
-                {
-                    DrawAmount(214,52,UseFurnace->furnaceSlotAm[0]);
-                }
-            }
-            else
-            {
-                 DrawAmount(214,52,UseFurnace->furnaceSlotAm[0]);
-            }
-        }
-        if(UseFurnace->furnaceSlotId[1] != -1 && UseFurnace->furnaceSlotAm[1] > 1)
-        {
-            if(IsItemId(UseFurnace->furnaceSlotId[1]))
-            {
-                if(mWorld->DurabilityPointsItem(UseFurnace->furnaceSlotId[1]) == -1)
-                {
-                    DrawAmount(214,124,UseFurnace->furnaceSlotAm[1]);
-                }
-            }
-            else
-            {
-                DrawAmount(214,124,UseFurnace->furnaceSlotAm[1]);
-            }
-        }
-        if(UseFurnace->furnaceSlotId[2] != -1 && UseFurnace->furnaceSlotAm[2] > 1)
-        {
-            DrawAmount(322,88,UseFurnace->furnaceSlotAm[2]);
+            if(InvGuiShowCount(mWorld, mWorld->invId[27+k], mWorld->invAm[27+k]))
+                InvGuiDrawCount(108.0f + (11.0f + k * 20.0f) * (264.0f / 182.0f), 230.0f, mWorld->invAm[27+k], 12.0f);
         }
     }
     sceGuDisable(GU_BLEND);
@@ -13801,9 +13946,8 @@ void StatePlay::Draw(StateManager* sManager)
     // or furnace) and armorEn replaces the player grid with the 2x2 armour grid, and each of those
     // uses its own index formula -- *9 for the inventory and chest, *2 and *3 for the craft grids,
     // *2 + invXPosition for armour, and a bare invYPosition for the furnace. The two crafting OUTPUTS
-    // are deliberately absent: they sit at x 151 while the cursor stops at 115, so it can never rest
-    // on one (they are taken with a button press instead, whatever the cursor is over).
-    if(invEn == true || craft3xEn == true || chestEn == true || furnaceEn == true || armorEn == true)
+    // are the last column of their panel and are handled by InvCursorOnOutput below.
+    if((invEn == true || craft3xEn == true || showChestPanel == true || furnaceEn == true || armorEn == true) && invOnSlot)
     {
         int hoverId = -1;
         if(armorEn == true)
@@ -13819,11 +13963,17 @@ void StatePlay::Draw(StateManager* sManager)
                 hoverId = mWorld->armorId[armorIdx];
             }
         }
+        else if(InvCursorOnOutput())
+        {
+            if(invEn == true)          hoverId = craftItemId;
+            else if(craft3xEn == true) hoverId = craftItemId3;
+            else if(furnaceEn == true) hoverId = UseFurnace->furnaceSlotId[2];
+        }
         else if(upEn == 1)
         {
             if(invEn == true)          hoverId = craftSlotId[invYPosition*2 + invXPosition];
             else if(craft3xEn == true) hoverId = craftSlotId3[invYPosition*3 + invXPosition];
-            else if(chestEn == true)   hoverId = UseChest->chestSlotId[invYPosition*9 + invXPosition];
+            else if(showChestPanel == true)   hoverId = UseChest->chestSlotId[invYPosition*9 + invXPosition];
             else if(furnaceEn == true) hoverId = UseFurnace->furnaceSlotId[invYPosition];
         }
         else
@@ -13845,15 +13995,15 @@ void StatePlay::Draw(StateManager* sManager)
             {
                 mRender->SetFontStyle(0.5f,GU_COLOR(1,1,1,1),GU_COLOR(0.15f,0.15f,0.15f,1),0x00000200);
                 float hoverNameW = (float)mRender->GetTextWidth(hoverName.c_str());
-                float hoverX = GuiHoverLabelX(selectInvSprite->GetPositionX(),hoverNameW);
-                float hoverY = GuiHoverLabelY(selectInvSprite->GetPositionY());
+                float hoverX = GuiHoverLabelX(invSlotX,hoverNameW);
+                float hoverY = GuiHoverLabelY(invSlotY);
                 mRender->DebugPrint((int)hoverX,(int)hoverY,"%s",hoverName.c_str());
                 mRender->SetFontStyle(0.345f,0xFFFFFFFF,0,0x00000200);
             }
         }
     }
 
-    if(invEn == false && craft3xEn == false && chestEn == false && furnaceEn == false && menuState == 0)
+    if(invEn == false && craft3xEn == false && showChestPanel == false && furnaceEn == false && menuState == 0)
     {
         if(tickShowSlotName > 0.0f)
         {
@@ -13920,32 +14070,148 @@ void StatePlay::Draw(StateManager* sManager)
         {
             tutorialTimer -= dt;
         }
+#if MC_TEST_ITEMS
+        if(gTutorialPin) tutorialTimer = 5.0f; // test marker: hold the tooltip on screen for capture
+#endif
         if(tutorialTimer > 0.0f)
         {
-            if(tutorialTimer > 9.0f && tutorialTimer <= 10.0f)
-            {
-                mRender->SetFontStyle(0.5f,GU_COLOR(1,1,1,10.0f-tutorialTimer),GU_COLOR(1,1,1,10.0f-tutorialTimer),0x00000000);
-            }
-            if(tutorialTimer > 1.0f && tutorialTimer <= 9.0f)
-            {
-                mRender->SetFontStyle(0.5f,GU_COLOR(1,1,1,1),GU_COLOR(1,1,1,1),0x00000000);
-            }
-            if(tutorialTimer <= 1.0f)
-            {
-                mRender->SetFontStyle(0.5f,GU_COLOR(1,1,1,tutorialTimer),GU_COLOR(1,1,1,tutorialTimer),0x00000000);
-            }
+            // Fade in over the first second, out over the last.
+            float tutA = 1.0f;
+            if(tutorialTimer > 9.0f)       tutA = 10.0f - tutorialTimer;
+            else if(tutorialTimer < 1.0f)  tutA = tutorialTimer;
+            if(tutA < 0.0f) tutA = 0.0f;
+            if(tutA > 1.0f) tutA = 1.0f;
 
-            if(language == ENGLISH)
+            // Legacy-console tooltip: a dark glass box with a light keyline and a title band, the
+            // button prompts as the real glyphs rather than the words "L+R". It was three lines of
+            // plain text in the corner.
+            const float bx = 6.0f, by = 34.0f, bw = 232.0f, bh = 70.0f;
+            sceGuDisable(GU_DEPTH_TEST);
+            sceGuEnable(GU_BLEND);
+            MenuChrome::DrawSolidRect(bx - 1.0f, by - 1.0f, bw + 2.0f, bh + 2.0f, GU_COLOR(0.78f,0.78f,0.78f,0.70f*tutA));
+            MenuChrome::DrawSolidRect(bx, by, bw, bh, GU_COLOR(0.04f,0.04f,0.07f,0.84f*tutA));
+            MenuChrome::DrawSolidRect(bx, by, bw, 18.0f, GU_COLOR(0.22f,0.22f,0.30f,0.92f*tutA));
+            MenuChrome::DrawSolidRect(bx, by + 18.0f, bw, 1.0f, GU_COLOR(0.78f,0.78f,0.78f,0.50f*tutA));
+
+            mRender->SetFontStyle(0.5f,GU_COLOR(1,1,1,tutA),GU_COLOR(0.1f,0.1f,0.1f,tutA),0x00000000);
+            mRender->DebugPrint((int)bx + 8, MenuChrome::BaselineFromTop((int)by + 3), "Tutorial");
+
+            const char* lineOpen = (language == ENGLISH) ? "Open inventory" : "Otkr@t$ inventar$";
+            const char* lineDrop = (language == ENGLISH) ? "Drop item"      : "V@brosit$ predmet";
+            const float row1 = by + 24.0f, row2 = by + 46.0f;
+
+            // Glyphs only while the box is mostly opaque: they have no alpha of their own.
+            if(tutA > 0.6f)
             {
-                mRender->DebugPrint(5,40,"Tutorial");
-                mRender->DebugPrint(5,57,"Press L+R to open inventory");
-                mRender->DebugPrint(5,74,"Press L + Up to drop item");
+                ButtonHints::DrawIcon(ButtonHints::L,  bx + 8.0f,  row1);
+                ButtonHints::DrawIcon(ButtonHints::Plus, bx + 25.0f, row1);
+                ButtonHints::DrawIcon(ButtonHints::R,  bx + 42.0f, row1);
+                ButtonHints::DrawIcon(ButtonHints::L,  bx + 8.0f,  row2);
+                ButtonHints::DrawIcon(ButtonHints::Plus, bx + 25.0f, row2);
+                ButtonHints::DrawIcon(ButtonHints::Up, bx + 42.0f, row2);
             }
-            else
+            mRender->SetFontStyle(0.5f,GU_COLOR(1,1,1,tutA),GU_COLOR(0.1f,0.1f,0.1f,tutA),0x00000000);
+            mRender->DebugPrint((int)bx + 66, MenuChrome::BaselineFromTop((int)row1 + 3), "%s", lineOpen);
+            mRender->DebugPrint((int)bx + 66, MenuChrome::BaselineFromTop((int)row2 + 3), "%s", lineDrop);
+        }
+
+        // Achievement unlocked. The Achievements menu already showed these; nothing told you in the
+        // moment, so an unlock only existed once you went looking.
+        //
+        // A dialog box in the top-right corner, the way the console versions do it, and it is off the
+        // HUD's own furniture on purpose. The first version of this was an 8-pixel ticker in the
+        // strip between the hearts and the hotbar -- which is the xp bar's row, so it covered the
+        // experience bar -- and then a bar above the hearts, which covered the armour row. Neither
+        // was a dialog, and neither had room for a name.
+        //
+        //   hints (L MINE / R USE / START MENU)   y 6..26
+        //   toast box                             y 30..82, x 264..472
+        //   hearts cells                          y 192.7..207.2
+        //
+        // Fades and slides in over 0.45 s, holds, and fades out over 0.7 s. The slide is part of the
+        // animation rather than a separate style: the box comes from the right edge, which is where
+        // the eye is already going because the hints live up there.
+        {
+            Achievements::Stats live;
+            memset(&live, 0, sizeof(live));
+            live.soilPlowed    = mWorld->mainStatistics.soilPlowed;
+            live.badlyFalls    = mWorld->mainStatistics.badlyFalls;
+            live.daysInGame    = mWorld->mainStatistics.daysInGame;
+            live.minutesPlayed = mWorld->mainStatistics.minutesPlayed;
+            live.blocksWalked  = mWorld->mainStatistics.blocksWalked;
+            Achievements::CheckLive(live);
+
+            if(gToastTimer <= 0.0f)
             {
-                mRender->DebugPrint(5,40,"Tutorial");
-                mRender->DebugPrint(5,57,"Najmite L+R ytob@ otkr@t$ inventar$");
-                mRender->DebugPrint(5,74,"Najmite L+vverh ytob@ v@brosit$ predmet");
+                int nextId = -1;
+                if(Achievements::TakeToast(nextId))
+                {
+                    gToastId = nextId;
+                    gToastTimer = 5.0f;
+                }
+            }
+            if(gToastTimer > 0.0f)
+            {
+                gToastTimer -= dt;
+                const float shown = 5.0f - gToastTimer;
+
+                // One ramp drives both the alpha and the slide, so they cannot disagree.
+                float ramp = 1.0f;
+                if(shown < 0.45f)           ramp = shown / 0.45f;
+                else if(gToastTimer < 0.7f) ramp = gToastTimer / 0.7f;
+                if(ramp < 0.0f) ramp = 0.0f;
+                if(ramp > 1.0f) ramp = 1.0f;
+                // Eased so the arrival settles instead of stopping dead.
+                const float ta = ramp * ramp * (3.0f - 2.0f * ramp);
+
+                const float tw = 208.0f, th = 52.0f;
+                const float tx = 480.0f - 8.0f - tw + (1.0f - ta) * 14.0f;
+                const float ty = 30.0f;
+
+                sceGuDisable(GU_DEPTH_TEST);
+                sceGuEnable(GU_BLEND);
+                // Rim OUTSIDE the fill here, because this box is free-standing: nothing of the HUD
+                // sits within a pixel of it, so a border that spreads inward would just eat the
+                // body instead of protecting a neighbour.
+                MenuChrome::DrawSolidRect(tx - 1.0f, ty - 1.0f, tw + 2.0f, th + 2.0f, GU_COLOR(0.86f,0.86f,0.90f,0.65f*ta));
+                MenuChrome::DrawSolidRect(tx, ty, tw, th, GU_COLOR(0.05f,0.05f,0.09f,0.93f*ta));
+                // Header band, then a hairline under it: the LCE dialog shape, reduced to what a
+                // 52-pixel box can hold.
+                MenuChrome::DrawSolidRect(tx + 1.0f, ty + 1.0f, tw - 2.0f, 16.0f, GU_COLOR(0.20f,0.22f,0.32f,0.96f*ta));
+                MenuChrome::DrawSolidRect(tx + 1.0f, ty + 17.0f, tw - 2.0f, 1.0f, GU_COLOR(0.78f,0.78f,0.78f,0.55f*ta));
+
+                const Achievements::Entry& ent = Achievements::GetEntry(gToastId);
+
+                // Icon: the 32x32 atlas cell that matches this achievement, at the body's height.
+                float textX = tx + 8.0f;
+                const int iconTex = TextureHelper::Instance()->GetTexture(TextureHelper::AchievementIcons);
+                if(iconTex >= 0)
+                {
+                    const int cell = Achievements::IconIndex(gToastId);
+                    MenuChrome::DrawTexCell(iconTex, (cell % 8) * 32, (cell / 8) * 32, 32, 32,
+                        tx + 6.0f, ty + 21.0f, 24.0f, 24.0f);
+                    textX = tx + 36.0f;
+                }
+
+                mRender->SetFont(ENGLISH);
+                // BaselineFromTop, not a raw y: DebugPrint takes the baseline and the ENGLISH face
+                // sits its ink above the value it is handed at these sizes.
+                // Centred in the bands they live in, not hung from the top edge: the header band is
+                // 16 px tall with the title's ink about 9 px, so 6 px down puts 4 above and 3 below;
+                // the body is 33 px with the 24 px icon at 21..45, so the name sits on the icon's
+                // centre line instead of level with its top corner.
+                const int headBase = MenuChrome::BaselineFromTop((int)ty + 6, 0.38f);
+                const int nameBase = MenuChrome::BaselineFromTop((int)ty + 28, 0.46f);
+
+                TextScroll::DrawStatic(mRender, (int)tx + 8, headBase, (int)tw - 16, 0.38f,
+                    GU_COLOR(1.0f,0.86f,0.25f,ta), TextScroll::kLeft, "Achievement Unlocked!");
+
+                // Ellipsis rather than a scroll: the popup is only up for five seconds, so a name
+                // that scrolled would be gone before the second half arrived.
+                TextScroll::DrawEllipsis(mRender, (int)textX, nameBase, (int)(tx + tw - 6.0f - textX), 0.46f,
+                    GU_COLOR(1,1,1,ta), TextScroll::kLeft, ent.name);
+
+                mRender->SetDefaultFont();
             }
         }
         mRender->SetFontStyle(0.345f,0xFFFFFFFF,0,0x00000000);
@@ -14067,16 +14333,7 @@ void StatePlay::Draw(StateManager* sManager)
                     mRender->DebugPrint(110,79,"Render Distance: %i",mWorld->mainOptions.horizontalViewDistance);
                 }
 
-                if(mWorld->mainOptions.verticalViewDistance == 1)
-                {
-                    optionsMenuPos == 8 ? RenderManager::InstancePtr()->SetFontStyle(default_size,GU_COLOR(1,1,0,1),0,0x00004000|0x00000200) : RenderManager::InstancePtr()->SetFontStyle(default_size,GU_COLOR(1,1,1,1),0,0x00004000|0x00000200);
-                    mRender->DebugPrint(370,49,"Verticle Render: %i ch",mWorld->mainOptions.verticalViewDistance);
-                }
-                else
-                {
-                    optionsMenuPos == 8 ? RenderManager::InstancePtr()->SetFontStyle(default_size,GU_COLOR(1,1,0,1),0,0x00004000|0x00000200) : RenderManager::InstancePtr()->SetFontStyle(default_size,GU_COLOR(1,1,1,1),0,0x00004000|0x00000200);
-                    mRender->DebugPrint(370,49,"Verticle Render: %i chs",mWorld->mainOptions.verticalViewDistance);
-                }
+                // Vertical Render removed (always full height)
 
 
                 switch(mWorld->mainOptions.difficult)
@@ -14187,12 +14444,12 @@ void StatePlay::Draw(StateManager* sManager)
             mRender->SetFontStyle(default_size ,GU_COLOR(1,1,1,1),0,0x00000000|0x00004000);
             if(language == ENGLISH)
             {
-                selectPos == 0 ? DrawText(240,79,GU_COLOR(1,1,0,1),default_size,"Resume Game") : DrawText(240,79,GU_COLOR(1,1,1,1),default_size,"Resume Game");
-                selectPos == 1 ? DrawText(240,109,GU_COLOR(1,1,0,1),default_size,"Help & Options") : DrawText(240,109,GU_COLOR(1,1,1,1),default_size,"Help & Options");
-                selectPos == 2 ? DrawText(240,139,GU_COLOR(1,1,0,1),default_size,"Leaderboards") : DrawText(240,139,GU_COLOR(1,1,1,1),default_size,"Leaderboards");
-                selectPos == 3 ? DrawText(240,169,GU_COLOR(1,1,0,1),default_size,"Save Game") : DrawText(240,169,GU_COLOR(1,1,1,1),default_size,"Save Game");
-				selectPos == 4 ? DrawText(240,199,GU_COLOR(1,1,0,1),default_size,"Save & Exit Game") : DrawText(240,199,GU_COLOR(1,1,1,1),default_size,"Save & Exit Game");
-				selectPos == 5 ? DrawText(240,229,GU_COLOR(1,1,0,1),default_size,"Exit Game") : DrawText(240,229,GU_COLOR(1,1,1,1),default_size,"Exit Game");
+                selectPos == 0 ? DrawText(240,78,GU_COLOR(1,1,0,1),default_size,"Resume Game") : DrawText(240,78,GU_COLOR(1,1,1,1),default_size,"Resume Game");
+                selectPos == 1 ? DrawText(240,108,GU_COLOR(1,1,0,1),default_size,"Help & Options") : DrawText(240,108,GU_COLOR(1,1,1,1),default_size,"Help & Options");
+                selectPos == 2 ? DrawText(240,138,GU_COLOR(1,1,0,1),default_size,"Leaderboards") : DrawText(240,138,GU_COLOR(1,1,1,1),default_size,"Leaderboards");
+                selectPos == 3 ? DrawText(240,168,GU_COLOR(1,1,0,1),default_size,"Save Game") : DrawText(240,168,GU_COLOR(1,1,1,1),default_size,"Save Game");
+				selectPos == 4 ? DrawText(240,198,GU_COLOR(1,1,0,1),default_size,"Save & Exit Game") : DrawText(240,198,GU_COLOR(1,1,1,1),default_size,"Save & Exit Game");
+				selectPos == 5 ? DrawText(240,228,GU_COLOR(1,1,0,1),default_size,"Exit Game") : DrawText(240,228,GU_COLOR(1,1,1,1),default_size,"Exit Game");
             }
         }
     }
@@ -14287,69 +14544,79 @@ void StatePlay::Draw(StateManager* sManager)
     if(menuState == 0)
         mChat.Draw(mRender);
 
-    // The purple wash while a portal pulls the player through.
-    //
-    // Drawn as a screen-space quad rather than with Sprite. Sprite works in GU_TRANSFORM_3D, so it goes
-    // through the model matrix, while everything else on this screen -- the hotbar, the xp bar, the
-    // chat, the debug dim -- is 2D and bypasses it. A 2D quad also lets the 16x16 texture be stretched
-    // over the whole screen by giving the vertices the full screen rectangle and the texels only 0..16.
-    // advancedBlit cannot express that (it maps texels onto pixels one to one, which is why the xp bar
-    // has to be a native 480x272 image), and a Sprite would need a 30x17 scale that the model matrix
-    // then displaces.
-    //
-    // The blend function is set here rather than trusting whatever the world pass left behind: the
-    // transparent chunk pass and parts of the HUD switch between additive, inverted and straight alpha,
-    // and depth test is turned off here so the wash covers the world instead of being culled by it.
-    const float portalOverlay = mWorld->GetPortalOverlayAlpha();
-    if(portalOverlay > 0.0f)
-    {
-        // Diagnostic, so a run can prove the wash was both reached and drawn instead of the question
-        // being settled from a screenshot. Logged on the crossing of half, and re-armed below a fifth so
-        // a second portal logs again -- otherwise this is 120 lines per transition.
-        static bool sLoggedPortalWash = false;
-        if(portalOverlay > 0.5f && sLoggedPortalWash == false)
-        {
-            MC_DEBUG_LOG("portal wash reached alpha=%.2f\n", portalOverlay);
-            sLoggedPortalWash = true;
-        }
-        else if(portalOverlay < 0.2f)
-        {
-            sLoggedPortalWash = false;
-        }
-
-        if(portalFadeTex < 0)
-            portalFadeTex = TextureHelper::Instance()->GetTexture(TextureHelper::PortalFade);
-
-        if(portalFadeTex >= 0)
-        {
-            // Texturing is not switched on by SetTextureModeulate, only bound, and the HUD leaves it off
-            // in places -- the xp bar's full-screen blit turns it back off immediately after itself.
-            // Without this the quad modulates by nothing and reads as a white wash instead of purple.
-            DrawPlaceTexture(true);
-            TextureManager::Instance()->SetTextureModeulate(portalFadeTex);
-
-            sceGuDisable(GU_DEPTH_TEST);
-            sceGuEnable(GU_BLEND);
-            sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
-            sceGuColor(GU_COLOR(1, 1, 1, portalOverlay));
-
-            // GU_SPRITES with two vertices, which is the call advancedBlit uses for every 2D blit in the
-            // HUD and the one the xp bar fills the screen with, rather than a four-vertex triangle strip.
-            // The sprite is the screen rectangle and its corners carry texels 0 and 16, which is how the
-            // whole 16x16 texture is stretched across 480x272.
-            TexturesPSPVertex16* quad = (TexturesPSPVertex16*)sceGuGetMemory(2 * sizeof(TexturesPSPVertex16));
-            quad[0].u = 0;  quad[0].v = 0;  quad[0].x = 0;         quad[0].y = 0;         quad[0].z = 0;
-            quad[1].u = 16; quad[1].v = 16; quad[1].x = SCR_WIDTH; quad[1].y = SCR_HEIGHT; quad[1].z = 0;
-            sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, 0, quad);
-        }
-    }
-
     // The debug stick's menu, last so it sits over the world, the HUD and the chat. It handles its
     // own depth-test and blend state, the same way the pause menu's button block does.
+    // Context hints, top-right: the same slots change meaning with what is targeted
+    // (a villager in the use ray turns PLACE into TRADE). Suppressed under any panel.
+    if(menuState == 0 && invEn == false && craft3xEn == false && showChestPanel == false && furnaceEn == false &&
+       tradeScreen.IsOpen() == false && debugMenu.IsOpen() == false && mWorld->HP > 0 &&
+       tutorialTimer <= 0.0f && WorldThumbShooting() == false) // the tutorial tooltip is teaching the same buttons; show one or the other
+    {
+        bool villagerTarget = false;
+        Vector3 hintDir = fppCam->m_vView - fppCam->m_vPosition;
+        hintDir.normalize();
+        Villager* hintTrader = mWorld->AsVillager(FindMobForUse(mWorld, fppCam->m_vPosition, hintDir, 5.0f));
+        villagerTarget = (hintTrader != NULL && hintTrader->CanTrade());
+        const bool held = mWorld->invId[27 + barPosition] > 0;
+        // Icons follow the settings' keybinds (13 mine, 14 place, 15 menu), so a
+        // remapped button is the one the hint shows. Drop is raw Up + the place
+        // binding, which is what the drop code actually tests.
+        const int mineIcon = ButtonHints::IconForButton(InputHelper::Instance()->getButtonToAction(13));
+        const int placeIcon = ButtonHints::IconForButton(InputHelper::Instance()->getButtonToAction(14));
+        const int menuIcon = ButtonHints::IconForButton(InputHelper::Instance()->getButtonToAction(15));
+        ButtonHints::Item hints[6];
+        int n = 0;
+        if(villagerTarget)
+        {
+            hints[n++] = (ButtonHints::Item){placeIcon, -1, "TRADE"};
+        }
+        else
+        {
+            hints[n++] = (ButtonHints::Item){mineIcon, -1, "MINE"};
+            hints[n++] = (ButtonHints::Item){placeIcon, -1, held ? "PLACE" : "USE"};
+        }
+        if(held)
+        {
+            hints[n++] = (ButtonHints::Item){ButtonHints::Up, -1, NULL};
+            hints[n++] = (ButtonHints::Item){ButtonHints::Plus, -1, NULL};
+            hints[n++] = (ButtonHints::Item){placeIcon, -1, "DROP"};
+        }
+        hints[n++] = (ButtonHints::Item){menuIcon, -1, "MENU"};
+        ButtonHints::DrawHintBar(474.0f - (float)ButtonHints::HintBarWidth(hints, n), 6.0f, hints, n);
+    }
+
+    tradeScreen.Render(mRender, texture, barItems);
     debugMenu.Render(mRender);
 
-    //end frame
+    } // !panoramaCapture.Active() — world-only while capturing title faces
+
+    //end frame (skipped when TakeScreenshot already swapped for a panorama face)
+    if(panoramaPresented == false)
     mRender->EndFrame();
+
+    if(sShotMode != 0)
+    {
+        sShotLeft -= dt;
+        if(sShotLeft > 0.0f)
+            return;
+        const int mode = sShotMode;
+        sShotMode = 0;
+        sShotLeft = 0.0f;
+        mWorld->mainOptions.guiDrawing = sSavedGui;
+        WorldThumbGrabFrame();
+        WorldThumbSave(saveFileName.c_str());
+        if(mode == 2)
+        {
+            mSoundMgr->StopAmbient();
+            mSoundMgr->StopDiskTrack();
+        }
+        mWorld->SaveCompressedWorld(saveFileName.c_str());
+        if(mode == 2)
+        {
+            sManager->PopState();
+            return;
+        }
+    }
 }
 
 //additional functions
@@ -14461,63 +14728,19 @@ bool StatePlay::TryToMove(Vector3 moveVector,float dt)
         return true;
     }
 
-    int cameraAngle = (int)fppCam->horAngle;
-    if(moveForward)
+    // On a ladder, any blocked move climbs — look direction does not matter.
+    // That is what lets you turn toward a roof at the top and step onto it.
+    if(mWorld->PlayerCollisionWithLadder(playerPosition))
     {
-        if(mWorld->GetBlock(playerPosition.x,playerPosition.y-1.55f,playerPosition.z) == Ladder1::getID())
-        {
-            if(cameraAngle > 125 && cameraAngle < 235)
-            {
-                if (upperBlock != 0 || lowerBlock != 0 || midBlock != 0)
+        bool destBlocked = mWorld->SolidAtPointForPlayer(movePosition) ||
+                           mWorld->SolidAtPointForPlayer(lowerBodyPoint) ||
+                           mWorld->SolidAtPointForPlayer(midBodyPoint);
+        if(destBlocked)
                 {
                     playerVelocity.y = CLIMBVELOCITY;
-                    if (mWorld->SolidAtPointForPlayer(footPosition))
+            if(mWorld->SolidAtPointForPlayer(footPosition))
                         playerPosition.y += 0.1f;
                     return true;
-                }
-            }
-        }
-
-        if(mWorld->GetBlock(playerPosition.x,playerPosition.y-1.55f,playerPosition.z) == Ladder2::getID())
-        {
-            if(cameraAngle < 55 || cameraAngle > 305)
-            {
-                if (upperBlock != 0 || lowerBlock != 0 || midBlock != 0)
-                {
-                    playerVelocity.y = CLIMBVELOCITY;
-                    if (mWorld->SolidAtPointForPlayer(footPosition))
-                        playerPosition.y += 0.1f;
-                    return true;
-                }
-            }
-        }
-
-        if(mWorld->GetBlock(playerPosition.x,playerPosition.y-1.55f,playerPosition.z) == Ladder3::getID())
-        {
-            if(cameraAngle > 215 && cameraAngle < 325)
-            {
-                if (upperBlock != 0 || lowerBlock != 0 || midBlock != 0)
-                {
-                    playerVelocity.y = CLIMBVELOCITY;
-                    if (mWorld->SolidAtPointForPlayer(footPosition))
-                        playerPosition.y += 0.1f;
-                    return true;
-                }
-            }
-        }
-
-        if(mWorld->GetBlock(playerPosition.x,playerPosition.y-1.55f,playerPosition.z) == Ladder4::getID())
-        {
-            if(cameraAngle > 35 && cameraAngle < 145)
-            {
-                if (upperBlock != 0 || lowerBlock != 0 || midBlock != 0)
-                {
-                    playerVelocity.y = CLIMBVELOCITY;
-                    if (mWorld->SolidAtPointForPlayer(footPosition))
-                        playerPosition.y += 0.1f;
-                    return true;
-                }
-            }
         }
     }
 
@@ -14735,7 +14958,9 @@ static void AutoWalkProgress(float dt, float x, float y, float z, float vx, floa
         // asked = keyHold was consulted that many times this second for fwd/back/left/right; vel = the
         // camera's own horizontal velocity, so a non-zero component with a static position means the
         // input arrived and collision is refusing the move.
-        Aurora::Utils::Logger::Instance()->LogMessage(
+        // Telemetry, not LogMessage: a synced two-file write is ~25 ms, which this probe was adding to
+        // the very frames it exists to measure.
+        Aurora::Utils::Logger::Instance()->LogTelemetryf(
             "walk t=%.1f pos=%.2f,%.2f,%.2f hp=%.1f heading=%d turns=%d asked=%d/%d/%d/%d vel=%.3f,%.3f\n",
             autowalk::t, x, y, z, hp, autowalk::heading, autowalk::stuckCount,
             autowalk::ask[0], autowalk::ask[1], autowalk::ask[2], autowalk::ask[3], vx, vz);
@@ -14828,7 +15053,7 @@ bool StatePlay::keyHold(int currentKey)
         if(dead < 0.0f)
             dead = -dead;
         if(mag < dead)
-            return false;
+    return false;
 
         const float kAnalogDiagonalShare = 0.5f;   // a component this much of the larger axis is a second way
         float axAbs = fabsf(ax);
@@ -14922,9 +15147,12 @@ void StatePlay::OxygenTime()
 
 void StatePlay::HurtPlayer(float damage)
 {
+    if(mWorld->HP<=0)return;
     mSoundMgr->PlayHitSound();
     last_HP = mWorld->HP;
     mWorld->HP -= damage;
+    if(last_HP>0 && mWorld->HP<=0)
+        deathReason=footInLava||headInLava?"Tried to swim in lava":playerVelocity.y < -11?"Fell from a high place":blazeBurn>0?"Burned to death":touchingCactus?"Walked into a cactus":headInWater?"Drowned":"Did not survive";
     mWorld->mainStatistics.damageRecieved += damage;
     // Java: EntityPlayer.damageEntity -> addExhaustion(0.1F). Taking a beating is hungry work.
     mWorld->AddExhaustion(EXHAUST_DAMAGE);
@@ -14939,9 +15167,17 @@ void StatePlay::HurtPlayer(float damage)
 
 void StatePlay::HurtPlayerConsiderArmor(float damage)
 {
+    if(mWorld->HP<=0)return;
     mSoundMgr->PlayHitSound();
     last_HP = mWorld->HP;
     mWorld->HP -= damage*(1.0f-(mWorld->AP/25.0f));
+    if(last_HP>0 && mWorld->HP<=0)
+        deathReason=mWorld->kickedBy==3?"Hit by a Blaze fireball":
+                    mWorld->kickedBy==4?"Blown up by a Ghast":
+                    mWorld->kickedBy==5?"Slain by a Magma Cube":
+                    mWorld->kickedBy==6?"Slain by a Zombie Pigman":
+                    mWorld->kickedBy==7?"Slain by a Blaze":
+                    mWorld->kickedBy==2?"Caught in an explosion":"Slain in combat";
     mWorld->mainStatistics.damageRecieved += damage*(1.0f-(mWorld->AP/25.0f));
 
     if(mWorld->HP > 0)
@@ -14988,8 +15224,7 @@ void StatePlay::FireBowArrow()
 
     mSoundMgr->PlayBowSound();
 
-    animGo = true;
-    animDest = 0.0f;
+    handMotion.swing();
 }
 
 void StatePlay::PutInInventory(int id, int num, bool st)
@@ -15060,9 +15295,80 @@ void StatePlay::PutInInventory(int id, int num, bool st)
     }
 }
 
+void StatePlay::TeleportPlayer(float x, float y, float z)
+{
+    if(mWorld == NULL || fppCam == NULL)
+        return;
+
+    if(y < 0.0f)
+        y = (float)mWorld->groundHeightWater((int)x, (int)z) + mWorld->playerGrowth - 0.05f + 1.0f;
+    if(mWorld->BlockSolid(x, y - 1.2f, z) || mWorld->BlockSolid(x, y, z))
+        y = (float)mWorld->groundHeightWater((int)x, (int)z) + mWorld->playerGrowth - 0.05f + 1.0f;
+
+    playerPosition = newPlayerPos = oldPlayerPos = Vector3(x, y, z);
+    mWorld->UpdatePlayerZoneBB(playerPosition);
+    fppCam->PositionCamera(playerPosition.x, playerPosition.y, playerPosition.z,
+                           playerPosition.x, playerPosition.y, playerPosition.z - 5.0f,
+                           0.0f, 1.0f, 0.0f);
+    fppCam->RotateView(0, 0, 90, 0);
+    fppCam->upDownAngle = 0;
+    fppCam->horAngle = 270;
+    fppCam->RebuildView();
+    bodyYaw = 270.0f;
+    headYawOffset = 0.0f;
+
+    int chunkTarget = mWorld->getChunkId(playerPosition - Vector3(0, -1.75, 0));
+    mWorld->RebuildFullMeshChunkNow(chunkTarget);
+    mWorld->rebuildNearestChunksNow(chunkTarget, playerPosition);
+}
+
+void StatePlay::ApplyPendingDebugTeleport()
+{
+    if(mWorld == NULL || !mWorld->debugTpPending)
+        return;
+    mWorld->debugTpPending = false;
+    TeleportPlayer(mWorld->debugTpDest.x, mWorld->debugTpDest.y, mWorld->debugTpDest.z);
+}
+
+void StatePlay::OpenWorldDebugMenu()
+{
+#if MC_DEBUG_MODE
+    std::vector<std::string> options;
+    options.push_back("Teleport to village");
+    options.push_back("Teleport to spawn");
+    options.push_back("Force village here");
+    options.push_back("Show position / seed");
+    options.push_back("Capture title panorama");
+    debugTarget = NULL;
+    debugWorldMenu = true;
+    debugMenu.Open("World debug", options);
+    mSoundMgr->PlayMenuSound2();
+#endif
+}
+
+void StatePlay::StartPanoramaCapture()
+{
+    if(mWorld == NULL || fppCam == NULL || mRender == NULL || panoramaCapture.Active())
+        return;
+    panoramaCapture.Start(fppCam, mWorld->mainOptions.guiDrawing, mWorld->mainOptions.fov,
+                          mRender->fovv, thirdPersonView);
+    RenderManager::InstancePtr()->SetPerspective(0, 480.0f / 272.0f, 0.18f, 1000.f);
+    mChat.AddLine("Capturing title panorama (6 faces)...", 1.0f, 1.0f, 0.4f);
+}
+
+void StatePlay::FinishPanoramaCapture()
+{
+    if(mWorld == NULL || mRender == NULL)
+        return;
+    panoramaCapture.Finish(fppCam, mWorld->mainOptions.guiDrawing, mWorld->mainOptions.fov,
+                           mRender->fovv, thirdPersonView);
+    mChat.AddLine("Saved ms0:/PICTURE/mcpsp_panorama_0..5.png", 1.0f, 1.0f, 0.4f);
+    mChat.AddLine("Run tools/make-panorama-faces.py on those shots", 0.8f, 0.9f, 1.0f);
+}
+
 // Right-click with the debug stick in hand. Finds whatever is being aimed at and asks it to describe
 // its own debug menu; nothing is assumed about the mob here, which is what makes this work for a
-// block later without touching this function.
+// block later without touching this function. Aimed at empty air, it opens the world debug menu.
 void StatePlay::CheckDebugStickUse()
 {
     if(mWorld == NULL || fppCam == NULL)
@@ -15077,7 +15383,7 @@ void StatePlay::CheckDebugStickUse()
     LameMob* mob = FindMobForUse(mWorld, fppCam->m_vPosition, dir, 5.0f);
     if(mob == NULL)
     {
-        mChat.AddLine("Debug stick: nothing to point it at", 1.0f, 0.6f, 0.3f);
+        OpenWorldDebugMenu();
         return;
     }
 
@@ -15091,6 +15397,7 @@ void StatePlay::CheckDebugStickUse()
     // Held, not passed: the menu closes the moment the player picks something, and the action then
     // has to be applied to the same mob on a later frame.
     debugTarget = mob;
+    debugWorldMenu = false;
     debugMenu.Open(mob->debugName, options);
     mSoundMgr->PlayMenuSound2();
 }
@@ -15105,9 +15412,67 @@ void StatePlay::ApplyDebugMenuResult()
     if(picked == DebugMenu::RESULT_CANCELLED)
     {
         debugTarget = NULL;
+        debugWorldMenu = false;
         return;
     }
 
+#if MC_DEBUG_MODE
+    if(debugWorldMenu)
+    {
+        debugWorldMenu = false;
+        if(picked == 0)
+        {
+            if(mWorld->lastVillageValid)
+                TeleportPlayer((float)mWorld->lastVillageX + 0.5f,
+                               (float)mWorld->lastVillageY + mWorld->playerGrowth - 0.05f,
+                               (float)mWorld->lastVillageZ + 0.5f);
+            else
+                mChat.AddLine("No village yet. Choose Force village here.", 1.0f, 0.6f, 0.3f);
+        }
+        else if(picked == 1)
+        {
+            Vector3 s = mWorld->playerSpawnPointPosition;
+            TeleportPlayer(s.x, s.y, s.z);
+        }
+        else if(picked == 2)
+        {
+            if(mWorld->worldGen)
+            {
+                mWorld->worldGen->DebugPlaceAt(mWorld, (int)playerPosition.x, (int)playerPosition.z);
+                mWorld->SetAllChunksToUpdate();
+                if(mWorld->lastVillageValid)
+                {
+                    char buf[80];
+                    sprintf(buf, "Village at %d, %d, %d",
+                            mWorld->lastVillageX, mWorld->lastVillageY, mWorld->lastVillageZ);
+                    mChat.AddLine(buf, 1.0f, 1.0f, 0.4f);
+                    TeleportPlayer((float)mWorld->lastVillageX + 0.5f,
+                                   (float)mWorld->lastVillageY + mWorld->playerGrowth - 0.05f,
+                                   (float)mWorld->lastVillageZ + 0.5f);
+                }
+            }
+        }
+        else if(picked == 3)
+        {
+            char buf[96];
+            sprintf(buf, "Pos %.0f, %.0f, %.0f  seed %u",
+                    playerPosition.x, playerPosition.y, playerPosition.z, mWorld->worldSeed);
+            mChat.AddLine(buf, 1.0f, 1.0f, 0.4f);
+            if(mWorld->lastVillageValid)
+            {
+                sprintf(buf, "Village well %d, %d, %d",
+                        mWorld->lastVillageX, mWorld->lastVillageY, mWorld->lastVillageZ);
+                mChat.AddLine(buf, 1.0f, 1.0f, 0.4f);
+            }
+        }
+        else if(picked == 4)
+        {
+            StartPanoramaCapture();
+        }
+        return;
+    }
+
+#endif
     if(debugTarget != NULL)
     {
         // The mob may have been destroyed between opening the menu and choosing. The world is frozen
@@ -15126,6 +15491,8 @@ void StatePlay::ApplyDebugMenuResult()
             if((LameMob*)mWorld->mSheeps[i] == debugTarget) live = true;
         for(unsigned int i = 0; i < mWorld->mChickens.size(); i++)
             if((LameMob*)mWorld->mChickens[i] == debugTarget) live = true;
+        for(unsigned int i = 0; i < mWorld->mVillagers.size(); i++)
+            if((LameMob*)mWorld->mVillagers[i] == debugTarget) live = true;
         for(unsigned int i = 0; i < mWorld->mSpiders.size(); i++)
             if((LameMob*)mWorld->mSpiders[i] == debugTarget) live = true;
         for(unsigned int i = 0; i < mWorld->mCreepers.size(); i++)
@@ -15148,8 +15515,10 @@ bool StatePlay::WorldRunning()
     // mobs kept ticking in Draw. Every one of those guards now asks this instead.
     //
     // menuState stays 0 while the debug menu is up, so the world still renders; only its simulation
-    // is held.
-    return menuState == 0 && debugMenu.IsOpen() == false;
+    // is held. The trade screen does not hold it: Java trades with the world running, which is what
+    // lets a zombie interrupt a trade.
+    return menuState == 0 && debugMenu.IsOpen() == false && panoramaCapture.FreezeWorld() == false
+        && WorldThumbShooting() == false;
 }
 
 #if MC_PERF_PROBE
@@ -15322,7 +15691,7 @@ void StatePlay::PerfProbeSelfTest()
         const int N_F = 5;
         t0 = PerfProbeNow();
         for(int i = 0; i < N_F; i++)
-            mWorld->RebuildFullMeshChunk(cid);
+            mWorld->RebuildFullMeshChunkNow(cid);
         t1 = PerfProbeNow();
         usMeshFull = (t1 - t0) / (unsigned int)N_F;
 
@@ -15428,76 +15797,516 @@ void StatePlay::DrawText2(int x,int y, unsigned int color, float size, const cha
     RenderManager::InstancePtr()->DebugPrint(x,y,"%s",cbuffer);
 }
 
-void StatePlay::UpdateInvCursorPos()
+// The creative catalog's free analog mouse, for the container panels: the stick moves the pointer,
+// and it stays where it was left -- even past the panel edge -- until a switch key hands control back
+// to the grid cursor. The deadzone is the catalog's, wider than the camera's, so a worn stick cannot
+// walk the cursor across the grid by itself.
+void StatePlay::InvUpdateAnalogMouse()
 {
-    if(armorEn)
+    const float kDeadzone = 0.28f;
+    float ax = 0.0f, ay = 0.0f;
+    mSystemMgr->GetAnalogDeadzone(kDeadzone, ax, ay);
+    if(ax == 0.0f && ay == 0.0f)
     {
-        selectInvSprite->SetPosition(GuiSlotX(guiInvW, guiScale, 7.0f + invXPosition * 54.0f), GuiSlotY(guiInvH, guiScale, 4.0f + invYPosition * 36.0f));
+        // The pointer stays where the stick left it. It used to snap back to the nearest slot the
+        // moment the stick centred, which pulled a stack carried past the panel edge back onto the
+        // grid -- the whole point of the free pointer is that it can sit outside the window.
+        if(invMouseFree)
+            InvPickSlotFromMouse();
         return;
     }
-    if(upEn)
+    if(invMouseFree == false)
     {
-        if(invEn)
-        {
-            selectInvSprite->SetPosition(GuiSlotX(guiInvW, guiScale, 97.0f + invXPosition * 18.0f), GuiSlotY(guiInvH, guiScale, 14.0f + invYPosition * 18.0f));
-            return;
-        }
-        if(craft3xEn)
-        {
-            selectInvSprite->SetPosition(GuiSlotX(guiCrtW, guiScale, 61.0f + invXPosition * 18.0f), GuiSlotY(guiCrtH, guiScale, 4.0f + invYPosition * 18.0f));
-            return;
-        }
-        if(chestEn)
-        {
-            selectInvSprite->SetPosition(GuiSlotX(guiChtW, guiScale, 7.0f + invXPosition * 18.0f), GuiSlotY(guiChtH, guiScale, 4.0f + invYPosition * 18.0f));
-            return;
-        }
-        if(furnaceEn)
-        {
-            selectInvSprite->SetPosition(GuiSlotX(guiFurW, guiScale, 61.0f), GuiSlotY(guiFurH, guiScale, 4.0f + invYPosition * 36.0f));
-            return;
-        }
+        invMouseFree = true;
+        invMouseX = selectInvSprite->GetPositionX();
+        invMouseY = selectInvSprite->GetPositionY();
     }
+    const float speed = 360.0f;
+    invMouseX += ax * speed * dt;
+    invMouseY += ay * speed * dt;
+    // The panels are 350x274 of the 480x272 display, so the pointer is allowed off them: past the
+    // edge it has no slot under it and CROSS drops what it carries.
+    if(invMouseX < 4.0f) invMouseX = 4.0f;
+    if(invMouseX > 476.0f) invMouseX = 476.0f;
+    if(invMouseY < 4.0f) invMouseY = 4.0f;
+    if(invMouseY > 268.0f) invMouseY = 268.0f;
 
-    float w = guiInvW;
-    float h = guiInvH;
-    if(craft3xEn)
-    {
-        w = guiCrtW;
-        h = guiCrtH;
-    }
-    else if(chestEn)
-    {
-        w = guiChtW;
-        h = guiChtH;
-    }
-    else if(furnaceEn)
-    {
-        w = guiFurW;
-        h = guiFurH;
-    }
-    selectInvSprite->SetPosition(GuiSlotX(w, guiScale, 7.0f + invXPosition * 18.0f), GuiPlayerInvSlotY(h, guiScale, invYPosition));
+    InvPickSlotFromMouse();
+    UpdateInvCursorPos();
 }
 
-void StatePlay::DrawAmount(int x,int y, int amount)
+// ---------------------------------------------------------------------------
+// Inventory glue: the state's side of InventoryGui.h.
+// ---------------------------------------------------------------------------
+
+InvPanels StatePlay::InvGeo() const
 {
-	int dozens, units;
+    InvPanels p;
+    p.scale = guiScale;
+    p.invW = guiInvW;  p.invH = guiInvH;
+    p.crtW = guiCrtW;  p.crtH = guiCrtH;
+    p.chtW = guiChtW;  p.chtH = guiChtH;
+    p.furW = guiFurW;  p.furH = guiFurH;
+    return p;
+}
 
-	dozens = floorf(amount / 10.0f);
-	units = amount % 10;
+int StatePlay::InvContainerNow() const
+{
+    if(craft3xEn)  return kContCraftTable;
+    if(chestEn)    return kContChest;
+    if(furnaceEn)  return kContFurnace;
+    return kContInventory;
+}
 
-	RenderManager::InstancePtr()->SetFont(0);
-	if (dozens != 0)
-	{
-		RenderManager::InstancePtr()->SetFontStyle(default_size, GU_COLOR(0.25f, 0.25f, 0.25f, 1.0f), 0, 0x00000400 | 0x00004000);
-		RenderManager::InstancePtr()->DebugPrint(x + 2, y + 2, "%i", dozens);
-		RenderManager::InstancePtr()->SetFontStyle(default_size, GU_COLOR(1.0f, 1.0f, 1.0f, 1.0f), 0, 0x00000400 | 0x00004000);
-		RenderManager::InstancePtr()->DebugPrint(x, y, "%i", dozens);
-	}
+void StatePlay::InvPoint(int region, int col, int row, float& x, float& y) const
+{
+    InvSlotCentre(InvGeo(), region, InvContainerNow(), col, row, x, y);
+}
 
-	RenderManager::InstancePtr()->SetFontStyle(default_size, GU_COLOR(0.25f, 0.25f, 0.25f, 1.0f), 0, 0x00000400 | 0x00004000);
-	RenderManager::InstancePtr()->DebugPrint(x + 14, y + 2, "%i", units);
-	RenderManager::InstancePtr()->SetFontStyle(default_size, GU_COLOR(1.0f, 1.0f, 1.0f, 1.0f), 0, 0x00000400 | 0x00004000);
-	RenderManager::InstancePtr()->DebugPrint(x + 12, y, "%i", units);
-	RenderManager::InstancePtr()->SetDefaultFont();
+// One icon centred on a slot. Blocks are the little cubes, items the flat sprites; both are drawn
+// about the origin the translation sets, which is why every caller can pass the slot centre as it is.
+void StatePlay::DrawInvIcon(int id, float x, float y)
+{
+    if(id == -1)
+            return;
+
+    MatrixPush();
+    MatrixTranslation(Vector3(x, y, 0.0f));
+
+    if(IsBlockId(id))
+    {
+        TextureManager::Instance()->SetTextureModeulate(texture);
+        mWorld->drawHudCubes(id);
+    }
+
+    if(IsItemId(id))
+    {
+        mWorld->ItemHaveTerrainTexture(id) ? TextureManager::Instance()->SetTextureModeulate(texture) : TextureManager::Instance()->SetTextureModeulate(barItems);
+        mWorld->drawHudItems(id);
+    }
+    MatrixPop();
+}
+
+// Is the cursor resting on a crafting output (the 2x2 result, the table's, or the furnace's)? The
+// outputs are one column past the last input column: x 2 for the 2x2 grid, 3 for the table, 1 for the
+// furnace (whose inputs are a single column).
+bool StatePlay::InvCursorOnOutput() const
+{
+    // With the free pointer off every slot box there is no cursor on the output either.
+    if(!invOnSlot)
+        return false;
+    if(!upEn || armorEn)
+        return false;
+    if(invEn)        return invXPosition >= 2;
+    if(craft3xEn)    return invXPosition >= 3;
+    if(furnaceEn)    return invXPosition >= 1;
+    return false;
+}
+
+// Every stack number on the open panel, in one pass. See InvGuiShowCount for which stacks get one.
+void StatePlay::DrawInvCounts()
+{
+    float x, y;
+
+    for(int i = 0; i <= 3; i++)
+    {
+        for(int j = 0; j <= 8; j++)
+        {
+            if(InvGuiShowCount(mWorld, mWorld->invId[i*9+j], mWorld->invAm[i*9+j]))
+            {
+                InvPoint(kInvGrid, j, i, x, y);
+                InvGuiDrawCount(x, y, mWorld->invAm[i*9+j]);
+            }
+        }
+    }
+
+    if(invEn)
+    {
+        for(int i = 0; i <= 1; i++)
+        {
+            for(int j = 0; j <= 1; j++)
+            {
+                if(InvGuiShowCount(mWorld, craftSlotId[i*2+j], craftSlotAm[i*2+j]))
+                {
+                    InvPoint(kInvCraft2, j, i, x, y);
+                    InvGuiDrawCount(x, y, craftSlotAm[i*2+j]);
+                }
+            }
+        }
+        if(InvGuiShowCount(mWorld, craftItemId, craftItemAm))
+        {
+            InvPoint(kInvCraft2Out, 0, 0, x, y);
+            InvGuiDrawCount(x, y, craftItemAm);
+        }
+    }
+
+        if(craft3xEn)
+        {
+        for(int i = 0; i <= 2; i++)
+        {
+            for(int j = 0; j <= 2; j++)
+            {
+                if(InvGuiShowCount(mWorld, craftSlotId3[i*3+j], craftSlotAm3[i*3+j]))
+                {
+                    InvPoint(kInvCraft3, j, i, x, y);
+                    InvGuiDrawCount(x, y, craftSlotAm3[i*3+j]);
+                }
+            }
+        }
+        if(InvGuiShowCount(mWorld, craftItemId3, craftItemAm3))
+        {
+            InvPoint(kInvCraft3Out, 0, 0, x, y);
+            InvGuiDrawCount(x, y, craftItemAm3);
+        }
+    }
+
+        if(chestEn)
+        {
+        for(int i = 0; i <= 2; i++)
+        {
+            for(int j = 0; j <= 8; j++)
+            {
+                if(InvGuiShowCount(mWorld, UseChest->chestSlotId[i*9+j], UseChest->chestSlotAm[i*9+j]))
+                {
+                    InvPoint(kInvChest, j, i, x, y);
+                    InvGuiDrawCount(x, y, UseChest->chestSlotAm[i*9+j]);
+                }
+            }
+        }
+    }
+
+        if(furnaceEn)
+        {
+        for(int s = 0; s <= 1; s++)
+        {
+            if(InvGuiShowCount(mWorld, UseFurnace->furnaceSlotId[s], UseFurnace->furnaceSlotAm[s]))
+            {
+                InvPoint(kInvFurnace, 0, s, x, y);
+                InvGuiDrawCount(x, y, UseFurnace->furnaceSlotAm[s]);
+            }
+        }
+        if(InvGuiShowCount(mWorld, UseFurnace->furnaceSlotId[2], UseFurnace->furnaceSlotAm[2]))
+        {
+            InvPoint(kInvFurnaceOut, 0, 0, x, y);
+            InvGuiDrawCount(x, y, UseFurnace->furnaceSlotAm[2]);
+        }
+    }
+}
+
+// Take whatever the open container is offering as a result -- the 2x2 or 3x3 craft, or the furnace's
+// finished stack -- onto the cursor, using up the ingredients. This is the R shortcut, and it is also
+// what CROSS does when the cursor is resting on the output slot, so the result is a slot like any
+// other and the two ways of taking it cannot disagree.
+void StatePlay::TakeCraftingOutput()
+{
+                    if(invEn == true) // if 2x craft menu is open
+                    {
+                        if(craftItemId != -1) // if craft cell is not empty
+                        {
+                            if(mWorld->mId == craftItemId) // if item in craft cell = item in your mouse
+                            {
+                                if(craftItemSt == 1) // if item in craft cell is stackble
+                                {
+                                    if(mWorld->mAm+craftItemAm <= 64) //if sum of item in you mouse and items in craft cell is lower or equal than 64
+                                    {
+                                        for(int i = 0; i <= 3; i++) // check items in craft menu
+                                        {
+                                            craftSlotAm[i] -= 1;
+                                            if(craftSlotAm[i] == 0) // delete if 0
+                                            {
+                                                craftSlotId[i] = -1;
+                                                craftSlotAm[i] = -1;
+                                                craftSlotSt[i] = 0;
+                                            }
+                                        }
+
+                                        mWorld->mAm += craftItemAm; // item in mouse ++
+                                        mWorld->mainStatistics.itemsCrafted += craftItemAm;
+                                Achievements::OnCrafted(craftItemId);
+
+                                        CraftItem2x2(); // repeat function because in craft menu we can lost items
+                                    }
+                                }
+                            }
+
+                            if(mWorld->mId == -1) //if you haven't mouse item
+                            {
+                                for(int i = 0; i <= 3; i++)
+                                {
+                                    craftSlotAm[i] -= 1;
+                                    if(craftSlotAm[i] == 0)
+                                    {
+                                        craftSlotId[i] = -1;
+                                        craftSlotAm[i] = -1;
+                                        craftSlotSt[i] = 0;
+                                    }
+                                }
+                                mWorld->mId = craftItemId; // mouse item id = id of craft cell item
+                                mWorld->mAm = craftItemAm;
+                                mWorld->mSt = craftItemSt;
+                                mWorld->mainStatistics.itemsCrafted += craftItemAm;
+                                Achievements::OnCrafted(craftItemId);
+
+                                CraftItem2x2();
+
+                            }
+                        }
+                    }
+
+
+                    if(furnaceEn == true)
+                    {
+                        if(UseFurnace->furnaceSlotId[2] != -1)
+                        {
+                            if(mWorld->mId == UseFurnace->furnaceSlotId[2])
+                            {
+                                if(UseFurnace->furnaceSlotSt[2] == 1)
+                                {
+                                    if(mWorld->mAm+UseFurnace->furnaceSlotAm[2] <= 64)
+                                    {
+                                        mWorld->mAm += UseFurnace->furnaceSlotAm[2];
+
+                                        UseFurnace->furnaceSlotAm[2] = -1;
+                                        UseFurnace->furnaceSlotId[2] = -1;
+                                        UseFurnace->furnaceSlotSt[2] = 0;
+                                    }
+                                }
+                            }
+
+                            if(mWorld->mId == -1) //if you haven't mouse item
+                            {
+                                mWorld->mId = UseFurnace->furnaceSlotId[2];
+                                mWorld->mAm = UseFurnace->furnaceSlotAm[2];
+                                mWorld->mSt = UseFurnace->furnaceSlotSt[2];
+
+                                UseFurnace->furnaceSlotId[2] = -1;
+                                UseFurnace->furnaceSlotAm[2] = -1;
+                                UseFurnace->furnaceSlotSt[2] = 0;
+                            }
+                        }
+                    }
+
+
+                    if(craft3xEn == true)
+                    {
+                        if(craftItemId3 != -1)
+                        {
+
+                            if(mWorld->mId == craftItemId3)
+                            {
+                                if(craftItemSt3 == 1)
+                                {
+                                    if(mWorld->mAm+craftItemAm3 <= 64)
+                                    {
+                                        for(int i = 0; i <= 8; i++)
+                                        {
+                                            craftSlotAm3[i] -= 1;
+                                            if(craftSlotAm3[i] == 0)
+                                            {
+                                                craftSlotId3[i] = -1;
+                                                craftSlotAm3[i] = -1;
+                                                craftSlotSt3[i] = 0;
+                                            }
+                                        }
+
+                                        mWorld->mAm += craftItemAm3;
+                                        mWorld->mainStatistics.itemsCrafted += craftItemAm3;
+                                Achievements::OnCrafted(craftItemId3);
+
+                                        CraftItem3x3();
+                                    }
+                                }
+                            }
+
+                            if(mWorld->mId == -1)
+                            {
+                                for(int i = 0; i <= 8; i++)
+                                {
+                                    craftSlotAm3[i] -= 1;
+                                    if(craftSlotAm3[i] == 0)
+                                    {
+                                        craftSlotId3[i] = -1;
+                                        craftSlotAm3[i] = -1;
+                                        craftSlotSt3[i] = 0;
+                                    }
+                                }
+                                mWorld->mId = craftItemId3;
+                                mWorld->mAm = craftItemAm3;
+                                mWorld->mSt = craftItemSt3;
+                                mWorld->mainStatistics.itemsCrafted += craftItemAm3;
+                                Achievements::OnCrafted(craftItemId3);
+
+                                CraftItem3x3();
+                            }
+                        }
+                    }
+}
+
+namespace
+{
+    struct InvPick
+    {
+        float best;
+        int x, y;
+        bool up, armor;
+        bool hit;       // the pointer landed inside at least one slot box
+        float half;     // half a slot in screen pixels; see InvPickSlotFromMouse
+    };
+
+    inline void InvConsider(InvPick& p, float mx, float my, float sx, float sy, int x, int y, bool up, bool armor)
+    {
+        const float dx = mx - sx;
+        const float dy = my - sy;
+        // The pointer must be inside the slot box to pick it. Taking the nearest slot at any
+        // distance kept the highlight glued to a slot while the pointer was off the panel.
+        if(dx < -p.half || dx > p.half || dy < -p.half || dy > p.half)
+            return;
+        const float d = dx * dx + dy * dy;
+        if(d < p.best)
+        {
+            p.best = d;
+            p.x = x;
+            p.y = y;
+            p.up = up;
+            p.armor = armor;
+            p.hit = true;
+        }
+    }
+}
+
+// The slot under the free analog pointer, if any, over every slot of the open panel -- outputs
+// included. Sets invOnSlot: false when the pointer is not inside any slot box (it can be dragged off
+// the panel), in which case the highlight is hidden and CROSS drops the carried stack.
+void StatePlay::InvPickSlotFromMouse()
+{
+    InvPick p;
+    p.best = 1.0e9f;
+    p.x = invXPosition;
+    p.y = invYPosition;
+    p.up = upEn;
+    p.armor = armorEn;
+    p.hit = false;
+    // Slots are 18 texture pixels apart and the sheet is drawn at guiScale, so half a slot is
+    // 9 * guiScale on screen; adjacent boxes tile exactly.
+    p.half = 9.0f * guiScale;
+    float sx, sy;
+
+    for(int i = 0; i <= 3; i++)
+    {
+        for(int j = 0; j <= 8; j++)
+        {
+            InvPoint(kInvGrid, j, i, sx, sy);
+            InvConsider(p, invMouseX, invMouseY, sx, sy, j, i, false, false);
+        }
+    }
+    if(invEn)
+    {
+        for(int i = 0; i <= 1; i++)
+        {
+            for(int j = 0; j <= 1; j++)
+            {
+                InvPoint(kInvCraft2, j, i, sx, sy);
+                InvConsider(p, invMouseX, invMouseY, sx, sy, j, i, true, false);
+                InvPoint(kInvArmor, j, i, sx, sy);
+                InvConsider(p, invMouseX, invMouseY, sx, sy, j, i, false, true);
+            }
+        }
+        InvPoint(kInvCraft2Out, 0, 0, sx, sy);
+        InvConsider(p, invMouseX, invMouseY, sx, sy, 2, 0, true, false);
+    }
+    if(craft3xEn)
+    {
+        for(int i = 0; i <= 2; i++)
+        {
+            for(int j = 0; j <= 2; j++)
+            {
+                InvPoint(kInvCraft3, j, i, sx, sy);
+                InvConsider(p, invMouseX, invMouseY, sx, sy, j, i, true, false);
+            }
+        }
+        InvPoint(kInvCraft3Out, 0, 0, sx, sy);
+        InvConsider(p, invMouseX, invMouseY, sx, sy, 3, 1, true, false);
+    }
+    if(chestEn)
+    {
+        for(int i = 0; i <= 2; i++)
+        {
+            for(int j = 0; j <= 8; j++)
+            {
+                InvPoint(kInvChest, j, i, sx, sy);
+                InvConsider(p, invMouseX, invMouseY, sx, sy, j, i, true, false);
+            }
+        }
+    }
+    if(furnaceEn)
+    {
+        for(int i = 0; i <= 1; i++)
+        {
+            InvPoint(kInvFurnace, 0, i, sx, sy);
+            InvConsider(p, invMouseX, invMouseY, sx, sy, 0, i, true, false);
+        }
+        InvPoint(kInvFurnaceOut, 0, 0, sx, sy);
+        InvConsider(p, invMouseX, invMouseY, sx, sy, 1, 0, true, false);
+    }
+
+    invOnSlot = p.hit;
+    invXPosition = p.x;
+    invYPosition = p.y;
+    upEn = p.up;
+    armorEn = p.armor;
+}
+
+void StatePlay::UpdateInvCursorPos()
+{
+    float x = 0.0f, y = 0.0f;
+    if(armorEn)
+    {
+        InvPoint(kInvArmor, invXPosition, invYPosition, x, y);
+    }
+    else if(upEn && invEn)
+    {
+        if(invXPosition >= 2)   InvPoint(kInvCraft2Out, 0, 0, x, y);
+        else                    InvPoint(kInvCraft2, invXPosition, invYPosition, x, y);
+    }
+    else if(upEn && craft3xEn)
+    {
+        if(invXPosition >= 3)   InvPoint(kInvCraft3Out, 0, 0, x, y);
+        else                    InvPoint(kInvCraft3, invXPosition, invYPosition, x, y);
+    }
+    else if(upEn && chestEn)
+    {
+        InvPoint(kInvChest, invXPosition, invYPosition, x, y);
+    }
+    else if(upEn && furnaceEn)
+    {
+        if(invXPosition >= 1)   InvPoint(kInvFurnaceOut, 0, 0, x, y);
+        else                    InvPoint(kInvFurnace, 0, invYPosition, x, y);
+    }
+    else
+    {
+        InvPoint(kInvGrid, invXPosition, invYPosition, x, y);
+    }
+    invSlotX = x;
+    invSlotY = y;
+    // The highlight snaps to the slot; the pointer itself stays on the free cursor so it can be
+    // dragged past the panel edge. The carried stack follows the highlight (see InvCarriedPos), so
+    // this sprite is what tells the drawn item where "off the panel" is.
+    if(invMouseFree)
+        selectInvSprite->SetPosition(invMouseX, invMouseY);
+    else
+        selectInvSprite->SetPosition(x, y);
+}
+
+// Where the stack on the cursor is drawn: the slot centre while the pointer is over one, and the raw
+// pointer everywhere else. Shared by the icon and its count label so the two can never separate.
+void StatePlay::InvCarriedPos(float& x, float& y) const
+{
+    if(invOnSlot)
+    {
+        x = invSlotX;
+        y = invSlotY;
+        return;
+    }
+    x = selectInvSprite->GetPositionX();
+    y = selectInvSprite->GetPositionY();
 }

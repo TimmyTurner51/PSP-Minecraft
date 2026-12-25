@@ -96,6 +96,7 @@ namespace Aurora
 			// Camera roll, in radians, about the view direction. The portal's wobble is the only thing
 			// that sets it; RebuildView leaves it alone so a caller can set it and rebuild.
 			float rollAngle;
+            float portalPhase = 0.0f, portalStrength = 0.0f;
 
 			// Radians per second, after easing. ApplyLook writes these; a menu zeroes them.
 			// Kept after the fields above so a build that did not recompile every camera user

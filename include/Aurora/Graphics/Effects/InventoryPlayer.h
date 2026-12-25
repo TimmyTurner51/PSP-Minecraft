@@ -18,6 +18,9 @@ namespace Aurora
 			~InventoryPlayer();
 
 			void Update();
+            // Caller supplies the arm matrix in model units, with +Y down.
+            static void drawInFist(CraftWorld* world, int slot, float light, int stage,
+                                   float aimCorrection, bool preview);
 			void Render(CraftWorld *world, float dt, float angle, int texNum, int handItemId);
 
 			// Third-person view: the whole player standing in the world at 'feet' + 1.125 (the model's

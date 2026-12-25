@@ -107,36 +107,49 @@ Scripts/Furnace2.o \
 Scripts/CraftWorld2.o \
 Scripts/CraftWorld_InitTypes.o \
 Scripts/CraftWorld_Mobs.o \
+Scripts/CraftRecipes.o \
 Scripts/CraftWorld_MobMeshes.o \
 Scripts/CraftWorld_SaveLoad.o \
 Scripts/CraftWorld_MeshBlocks.o \
 Scripts/CraftWorld_Fluids.o \
 Scripts/CraftWorld_BlockPlanes.o \
 Scripts/LameMob.o \
+Scripts/NetherMob.o \
 Scripts/Zombie2.o \
 Scripts/Cow2.o \
 Scripts/Pig2.o \
 Scripts/Chicken2.o \
 Scripts/Spider2.o \
 Scripts/Skeleton2.o \
+Scripts/Villager2.o \
+Scripts/IronGolem2.o \
 Scripts/Creeper2.o \
 Scripts/Sheep2.o \
 Scripts/StateMenu.o \
+Scripts/Achievements.o \
+Scripts/MenuChrome.o \
+Scripts/WorldThumb.o \
 Scripts/StateOptions.o \
 Scripts/StatePlayCreative.o \
 Scripts/StatePlay.o \
 Scripts/LoadingScreen.o \
 Scripts/SplashScreen.o \
 Scripts/InputHelper.o \
+Scripts/GameKeyboard.o \
 Scripts/ChatSystem.o \
 Scripts/DebugMenu.o \
+Scripts/PanoramaCapture.o \
+Scripts/TradeScreen.o \
+Scripts/ButtonHints.o \
 Scripts/TextureHelper.o \
+Scripts/TextScroll.o \
 Scripts/sound_utils/pgeWav.o \
 Scripts/SoundManager.o \
 Scripts/DebugHeap.o \
 Scripts/PerfCounters.o \
 source/Aurora/Graphics/Effects/Drop.o \
 source/Aurora/Graphics/Effects/TNT.o \
+source/Aurora/Graphics/Effects/FallingBlock.o \
 source/Aurora/Graphics/Effects/InventoryPlayer.o \
 source/Aurora/Graphics/Effects/SnowBall2.o \
 source/Aurora/Graphics/Effects/Arrow2.o \
@@ -149,6 +162,7 @@ source/Aurora/Graphics/Effects/WeatherSystem.o \
 Scripts/mersenne-twister.o \
 Scripts/SimplexNoise.o \
 Scripts/WorldGenerator.o \
+Scripts/VillagePieces.o \
 Scripts/sound_utils/vfsFile.o \
 Scripts/sound_utils/VirtualFile.o \
 Scripts/sound_utils/audio.o \
@@ -171,7 +185,7 @@ ASFLAGS = $(CFLAGS)
 
 # One-off compile-time switches, so a special build does not need this file edited:
 #   make EXTRA_DEFS=-DMC_PERF_PROBE=1     the work-counter self-test (see Scripts/PerfCounters.h)
-EXTRA_DEFS ?=
+EXTRA_DEFS ?= -DMC_DEBUG_MODE=0
 CFLAGS += $(EXTRA_DEFS)
 CXXFLAGS += $(EXTRA_DEFS)
 

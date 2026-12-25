@@ -3,6 +3,20 @@
 
 #include "BaseBlock.h"
 
+class NetherBrickBlock : public BaseBlock
+{
+public:
+    NetherBrickBlock();
+    static block_t getID(){ return kExtendedBlockBase + 39; }
+};
+
+class NetherBrickFence : public NetherBrickBlock
+{
+public:
+    NetherBrickFence();
+    static block_t getID(){ return kExtendedBlockBase + 40; }
+};
+
 class GrassBlock : public BaseBlock
 {
 public:
@@ -362,6 +376,16 @@ class LapisOre : public BaseBlock
 public:
 
 	LapisOre();
+	static block_t getID();
+};
+
+// Survival's source of emeralds for villager trading. An extended id: the
+// legacy table is full. Tile (3,12) is painted by tools/make-emerald-ore.py.
+class EmeraldOre : public BaseBlock
+{
+public:
+
+	EmeraldOre();
 	static block_t getID();
 };
 
@@ -1388,6 +1412,38 @@ public:
     static block_t getID();
 };
 
+class SandStoneStair1 : public BaseBlock
+{
+public:
+
+    SandStoneStair1();
+    static block_t getID();
+};
+
+class SandStoneStair2 : public BaseBlock
+{
+public:
+
+    SandStoneStair2();
+    static block_t getID();
+};
+
+class SandStoneStair3 : public BaseBlock
+{
+public:
+
+    SandStoneStair3();
+    static block_t getID();
+};
+
+class SandStoneStair4 : public BaseBlock
+{
+public:
+
+    SandStoneStair4();
+    static block_t getID();
+};
+
 class WaterBlock1 : public BaseBlock
 {
 public:
@@ -2172,6 +2228,54 @@ class PillarQuartzBlock : public BaseBlock
 public:
 
 	PillarQuartzBlock();
+	static block_t getID();
+};
+
+class NetherQuartzOre : public BaseBlock
+{
+public:
+
+	NetherQuartzOre();
+	static block_t getID();
+};
+
+class QuartzSlab : public BaseBlock
+{
+public:
+
+	QuartzSlab();
+	static block_t getID();
+};
+
+class QuartzStair1 : public BaseBlock
+{
+public:
+
+	QuartzStair1();
+	static block_t getID();
+};
+
+class QuartzStair2 : public BaseBlock
+{
+public:
+
+	QuartzStair2();
+	static block_t getID();
+};
+
+class QuartzStair3 : public BaseBlock
+{
+public:
+
+	QuartzStair3();
+	static block_t getID();
+};
+
+class QuartzStair4 : public BaseBlock
+{
+public:
+
+	QuartzStair4();
 	static block_t getID();
 };
 

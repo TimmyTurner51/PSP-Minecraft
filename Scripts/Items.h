@@ -794,7 +794,6 @@ extern const float kHeldBowScale;
 // and all reproducible with `python _tmp_atlas/solve_bow_parallel.py`, which measures the art off the
 // atlas and prints the angle each hand is off by. Applied by the hand that names it.
 extern const float kHeldBowAimTilt;             // third person (and the carried bow)
-extern const float kHeldBowFirstPersonTilt;     // the player's own hand, in view space
 extern const float kHeldBowSkeletonTilt;        // the skeleton's bow arm
 
 class LapisLazuli : public BaseItem
@@ -1697,5 +1696,26 @@ public:
 	VillagerSpawnEgg();
 	static item_t getID();
 };
+
+class Emerald : public BaseItem
+{
+public:
+
+	Emerald();
+	static item_t getID();
+};
+
+class NetherQuartz : public BaseItem
+{
+public:
+
+	NetherQuartz();
+	static item_t getID();
+};
+
+class BlazeRod : public BaseItem { public: BlazeRod(); static item_t getID(); };
+class GhastTear : public BaseItem { public: GhastTear(); static item_t getID(); };
+class MagmaCream : public BaseItem { public: MagmaCream(); static item_t getID(); };
+class GoldNugget : public BaseItem { public: GoldNugget(); static item_t getID(); };
 
 #endif

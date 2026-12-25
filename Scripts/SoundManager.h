@@ -66,6 +66,20 @@ void PlaySkeletonHurtSound(float distanceToPlayer);
 void PlaySkeletonStepSound(float distanceToPlayer);
 void PlaySkeletonDeathSound(float distanceToPlayer);
 
+    // Villager: three idles, four hits, death, and one each of haggle/yes/no for trading (vanilla
+    // has three of each; one keeps the resident cost down).
+    void PlayVillagerSaySound(float distanceToPlayer);
+    void PlayVillagerHurtSound(float distanceToPlayer);
+    void PlayVillagerDeathSound(float distanceToPlayer);
+    void PlayVillagerHaggleSound();
+    void PlayVillagerYesSound();
+    void PlayVillagerNoSound();
+
+    // Iron golem: four hurt clanks, death, the throw whoosh and four footfalls.
+    void PlayIronGolemHurtSound(float distanceToPlayer);
+    void PlayIronGolemDeathSound(float distanceToPlayer);
+    void PlayIronGolemThrowSound(float distanceToPlayer);
+    void PlayIronGolemStepSound(float distanceToPlayer);
 
     void PlayRainSound(int volume);
     void StopRainSound();
@@ -177,6 +191,17 @@ private:
     pgeWav *skeletonStepSounds[4];
     pgeWav *skeletonDeathSound;
 
+    pgeWav *villagerSaySounds[3];
+    pgeWav *villagerHurtSounds[4];
+    pgeWav *villagerDeathSound;
+    pgeWav *villagerHaggleSound;
+    pgeWav *villagerYesSound;
+    pgeWav *villagerNoSound;
+
+    pgeWav *ironGolemHitSounds[4];
+    pgeWav *ironGolemDeathSound;
+    pgeWav *ironGolemThrowSound;
+    pgeWav *ironGolemWalkSounds[4];
 
 	pgeWav *doorOpen;
 	pgeWav *doorClose;
@@ -200,7 +225,10 @@ private:
 
 	pgeWav *rainSound;
 
-	pgeWav *digSounds[3];
+	// Four vanilla dig variants per material; type indices follow the block
+	// soundType table: 0 grass, 1 gravel, 2 stone, 3 wood, 4 cloth, 5 sand, 6 snow.
+	pgeWav *digSounds[7][4];
+	int digVariant;
 
 	pgeWav *noteSounds[2]; // bass and pling
 

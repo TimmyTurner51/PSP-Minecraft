@@ -1,3 +1,5 @@
+#include "HeldModel.h"
+#include "NetherFeatures.h"
 #include "CraftWorld2.h"
 #include <Aurora/Graphics/Effects/Arrow2.h>
 #include <Aurora/Graphics/Effects/Particle.h>
@@ -5,6 +7,7 @@
 #include <Aurora/Graphics/RenderManager.h>
 #include <Aurora/Utils/Logger.h>
 #include "TextureHelper.h"
+#include <Aurora/Graphics/TextureManager.h>
 #include "SoundManager.h"
 #include "DebugConfig.h"
 #include "PerfCounters.h"
@@ -12,6 +15,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <new>
 #include <zlib.h>
 #include <pspiofilemgr.h>
 #include <pspsysmem.h>
@@ -48,13 +52,22 @@ static void ProbeHeapTop()
 // gets cheaper, and the streamer used to call it 3-5 times per 0.12s tick — a
 // permanent stutter that started the moment chunks began streaming. Cache it.
 static int gHeapFreeKBCached = -1;
+static int gMallFreeKBCached = -1;
 static unsigned int gHeapFreeKBStamp = 0;
+static void InvalidateHeapFreeCache()
+{
+    gHeapFreeKBCached = -1;
+    gMallFreeKBCached = -1;
+}
 int CraftWorld::HeapFreeKB()
 {
     unsigned int now = sceKernelGetSystemTimeLow();
     if(gHeapFreeKBCached >= 0 && (now - gHeapFreeKBStamp) < 1000000u)
         return gHeapFreeKBCached;
+    MC_PERF_PHASE_BEGIN(kPhHeapWalk);
     struct mallinfo mi = mallinfo();
+    MC_PERF_PHASE_END(kPhHeapWalk);
+    gMallFreeKBCached = (int)(mi.fordblks / 1024);
     long freeBytes = (long)mi.fordblks;
     ProbeHeapTop();
     if(gHeapTopAddr > 0)
@@ -68,6 +81,22 @@ int CraftWorld::HeapFreeKB()
     return gHeapFreeKBCached;
 }
 
+int CraftWorld::MallFreeKB()
+{
+    if(gMallFreeKBCached < 0)
+        HeapFreeKB();
+    // When sbrk still has ample untouched heap (> 2 MB total free, e.g. ~40 MB on
+    // PSP-2000/3000 or ~9 MB on PSP-1000), malloc expands cleanly into the virgin
+    // tail. Returning only fordblks (often ~20 KB right after spawn) falsely froze
+    // streaming and meshing at RD 2 even with 40 MB of RAM free.
+    if(gHeapFreeKBCached > 2048)
+    {
+        int avail = gHeapFreeKBCached - 1024;
+        return (avail > gMallFreeKBCached) ? avail : gMallFreeKBCached;
+    }
+    return gMallFreeKBCached;
+}
+
 int CraftWorld::HeapUsedKB()
 {
     struct mallinfo mi = mallinfo();
@@ -77,9 +106,26 @@ int CraftWorld::HeapUsedKB()
 
 #define ENGLISH 1
 
+// The world a failed allocation may take columns from. One world is live at a
+// time (dimension travel swaps the contents, not the object), so a single
+// pointer is the whole registry; it is cleared again by the destructor.
+static CraftWorld* gEmergencyWorld = 0;
+static void OomShedTrampoline(int level)
+{
+    if(gEmergencyWorld)
+        gEmergencyWorld->EmergencyShedMemory(level);
+}
+
 CraftWorld::CraftWorld()
 {
+    // A failed allocation may take this world's far columns as its last
+    // resort (EmergencyShedMemory). Registered here rather than at world
+    // load so the net exists from the first allocation the world makes.
+    gEmergencyWorld = this;
+    MC_SetOomShedHandler(&OomShedTrampoline);
+
     pendingLightCount = 0;
+    cloudVertexCount = 0;
 
     mainStatistics.blockPlaced = 0;
     mainStatistics.blockDestroyed = 0;
@@ -115,7 +161,7 @@ CraftWorld::CraftWorld()
     mainOptions.particles = 0;
     mainOptions.difficult = 2; // normal
     mainOptions.horizontalViewDistance = 2;
-    mainOptions.verticalViewDistance = 1;
+    mainOptions.verticalViewDistance = 6;
     mainOptions.guiDrawing = 1;
     // end
     mainWorldVariables.worldCoalOre = 0;
@@ -165,6 +211,13 @@ CraftWorld::CraftWorld()
 
     worldSeed = 0;
     worldStamp = 0;
+    lastVillageValid = false;
+    lastVillageX = 0;
+    lastVillageY = 0;
+    lastVillageZ = 0;
+    columnArrivedHook = 0;
+    debugTpPending = false;
+    debugTpDest = Vector3(0.0f, 0.0f, 0.0f);
     lowMemoryMode = false;
     // Heap free at world creation: ~38 MB on a 64 MB PSP, under 12 MB on a PSP-1000.
     // What memory this process was actually granted, stated plainly, and what the hardware is not.
@@ -276,6 +329,7 @@ CraftWorld::CraftWorld()
     simTickTimer = 0.0f;
     meshBuildsThisFrame = 0;
     physicsBoxesThisFrame = 0;
+    pendingPhysicsCount = 0;
     meshJobKind = kMeshJobNone;
     meshJobId = -1;
     meshJobCursor = 0;
@@ -343,6 +397,7 @@ CraftWorld::CraftWorld()
     spawnChickenTimer = 0.0f;
     spawnSpiderTimer = 0.0f;
     spawnSkeletonTimer = 0.0f;
+    spawnVillagerTimer = 0.0f;
 
     updatingChunksTimer = 0.0f;
     updatingChunksTimerMax = 1.0f;
@@ -427,6 +482,16 @@ CraftWorld::CraftWorld()
     skeletonHandVertices = NULL;
     skeletonLegVertices = NULL;
 
+    villagerHeadVertices = NULL;
+    villagerBodyVertices = NULL;
+    villagerArmsVertices = NULL;
+    villagerLegVertices = NULL;
+    villagerBabyHeadVertices = NULL;
+    villagerBabyBodyVertices = NULL;
+    villagerBabyArmsVertices = NULL;
+    villagerBabyLegRVertices = NULL;
+    villagerBabyLegLVertices = NULL;
+
     helmetVertices = NULL;
     shoulderVertices = NULL;
     chestplateVertices = NULL;
@@ -507,10 +572,17 @@ void CraftWorld::UpdateBlocksAndItemsName()
 
 CraftWorld::~CraftWorld()
 {
+    if(gEmergencyWorld == this)
+    {
+        gEmergencyWorld = 0;
+        MC_SetOomShedHandler(0);
+    }
     // Columns still being written by the saver are finished and handed back before anything else
     // goes, then the worker is stopped for this world.
     ColumnSaver::Stop();
     ReapSavedColumns();
+    if(columnArrivedHook)
+        columnArrivedHook(this, 0, kWorldGone);
     for(unsigned int i = 0; i < loadedColumns.size(); i++)
         delete loadedColumns[i];
     loadedColumns.clear();
@@ -649,6 +721,20 @@ CraftWorld::~CraftWorld()
     }
     mSkeletons.clear();
 
+    //delete all villagers
+    for(unsigned int i = 0; i < mVillagers.size(); i++)
+    {
+        delete mVillagers[i];
+    }
+    mVillagers.clear();
+
+    //delete all iron golems
+    for(unsigned int i = 0; i < mIronGolems.size(); i++)
+    {
+        delete mIronGolems[i];
+    }
+    mIronGolems.clear();
+
     // Arrows in flight: they outlive the mob that fired them, so they are cleaned up on their own.
     for(unsigned int i = 0; i < mArrows.size(); i++)
     {
@@ -673,6 +759,14 @@ CraftWorld::~CraftWorld()
         }
         mTNTs.clear();
     }
+
+    if(mFallingBlocks.empty() == false)
+    {
+        for(unsigned int i = 0; i < mFallingBlocks.size(); i++)
+            delete mFallingBlocks[i];
+        mFallingBlocks.clear();
+    }
+    fallingRemeshPending.clear();
 
     delete worldWeather;
 
@@ -722,6 +816,15 @@ CraftWorld::~CraftWorld()
     free(spiderLegLeftVertices);
     free(skeletonHandVertices);
     free(skeletonLegVertices);
+    free(villagerHeadVertices);
+    free(villagerBodyVertices);
+    free(villagerArmsVertices);
+    free(villagerLegVertices);
+    free(villagerBabyHeadVertices);
+    free(villagerBabyBodyVertices);
+    free(villagerBabyArmsVertices);
+    free(villagerBabyLegRVertices);
+    free(villagerBabyLegLVertices);
 
     free(hatVertices);
     free(bodyVertices);
@@ -823,7 +926,7 @@ int CraftWorld::LocalBlockIndex(ChunkColumn* col, int x, int y, int z) const
 {
     int lx = x - col->cx * col->chunkSize;
     int lz = z - col->cz * col->chunkSize;
-    return col->Index(lx, y, lz);
+    return lx + y * col->chunkSize + lz * col->chunkSize * col->height;
 }
 
 bool CraftWorld::MeshIdValid(int id) const
@@ -835,33 +938,33 @@ void CraftWorld::SetupSpawnGeneration()
 {
     spawnGenClip = true;
     MC_PERF_RESET();
-    Aurora::Utils::Logger::Instance()->LogMessage("world start heapUsedKB=%d heapFreeKB=%d\n", HeapUsedKB(), HeapFreeKB());
-    MC_DebugHeapCheckpoint("world start");
-    int view = EffectiveViewDistance();
-    if(view < 1)
-        view = 1;
-    int padChunks = view + 2;
-    if(padChunks < 4)
-        padChunks = 4;
-    // 32 MB PSP: keep the up-front spawn region to the view ring plus one buffer;
-    // the rest streams in exactly the same way, so the world looks identical.
-    if(HeapFreeKB() < 12 * 1024)
-    {
-        padChunks = view + 1;
-        if(padChunks < 3)
-            padChunks = 3;
+    // Do not scale spawn with view. view+1 at distance 3 (or the old min-3 at
+    // distance 2) is a 6x6 = 36 columns, already the whole stream ring, and
+    // createWorldChunkss then meshes them before the first frame. The card log
+    // of the RD=3 abort is exactly that: gen 36, 32 meshes, buildblocksVerts
+    // leaves mallFreeKB=45, next 98 KB section mesh -> SceKernelExitGame.
+    // 3x3 is enough to stand on; facing columns stream in afterwards.
+    // padChunks=1 with mid±16 exclusive was only a 2x2 (the RD3 fly probe: columns=4).
+    int padChunks = 1;
+    if(HeapFreeKB() >= 12 * 1024)
+        padChunks = 2;
+    else
         lowMemoryMode = true;
-    }
+    Aurora::Utils::Logger::Instance()->LogMessage("world start heapUsedKB=%d heapFreeKB=%d view=%d padChunks=%d\n",
+        HeapUsedKB(), HeapFreeKB(), EffectiveViewDistance(), padChunks);
+    MC_DebugHeapCheckpoint("world start");
     // Spawn sits in the middle of the streamable area so every direction has room.
     int mid = worldLimit / 2;
     if(CHUNK_SIZE > 0)
         mid = (mid / CHUNK_SIZE) * CHUNK_SIZE;
     int half = WORLD_SIZE / 2;
+    // Inclusive radius in columns: pad 1 = 3x3, pad 2 = 5x5. mid±(pad*16) exclusive
+    // is one column short (2x2 / 4x4).
     int padBlocks = padChunks * CHUNK_SIZE;
     genMinX = mid - padBlocks;
-    genMaxX = mid + padBlocks;
+    genMaxX = mid + padBlocks + CHUNK_SIZE;
     genMinZ = mid - padBlocks;
-    genMaxZ = mid + padBlocks;
+    genMaxZ = mid + padBlocks + CHUNK_SIZE;
     if(genMinX < mid - half) genMinX = mid - half;
     if(genMinZ < mid - half) genMinZ = mid - half;
     if(genMaxX > mid + half) genMaxX = mid + half;
@@ -899,8 +1002,14 @@ bool CraftWorld::SectionInPlayerZone(int startX, int startY, int startZ) const
 // The zone's footprint only: is the section's column within the horizontal zone?
 bool CraftWorld::SectionInPlayerZoneXZ(int startX, int startZ) const
 {
-    return (float)(startX + CHUNK_SIZE) > playerZoneBB.min.x && (float)startX < playerZoneBB.max.x
-        && (float)(startZ + CHUNK_SIZE) > playerZoneBB.min.z && (float)startZ < playerZoneBB.max.z;
+    if((float)(startX + CHUNK_SIZE) > playerZoneBB.min.x && (float)startX < playerZoneBB.max.x
+        && (float)(startZ + CHUNK_SIZE) > playerZoneBB.min.z && (float)startZ < playerZoneBB.max.z)
+        return true;
+    // View 3's extra ring is facing-only: the mesh box stays at 2 chunks so raising
+    // RD does not remesh a 7x7, but a column the camera is looking at still counts.
+    if(CHUNK_SIZE <= 0)
+        return false;
+    return ColumnWantsMesh(ChunkFloorDiv(startX, CHUNK_SIZE), ChunkFloorDiv(startZ, CHUNK_SIZE));
 }
 
 // Does the ground pass through this section? The column's surface band (ChunkColumn::surfaceMinY..
@@ -933,7 +1042,7 @@ bool CraftWorld::MeshInPlayerZone(const SimpleMeshChunk* mesh) const
     BoundingBox box = mesh->bBox;
     if(playerZoneBB.intersect(box))
         return true;
-    return mesh->surfaceBand && SectionInPlayerZoneXZ(mesh->chunkStartX, mesh->chunkStartZ);
+    return SectionInPlayerZoneXZ(mesh->chunkStartX, mesh->chunkStartZ);
 }
 
 // Should this section be given geometry at all?
@@ -1005,7 +1114,7 @@ Vector3 CraftWorld::ViewDirectionFromFrustum() const
 // (x,z), once per column. Trees and plants count as surface here, which only widens the band upward.
 void CraftWorld::EnsureSurfaceBand(ChunkColumn* col)
 {
-    if(!col || col->surfaceKnown || !col->blocks)
+    if(!col || col->surfaceKnown)
         return;
     int maxY = 0;
     int minY = col->height - 1;
@@ -1014,10 +1123,25 @@ void CraftWorld::EnsureSurfaceBand(ChunkColumn* col)
     {
         for(int lx = 0; lx < cs; lx++)
         {
-            int y = col->height - 1;
-            const block_t* b = col->blocks + col->Index(lx, 0, lz);
-            while(y > 0 && b[y * cs] == 0)
-                y--;
+            int y = 0;
+            for(int sy = col->sectionCount - 1; sy >= 0 && y == 0; sy--)
+            {
+                const ChunkSection* sec = col->sections[sy];
+                if(!sec)
+                    continue;
+                const int baseY = sy << 4;
+                int topLy = (col->height - 1) - baseY;
+                if(topLy > 15) topLy = 15;
+                const int xzOff = lx | (lz << 8);
+                for(int ly = topLy; ly >= 0; ly--)
+                {
+                    if(sec->blocks[xzOff | (ly << 4)] != 0)
+                    {
+                        y = baseY + ly;
+                        break;
+                    }
+                }
+            }
             if(y > maxY) maxY = y;
             if(y < minY) minY = y;
         }
@@ -1102,6 +1226,98 @@ bool CraftWorld::BlockIsMeshWall(block_t id) const
     return true;
 }
 
+bool CraftWorld::BlockIsMeshFill(block_t id) const
+{
+    // Ground we can stop on: stone, dirt, grass, ores. Grass and dirt have
+    // update=1 (spread / turn to dirt) -- that is not a piston. Using update
+    // here walked past them to stone, which is the even floor through a hole.
+    if(!BlockIsMeshWall(id))
+        return false;
+    if(BlockNeedsPhysicsTick(id))
+        return false;
+    if(IsPistonBlock(id))
+        return false;
+    if(id == WoodBlock::getID() || id == WhiteWoodBlock::getID() || id == DarkWoodBlock::getID())
+        return false;
+    // House walls sit on dirt. Treating cobble/planks as fill stopped the
+    // walk on the first wall block and left the rest x-ray.
+    if(id == CobbleStone::getID() || id == MossyCobblestone::getID()
+        || id == OakPlanks::getID() || id == BirchPlanks::getID() || id == SprucePlanks::getID())
+        return false;
+    return true;
+}
+
+bool CraftWorld::MeshCellCovers(int bi) const
+{
+    if(meshFlags[bi] & MeshFlagWall)
+        return true;
+    // Snow is a 2-pixel slab, not a wall. Without this the soil under it is
+    // "exposed" and the mesher paints the whole dirt/stone side of the hill.
+    return meshBlocks[bi] == Snow2::getID();
+}
+
+bool CraftWorld::MeshFlagsHiddenInChunk(int bi, int x, int y, int z, int startX, int startZ) const
+{
+    // In-chunk only, and two cells out. One neighbour (snow on dirt) hid the
+    // soil under a snow hill. A cell is buried only when the ring at distance
+    // 1 and the ring at distance 2 both cover it. A missing 2-out (chunk
+    // border, section edge, open sky) is not cover -- that is the lenient
+    // case so a slope still draws.
+    if(!(meshFlags[bi] & MeshFlagWall))
+        return false;
+    const int cs = CHUNK_SIZE;
+    const int cdx = meshLightDimX;
+    const int cdxy = meshLightDimX * meshLightDimY;
+    const int ly = y - meshLightOriginY;
+    // Snow is a 2 px slab: it covers the cell under it, never one beside it. As side
+    // cover it hid the bottom log of every tree standing in snow.
+    for(int d = 1; d <= 2; d++)
+    {
+        if(x + d >= startX + cs || !(meshFlags[bi + d] & MeshFlagWall))
+            return false;
+        if(x - d < startX || !(meshFlags[bi - d] & MeshFlagWall))
+            return false;
+        if(z + d >= startZ + cs || !(meshFlags[bi + d * cdxy] & MeshFlagWall))
+            return false;
+        if(z - d < startZ || !(meshFlags[bi - d * cdxy] & MeshFlagWall))
+            return false;
+        if(ly + d >= meshLightDimY || !MeshCellCovers(bi + d * cdx))
+            return false;
+        if(ly - d < 0 || !(meshFlags[bi - d * cdx] & MeshFlagWall))
+            return false;
+    }
+    return true;
+}
+
+block_t CraftWorld::MeshFaceNeighbor(int x, int y, int z)
+{
+    if(y < 0)
+        return RockBlock::getID();
+    if(y >= WORLD_HEIGHT)
+        return 0;
+    if(CHUNK_SIZE > 0)
+    {
+        int ncx = ChunkFloorDiv(x, CHUNK_SIZE);
+        int ncz = ChunkFloorDiv(z, CHUNK_SIZE);
+        int homeCx = meshGridCx;
+        int homeCz = meshGridCz;
+        if(!meshGridActive)
+        {
+            homeCx = ChunkFloorDiv(meshLightOriginX + 1, CHUNK_SIZE);
+            homeCz = ChunkFloorDiv(meshLightOriginZ + 1, CHUNK_SIZE);
+        }
+        if(ncx != homeCx || ncz != homeCz)
+        {
+            ChunkColumn* ncol = FindColumn(ncx, ncz);
+            if(!ncol || (!ncol->generated && !ncol->surfaceReady))
+                return RockBlock::getID();
+        }
+    }
+    if(x < 0 || z < 0 || x >= worldLimit || z >= worldLimit)
+        return 0;
+    return _GetBlockNoCheck(x, y, z);
+}
+
 bool CraftWorld::CellBuriedInWall(int x, int y, int z)
 {
     if(!BlockIsMeshWall(GetBlockNoCheck(x, y, z)))
@@ -1122,6 +1338,15 @@ bool CraftWorld::CellBuriedInWall(int x, int y, int z)
     return true;
 }
 
+// The mesher may read this column's blocks. An allocated column is all air until
+// the terrain rows land (`surfaceReady`) or generate finishes. That air used to
+// be treated as a quarry: every dirt-to-stone face on the already-drawn neighbour
+// was "exposed" while this one was still streaming.
+static bool MeshColumnHasTerrain(const ChunkColumn* col)
+{
+    return col && (col->generated || col->surfaceReady);
+}
+
 bool CraftWorld::SectionHasExposedFaces(int startX, int startY, int startZ)
 {
     int endY = startY + CHUNK_SIZE;
@@ -1136,13 +1361,30 @@ bool CraftWorld::SectionHasExposedFaces(int startX, int startY, int startZ)
     if(col)
     {
         int cs = col->chunkSize;
+        // O(1) air-section skip: a NULL 16x16x16 section has zero blocks and cannot produce faces.
+        if((startY & 15) == 0 && (endY - startY) <= 16)
+        {
+            const int sy = startY >> 4;
+            if((unsigned)sy < (unsigned)col->sectionCount && col->sections[sy] == 0)
+                return false;
+        }
         for(int y = startY; y < endY; y++)
         {
+            const ChunkSection* sec = ((unsigned)(y >> 4) < (unsigned)col->sectionCount) ? col->sections[y >> 4] : 0;
+            if(!sec)
+            {
+                hasOpen = true;
+                if(hasContent)
+                    return true;
+                continue;
+            }
+            const int lyOff = (y & 15) << 4;
             for(int lz = 0; lz < cs; lz++)
             {
+                const block_t* row = sec->blocks + (lyOff | (lz << 8));
                 for(int lx = 0; lx < cs; lx++)
                 {
-                    block_t id = col->blocks[col->Index(lx, y, lz)];
+                    block_t id = row[lx];
                     if(id != 0)
                         hasContent = true;
                     if(id == 0 || id >= blockTypes.size() || blockTypes[id].transparent || blockTypes[id].blockModel > 0)
@@ -1158,7 +1400,7 @@ bool CraftWorld::SectionHasExposedFaces(int startX, int startY, int startZ)
     if(!hasContent)
         return false;
 
-    auto openAt = [this](int nx, int ny, int nz) -> bool
+    auto openAt = [this, col](int nx, int ny, int nz) -> bool
     {
         if(ny < 0)
             return false;
@@ -1166,6 +1408,15 @@ bool CraftWorld::SectionHasExposedFaces(int startX, int startY, int startZ)
             return true;
         if(nx < 0 || nz < 0 || nx >= worldLimit || nz >= worldLimit)
             return true;
+        if(CHUNK_SIZE > 0)
+        {
+            ChunkColumn* ncol = FindColumn(ChunkFloorDiv(nx, CHUNK_SIZE), ChunkFloorDiv(nz, CHUNK_SIZE));
+            if(!MeshColumnHasTerrain(ncol))
+            {
+                // Missing or still-air: not a cave. Same seal as FillMeshCachesSlice.
+                return false;
+            }
+        }
         block_t nid = _GetBlockNoCheck(nx, ny, nz);
         return nid == 0 || nid >= blockTypes.size() || blockTypes[nid].transparent;
     };
@@ -1223,7 +1474,7 @@ bool CraftWorld::SectionNeedsSimulation(int startX, int startY, int startZ)
     return false;
 }
 
-bool CraftWorld::BlockNeedsPhysicsTick(block_t id)
+bool CraftWorld::BlockNeedsPhysicsTick(block_t id) const
 {
     if(id == 0)
         return false;
@@ -1271,14 +1522,22 @@ bool CraftWorld::BoxNeedsPhysics(int x0, int y0, int z0, int x1, int y1, int z1)
             int yy1 = y1;
             if(yy0 < 0) yy0 = 0;
             if(yy1 > col->height) yy1 = col->height;
-            for(int lz = lz0; lz < lz1; lz++)
+            for(int y = yy0; y < yy1; y++)
             {
-                for(int y = yy0; y < yy1; y++)
+                const ChunkSection* sec = ((unsigned)(y >> 4) < (unsigned)col->sectionCount) ? col->sections[y >> 4] : 0;
+                if(!sec)
                 {
-                    int base = y * cs + lz * cs * col->height;
+                    // Skip the rest of this empty 16-block section in O(1).
+                    y = (y | 15);
+                    continue;
+                }
+                const int lyOff = (y & 15) << 4;
+                for(int lz = lz0; lz < lz1; lz++)
+                {
+                    const block_t* row = sec->blocks + (lyOff | (lz << 8));
                     for(int lx = lx0; lx < lx1; lx++)
                     {
-                        if(BlockNeedsPhysicsTick(col->blocks[base + lx]))
+                        if(BlockNeedsPhysicsTick(row[lx]))
                             return true;
                     }
                 }
@@ -1312,10 +1571,17 @@ unsigned int CraftWorld::HashSectionBlocks(int startX, int startY, int startZ)
     {
         for(int y = y0; y < endY; y++)
         {
-            int base = y * cs + lz * cs * col->height;
+            const ChunkSection* sec = ((unsigned)(y >> 4) < (unsigned)col->sectionCount) ? col->sections[y >> 4] : 0;
+            if(!sec)
+            {
+                for(int lx = 0; lx < cs; lx++)
+                    h *= 16777619u;
+                continue;
+            }
+            const block_t* row = sec->blocks + (((y & 15) << 4) | (lz << 8));
             for(int lx = 0; lx < cs; lx++)
             {
-                h ^= (unsigned int)col->blocks[base + lx];
+                h ^= (unsigned int)row[lx];
                 h *= 16777619u;
             }
         }
@@ -1401,7 +1667,8 @@ enum
     kStreamJobNone = 0,
     kStreamJobGen,
     kStreamJobLight,
-    kStreamJobEdges
+    kStreamJobEdges,
+    kStreamJobLoad     // the saver thread is reading the column's file into `col` (not in the world yet)
 };
 struct StreamColumnJob
 {
@@ -1429,6 +1696,68 @@ static bool StreamJobBusy()
     return sStreamJob.phase != kStreamJobNone;
 }
 
+static unsigned int gSurfReadySec = 0;
+static unsigned int gGeneratedSec = 0;
+
+static bool StreamFacingSurfaceHole(CraftWorld* w, int skipCx, int skipCz)
+{
+    if(!w)
+        return false;
+    const int pcx = ChunkFloorDiv((int)w->playerPos.x, w->CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)w->playerPos.z, w->CHUNK_SIZE);
+    int skipAdx = skipCx - pcx; if(skipAdx < 0) skipAdx = -skipAdx;
+    int skipAdz = skipCz - pcz; if(skipAdz < 0) skipAdz = -skipAdz;
+    const int skipRing = skipAdx > skipAdz ? skipAdx : skipAdz;
+    int view = w->EffectiveViewDistance();
+    if(view < 1)
+        view = 1;
+    for(int dz = -view; dz <= view; dz++)
+    {
+        for(int dx = -view; dx <= view; dx++)
+        {
+            const int cx = pcx + dx;
+            const int cz = pcz + dz;
+            if(cx == skipCx && cz == skipCz)
+                continue;
+            int adx = dx < 0 ? -dx : dx;
+            int adz = dz < 0 ? -dz : dz;
+            if(adx > 1 || adz > 1)
+            {
+                // ColumnFacingDot is private here. Travel direction is enough:
+                // a hole behind the flier is not why they see air.
+                const int sx = (sMoveAccX > 0.2f) ? 1 : (sMoveAccX < -0.2f ? -1 : 0);
+                const int sz = (sMoveAccZ > 0.2f) ? 1 : (sMoveAccZ < -0.2f ? -1 : 0);
+                if(sx == 0 && sz == 0)
+                    continue;
+                if(dx * sx + dz * sz < 0)
+                    continue;
+            }
+            ChunkColumn* c = w->FindColumn(cx, cz);
+            // Only steal the job for a closer hole. Parking to start a farther
+            // facing column is how the horizon meshed while the player stuck
+            // in an unlit, unmeshed ring-1 column.
+            const int ring = adx > adz ? adx : adz;
+            if(ring >= skipRing)
+                continue;
+            if(!c || (!c->surfaceReady && !c->generated))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void StreamRelightSeams(CraftWorld* w, int cx, int cz)
+{
+    if(!w)
+        return;
+    w->RelightSharedEdges(cx, cz);
+    w->RelightSharedEdges(cx - 1, cz);
+    w->RelightSharedEdges(cx + 1, cz);
+    w->RelightSharedEdges(cx, cz - 1);
+    w->RelightSharedEdges(cx, cz + 1);
+    w->DirtyNeighborMeshes(cx, cz);
+}
+
 static bool StreamColumnPinned(int cx, int cz)
 {
     if(sStreamJob.phase != kStreamJobNone && sStreamJob.cx == cx && sStreamJob.cz == cz)
@@ -1443,6 +1772,8 @@ static bool StreamColumnPinned(int cx, int cz)
 
 static void StreamCancelJob()
 {
+    if(sStreamJob.phase == kStreamJobLoad)
+        ColumnSaver::AbandonLoad();
     sStreamJob.phase = kStreamJobNone;
     sStreamJob.col = 0;
     sPinCount = 0;
@@ -1451,14 +1782,69 @@ static void StreamCancelJob()
     sMoveAccZ = 0.0f;
 }
 
-// 0 = already had blocks, 1 = read off the card this call, 2 = a sliced generate is now in progress.
+// 0 = already had blocks, 1 = read off the card this call, 2 = a sliced generate is now in progress,
+// 3 = the saver thread is reading the file (the job finishes it).
+int StreamBeginColumnImpl(CraftWorld* w, int cx, int cz, bool allowAsyncLoad);
+
 int StreamBeginColumn(CraftWorld* w, int cx, int cz)
+{
+    return StreamBeginColumnImpl(w, cx, cz, true);
+}
+
+int StreamBeginColumnImpl(CraftWorld* w, int cx, int cz, bool allowAsyncLoad)
 {
     ChunkColumn* col = w->FindColumn(cx, cz);
     if(col && col->generated)
         return 0;
     if(!col)
     {
+        const int pcx = ChunkFloorDiv((int)w->playerPos.x, w->CHUNK_SIZE);
+        const int pcz = ChunkFloorDiv((int)w->playerPos.z, w->CHUNK_SIZE);
+        int adx = cx - pcx; if(adx < 0) adx = -adx;
+        int adz = cz - pcz; if(adz < 0) adz = -adz;
+        const bool adjacent = (adx <= 1 && adz <= 1);
+        // Pins sit at radius+1, so they are never "adjacent". At the keep cap
+        // that used to refuse them forever -- the flier then ran into a hole.
+        if((int)w->loadedColumns.size() >= w->StreamKeepCount() && !adjacent && !StreamColumnPinned(cx, cz))
+            return 0;
+        // 56 KB column new[] abort()s when mallFree is tens of KB. HeapFreeKB
+        // still reads 7 MB then. Do not start a column the heap cannot hold.
+        if(w->MallFreeKB() < 80 && !adjacent)
+            return 0;
+        if(w->MallFreeKB() < 48)
+            return 0;
+    }
+    if(!col)
+    {
+        // A card read on the frame was 30-65 ms in the nether probe (inflate plus the stick).
+        ChunkColumn* pending = 0;
+        int queued = CraftWorld::kColumnLoadNone;
+        if(allowAsyncLoad)
+        {
+            MC_PERF_PHASE_BEGIN(kPhLoad);
+            queued = w->QueueColumnFileLoad(cx, cz, pending);
+            MC_PERF_PHASE_END(kPhLoad);
+        }
+        if(queued == CraftWorld::kColumnLoadAdopted)
+        {
+            w->meshPending = true;
+            w->streamOpsThisFrame++;
+            return 1;
+        }
+        if(queued == CraftWorld::kColumnLoadBusy)
+            return 0;
+        if(queued == CraftWorld::kColumnLoadQueued)
+        {
+            sStreamJob.phase = kStreamJobLoad;
+            sStreamJob.cx = cx;
+            sStreamJob.cz = cz;
+            sStreamJob.step = 0;
+            sStreamJob.lightZ = 0;
+            sStreamJob.lightPass = 0;
+            sStreamJob.col = pending;
+            w->streamOpsThisFrame++;
+            return 3;
+        }
         MC_PERF_PHASE_BEGIN(kPhLoad);
         const bool loaded = w->LoadColumnFile(cx, cz);
         MC_PERF_PHASE_END(kPhLoad);
@@ -1480,6 +1866,15 @@ int StreamBeginColumn(CraftWorld* w, int cx, int cz)
     sStreamJob.lightPass = 0;
     sStreamJob.col = col;
     w->pauseAfterTerrain = true;
+    // Caves were parked so a hole in front could generate. Resume after terrain.
+    if(col && col->surfaceReady && !col->generated)
+    {
+        sStreamJob.step = w->CHUNK_SIZE;
+        sStreamJob.lightPass = 1;
+        w->pauseAfterTerrain = false;
+        if(w->worldGen)
+            w->worldGen->FillHeightCacheFromColumn(w, col);
+    }
     w->streamOpsThisFrame++;
     return 2;
 }
@@ -1488,6 +1883,31 @@ void StreamAdvanceJob(CraftWorld* w, unsigned int budgetUs)
 {
     if(sStreamJob.phase == kStreamJobNone || !w->worldGen)
         return;
+    if(sStreamJob.phase == kStreamJobLoad)
+    {
+        ChunkColumn* loading = sStreamJob.col;
+        const int state = ColumnSaver::PollLoad(loading);
+        if(state == ColumnSaver::kLoadPending)
+            return;
+        sStreamJob.phase = kStreamJobNone;
+        sStreamJob.col = 0;
+        if(state == ColumnSaver::kLoadUnknown)
+            return;     // abandoned under us; the streamer asks again
+        w->streamOpsThisFrame++;
+        w->meshPending = true;
+        // Another path may have made the column while the read ran (it should not: EnsureColumn
+        // stays away while a stream job is busy). The resident one wins.
+        if(state == ColumnSaver::kLoadOk && w->FindColumn(sStreamJob.cx, sStreamJob.cz) == 0)
+        {
+            w->AdoptLoadedColumn(loading);
+            return;
+        }
+        delete loading;
+        // Not a plain file of this world: the synchronous loader rejects or reads it, then generate.
+        if(w->FindColumn(sStreamJob.cx, sStreamJob.cz) == 0)
+            StreamBeginColumnImpl(w, sStreamJob.cx, sStreamJob.cz, false);
+        return;
+    }
     ChunkColumn* col = w->FindColumn(sStreamJob.cx, sStreamJob.cz);
     if(!col || col != sStreamJob.col)
     {
@@ -1524,6 +1944,20 @@ void StreamAdvanceJob(CraftWorld* w, unsigned int budgetUs)
     }
     if(sStreamJob.phase == kStreamJobLight)
     {
+        // Trees and grass go in before the surface is lit, so it is lit once. Decorating
+        // after the sliced light meant a second, unsliced full-column light in one frame.
+        // The cache is rebuilt from the column: colHeights may be another column's by now.
+        if(sStreamJob.lightPass == 0 && sStreamJob.lightZ == 0 && !col->decorated)
+        {
+            MC_PERF_PHASE_BEGIN(kPhGen);
+            w->worldGen->FillHeightCacheFromColumn(w, col);
+            w->worldGen->DecorateColumn(w, sStreamJob.cx, sStreamJob.cz, true);
+            col->decorated = true;
+            MC_PERF_PHASE_END(kPhGen);
+            unsigned int now = sceKernelGetSystemTimeLow();
+            if(budgetUs != 0 && (unsigned int)((int)now - (int)startUs) >= budgetUs)
+                return;
+        }
         MC_PERF_PHASE_BEGIN(kPhLight);
         int cs = col->chunkSize;
         while(sStreamJob.lightZ < cs)
@@ -1541,10 +1975,23 @@ void StreamAdvanceJob(CraftWorld* w, unsigned int budgetUs)
             }
         }
         MC_PERF_PHASE_END(kPhLight);
+        col->CompactEmptySections();
         if(sStreamJob.lightPass == 0)
         {
             col->surfaceReady = true;
             w->meshPending = true;
+            gSurfReadySec++;
+            // Light both sides of every existing neighbour. One-sided edge
+            // light is the visible border between columns that arrived apart.
+            StreamRelightSeams(w, sStreamJob.cx, sStreamJob.cz);
+            // Sprint-fly loses if caves finish before the next facing hole starts.
+            // Ground is enough to stand on; park caves and fill the hole first.
+            if(StreamFacingSurfaceHole(w, sStreamJob.cx, sStreamJob.cz))
+            {
+                sStreamJob.phase = kStreamJobNone;
+                sStreamJob.col = 0;
+                return;
+            }
             sStreamJob.phase = kStreamJobGen;
             sStreamJob.lightPass = 1;
             return;
@@ -1557,31 +2004,34 @@ void StreamAdvanceJob(CraftWorld* w, unsigned int budgetUs)
     if(sStreamJob.phase == kStreamJobEdges)
     {
         MC_PERF_PHASE_BEGIN(kPhLight);
+        // Since surfaceReady (seams lit, neighbours dirtied, trees in) only the caves and
+        // the floating-snow sweep changed this column. Caves stop 8 under the lowest
+        // ground of their 2x2, so sections above that need no remesh -- here or next door.
+        // Remeshing every neighbour's surface again cost four section builds per column.
+        const int cs = w->CHUNK_SIZE;
         w->RemoveFloatingSnow(col);
+        // Recompute surface band now that trees, snow, and caves have finished decorating,
+        // so tree canopies above the initial terrain height are included in the column's band.
+        col->surfaceKnown = false;
+        w->EnsureSurfaceBand(col);
+        int topCy = col->surfaceKnown ? (col->surfaceY / cs) : 15;
+        if(topCy > 15) topCy = 15;
         w->RelightSharedEdges(sStreamJob.cx, sStreamJob.cz);
-        w->DirtyNeighborMeshes(sStreamJob.cx, sStreamJob.cz);
-        // Trees and the shore arrived after the surface mesh, and a cave can open in the bottom of
-        // that same section. Rebuilding it is what puts both in. Skipping it left the cave solid.
-        // Deeper sections have no mesh yet and are built once, from the finished column.
-        for(int cy = 0; cy < 16; cy++)
-        {
-            int id = col->meshId[cy];
-            if(!w->MeshIdValid(id))
-                continue;
-            if(w->mChunks[id])
-                w->mChunks[id]->needUpdate = true;
-            if(id < (int)w->mTransparentChunks.size() && w->mTransparentChunks[id])
-                w->mTransparentChunks[id]->needUpdate = true;
-        }
+        w->DirtyNeighborMeshes(sStreamJob.cx, sStreamJob.cz, topCy);
+        w->MarkColumnDirty(sStreamJob.cx, sStreamJob.cz, 0, topCy);
         MC_PERF_PHASE_END(kPhLight);
         col->surfaceReady = true;
         col->generated = true;
+        col->decorated = true;
+        gGeneratedSec++;
         MC_PERF_INC(kColumnsDone);
         w->meshPending = true;
-        if(col->blocks[col->Index(0, 0, 0)] == 0)
+        if(col->GetBlock(0, 0, 0) == 0)
             Aurora::Utils::Logger::Instance()->LogMessage("WARNING empty column after generate c.%d.%d (grid=%d light=%d)\n", sStreamJob.cx, sStreamJob.cz, (int)w->meshGridActive, (int)w->meshLightActive);
         sStreamJob.phase = kStreamJobNone;
         sStreamJob.col = 0;
+        if(w->columnArrivedHook)
+            w->columnArrivedHook(w, col, CraftWorld::kColumnLit);
     }
 }
 
@@ -1591,7 +2041,9 @@ void StreamUpdatePins(CraftWorld* w, int pcx, int pcz, int radius)
     // Three columns is ~250 KB of block data. Below this the row is not worth the bytes; the
     // pressure path is already giving columns back, and a lookahead it immediately deletes is
     // just another generate hitch.
-    if(w->HeapFreeKB() < 1600)
+    // HeapFreeKB includes the virgin tail (~7 MB) so this never used to fire.
+    // MallFree is the hole a 56 KB column needs.
+    if(w->MallFreeKB() < 80)
         return;
     if(!sMoveHaveLast)
     {
@@ -1614,6 +2066,23 @@ void StreamUpdatePins(CraftWorld* w, int pcx, int pcz, int radius)
     if(sx == 0 && sz == 0)
         return;
     int dist = radius + 1;
+    // With a short resident set, radius+1 leaves an empty strip between
+    // the near terrain and a floating row. Finish the near row before
+    // spending the three lookahead slots one column beyond it.
+    if(w->lowMemoryMode && w->dimension == 0 && radius >= 2)
+    {
+        dist = 2;
+        if(w->HeapFreeKB() >= 2800)
+        {
+            for(int side = -1; side <= 1; ++side)
+            {
+                ChunkColumn* c = w->FindColumn(pcx + 2 * sx - side * sz, pcz + 2 * sz + side * sx);
+                if(!c || (!c->surfaceReady && !c->generated))
+                    break;
+                if(side == 1) dist = 3;
+            }
+        }
+    }
     int ax = pcx + sx * dist;
     int az = pcz + sz * dist;
     int sideX = -sz;
@@ -1657,6 +2126,9 @@ bool StreamPickPin(CraftWorld* w, int pcx, int pcz, int& outCx, int& outCz)
     return found;
 }
 
+// Set while a caller needs every column it touches built before it returns (the dimension swap).
+static bool sDemandGenSync = false;
+
 ChunkColumn* CraftWorld::EnsureColumn(int cx, int cz, bool generate)
 {
     ChunkColumn* col = FindColumn(cx, cz);
@@ -1699,6 +2171,26 @@ ChunkColumn* CraftWorld::EnsureColumn(int cx, int cz, bool generate)
         // height cache mid-row. The read that missed gets air until the streamer is free.
         if(StreamJobBusy())
             return 0;
+        // A live read (the aim ray, a step check, a mob) used to generate the column right here: ~49 ms
+        // in the nether, in whatever frame made the read, and it happened whenever the pressure cooldown
+        // had the streamer idle. Hand it to the streamer as a sliced job and read air meanwhile, exactly
+        // as while the streamer is busy. The player's own column is still built at once, so a walking
+        // player never stands in a column that is not there.
+        if(generate && !worldGenerating && !spawnGenClip && worldGen && !perfInStreaming && !sDemandGenSync)
+        {
+            const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+            const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+            if(cx != pcx || cz != pcz)
+            {
+                // A read behind the camera (a mob, a fluid tick) must not pull back what was just
+                // dropped there.
+                if(ColumnSkippedBehind(cx, cz))
+                    return 0;
+                StreamBeginColumn(this, cx, cz);
+                col = FindColumn(cx, cz);
+                return (col && col->generated) ? col : 0;
+            }
+        }
         if(!spawnGenClip && LoadColumnFile(cx, cz))
         {
             col = FindColumn(cx, cz);
@@ -1732,19 +2224,23 @@ ChunkColumn* CraftWorld::EnsureColumn(int cx, int cz, bool generate)
         MC_PERF_PHASE_END(genPhase);
         worldGenerating = prev;
         col->generated = true;
+        col->decorated = true;
         MC_PERF_INC(kColumnsDone);
         col->surfaceReady = true;
         RemoveFloatingSnow(col);
         meshPending = true;
-        if(col->blocks[col->Index(0, 0, 0)] == 0)
+        if(col->GetBlock(0, 0, 0) == 0)
             Aurora::Utils::Logger::Instance()->LogMessage("WARNING empty column after generate c.%d.%d (grid=%d light=%d)\n", cx, cz, (int)meshGridActive, (int)meshLightActive);
         // The column's first lighting, the shared-edge relight that follows it, and the neighbour
         // dirtying. Grouped because they are one indivisible follow-up to a new column.
         MC_PERF_PHASE_BEGIN(lightPhase);
         InitColumnLighting(col);
+        col->CompactEmptySections();
         RelightSharedEdges(cx, cz);
         DirtyNeighborMeshes(cx, cz);
         MC_PERF_PHASE_END(lightPhase);
+        if(columnArrivedHook)
+            columnArrivedHook(this, col, kColumnLit);
     }
 
     return col;
@@ -1759,55 +2255,74 @@ void CraftWorld::InitColumnLighting(ChunkColumn* col, int zBegin, int zEnd)
         zBegin = 0;
     if(zEnd < 0 || zEnd > cs)
         zEnd = cs;
+    for(int lz = zBegin; lz < zEnd; lz++)
+        for(int lx = 0; lx < cs; lx++)
+            LightColumnLine(col, lx, lz);
+}
+
+void CraftWorld::LightColumnLine(ChunkColumn* col, int lx, int lz)
+{
+    if(!col)
+        return;
     const int height = col->height;
-    const int yStride = cs;
-    const int zStride = cs * height;
     const int typeCount = (int)blockTypes.size();
     const block_t water = WaterBlock::getID();
     const block_t glass = GlassBlock::getID();
     const block_t leaf = LeavesBlock::getID();
     const block_t birch = BirchLeaves::getID();
     const block_t spruce = SpruceLeaves::getID();
-    block_t* blocks = col->blocks;
-    block_settings_t* settings = col->settings;
-
-    for(int lz = zBegin; lz < zEnd; lz++)
+    const int xzOff = lx | (lz << 8);
+    int level = 0;
+    for(int sy = col->sectionCount - 1; sy >= 0; --sy)
     {
-        block_t* bcol = blocks + lz * zStride;
-        block_settings_t* scol = settings + lz * zStride;
-        for(int lx = 0; lx < cs; lx++)
+        ChunkSection* sec = col->sections[sy];
+        if(!sec && level == 0)
+            continue; // All-air section in full sky light: already 0, skip all 16 cells in O(1).
+        if(!sec)
+            sec = col->EnsureSection(sy);
+        if(!sec)
+            continue;
+        const int baseY = sy << 4;
+        int topLy = (height - 1) - baseY;
+        if(topLy > 15) topLy = 15;
+        block_t* bsec = sec->blocks;
+        block_settings_t* ssec = sec->settings;
+        if(level >= 15)
         {
-            int level = 0;
-            for(int y = height - 1; y >= 0; --y)
+            for(int ly = topLy; ly >= 0; --ly)
             {
-                const int i = lx + y * yStride;
-                scol[i] = (block_settings_t)((scol[i] & OpRedstonePowerMask) | ((level & 15) << 4));
-                if(level >= 15)
-                {
-                    // The rest of this column is in full shadow. The old loop still visited every
-                    // cell and looked the block up; the value it wrote does not depend on the block.
-                    for(int yy = y - 1; yy >= 0; --yy)
-                    {
-                        const int j = lx + yy * yStride;
-                        scol[j] = (block_settings_t)((scol[j] & OpRedstonePowerMask) | (15 << 4));
-                    }
-                    break;
-                }
-                const block_t block = bcol[i];
-                if(block == 0 || block >= typeCount)
-                    continue;
-                const int refraction = blockTypes[block].refraction;
-                if((refraction != 0 && refraction != 2) || block == water)
-                    level++;
-                if(block == glass && level == 0)
-                    level++;
-                if((block == leaf || block == birch || block == spruce) && level == 0)
-                    level += 2;
-                if(block == water && level < 15)
-                    level++;
-                if(level > 15)
-                    level = 15;
+                const int i = xzOff | (ly << 4);
+                ssec[i] = (block_settings_t)((ssec[i] & OpRedstonePowerMask) | (15 << 4));
             }
+            continue;
+        }
+        for(int ly = topLy; ly >= 0; --ly)
+        {
+            const int i = xzOff | (ly << 4);
+            ssec[i] = (block_settings_t)((ssec[i] & OpRedstonePowerMask) | ((level & 15) << 4));
+            if(level >= 15)
+            {
+                for(int lyy = ly - 1; lyy >= 0; --lyy)
+                {
+                    const int j = xzOff | (lyy << 4);
+                    ssec[j] = (block_settings_t)((ssec[j] & OpRedstonePowerMask) | (15 << 4));
+                }
+                break;
+            }
+            const block_t block = bsec[i];
+            if(block == 0 || block >= typeCount)
+                continue;
+            const int refraction = blockTypes[block].refraction;
+            if((refraction != 0 && refraction != 2) || block == water)
+                level++;
+            if(block == glass && level == 0)
+                level++;
+            if((block == leaf || block == birch || block == spruce) && level == 0)
+                level += 2;
+            if(block == water && level < 15)
+                level++;
+            if(level > 15)
+                level = 15;
         }
     }
 }
@@ -1900,7 +2415,7 @@ int CraftWorld::MeshLightTotal() const
 
 // How brightly the nether's unlit air is drawn. See BlockFinalLight for why the dimension needs a
 // floor of its own; this is the one number to turn if the nether reads too dark or too bright.
-static const float kNetherAmbientLight = 0.4f;
+static const float kNetherAmbientLight = 0.47f;
 
 // BlockFinalLightNoCheck's arithmetic once the two levels are known, kept expression for expression
 // (including the double in the shadow-only branch) so the table below gives bit-identical values.
@@ -1993,32 +2508,69 @@ void CraftWorld::FillMeshCachesSlice(unsigned int startUs, unsigned int budgetUs
                 }
             }
             block_t b = 0;
-            if(col && wy >= 0 && wy < col->height)
+            if(MeshColumnHasTerrain(col) && wy >= 0 && wy < col->height)
             {
-                const int cs = col->chunkSize;
-                const int idx = (wx - colX0) + wy * cs + (wz - col->cz * cs) * cs * col->height;
-                b = col->blocks[idx];
-                const block_settings_t s = col->settings[idx];
+                const ChunkSection* sec = col->sections[wy >> 4];
+                block_settings_t s = 0;
+                if(sec)
+                {
+                    const int cs = col->chunkSize;
+                    const int idx = ChunkColumn::SectionIndex(wx - colX0, wy & 15, wz - col->cz * cs);
+                    b = sec->blocks[idx];
+                    s = sec->settings[idx];
+                }
                 if(rowInWorld && wx >= 0 && wx < worldLimit && (b == lavaA || b == lavaB))
                     meshLight[i] = 1.0f;
                 else if((s & 15) != 0 && IsStateCellBlock(b))
                     meshLight[i] = lightTable[256 + s];
                 else
                     meshLight[i] = lightTable[s];
+                // A block a piston is sliding, and the head cell it left, are drawn by the
+                // overlay. Left as solid cubes here, the faces under them stay culled for
+                // the whole stroke -- the hole under the block that just moved.
+                if(!mPistonStrokes.empty() && b != 0 && b < typeCount)
+                {
+                    float sox, soy, soz;
+                    if(PistonSlide(wx, wy, wz, &sox, &soy, &soz))
+                        b = 0;
+                    else if(blockTypes[b].blockModel == 18)
+                    {
+                        float prog = 0.0f;
+                        bool extn = false;
+                        if(GetPistonStroke(wx, wy, wz, true, PistonFacingFromState(s & OpRedstonePowerMask), &prog, &extn))
+                            b = 0;
+                    }
+                }
             }
             else
             {
-                meshLight[i] = lightTable[256 + dummySettings];
+                meshLight[i] = lightTable[0];
+                // Missing, or allocated and still air while it generates: a wall at every
+                // height, not only below surfaceMinY. Sealing only the basement still drew
+                // the hillside (grass, dirt, stone) into the hole. Grass tops still draw
+                // because the air above them is in THIS column. A real cliff or cave waits
+                // until the neighbour has terrain, then DirtyNeighborMeshes rebuilds.
+                // World-edge cells stay air so the map border still has a side.
+                if(rowInWorld && wx >= 0 && wx < worldLimit)
+                    b = RockBlock::getID();
             }
             meshBlocks[i] = b;
-            unsigned char f = 0;
-            if(b < typeCount)
-            {
-                const BaseBlock& t = blockTypes[b];
-                if(t.transparent) f |= MeshFlagTransparent;
-                if(t.lightSource) f |= MeshFlagLightSource;
-                if(t.refraction == 2) f |= MeshFlagRefraction2;
+                unsigned char f = 0;
+                if(b < typeCount)
+                {
+                    const BaseBlock& t = blockTypes[b];
+                    if(t.transparent) f |= MeshFlagTransparent;
+                    if(t.lightSource) f |= MeshFlagLightSource;
+                    if(t.refraction == 2) f |= MeshFlagRefraction2;
                 if(b != 0 && !t.transparent && t.blockModel == 0) f |= MeshFlagWall;
+            }
+            // Stone seal is only face-cull. Counting it as a wall for AO painted a
+            // dark stripe on every chunk border until the neighbour arrived -- and
+            // that remesh often lost to a farther hole, so the stripe stayed.
+            if(!MeshColumnHasTerrain(col) && b == RockBlock::getID())
+            {
+                f |= MeshFlagTransparent;
+                f &= (unsigned char)~MeshFlagWall;
             }
             meshFlags[i] = f;
         }
@@ -2048,37 +2600,54 @@ void CraftWorld::EndMeshCaches()
 
 void CraftWorld::CreateMeshesForColumn(ChunkColumn* col, int forceCy)
 {
-    // An allocated column is all air until generation finishes. SectionHasExposedFaces then reports
-    // "nothing to draw" and the caller stores meshId -2, which is permanent: the scan never revisits
-    // -2. The blocks arrive a few frames later and the chunk stays invisible. That is the ground that
-    // cannot catch up while you move.
     if(!col || !col->generated)
         return;
+    EnsureSurfaceBand(col);
     int chunksY = (WORLD_HEIGHT + CHUNK_SIZE - 1) / CHUNK_SIZE;
     if(chunksY > 16)
         chunksY = 16;
     int startX = col->cx * CHUNK_SIZE;
     int startZ = col->cz * CHUNK_SIZE;
+    int minGroundCy = col->surfaceKnown ? (col->surfaceMinY / CHUNK_SIZE) : 0;
     for(int cy = 0; cy < chunksY; cy++)
     {
         if(MeshIdValid(col->meshId[cy]))
             continue;
-        int startY = cy * CHUNK_SIZE;
         bool force = (forceCy == cy);
-        if(!force && col->meshId[cy] == -2)
+        // O(1) air skip via sparse ChunkSection.
+        if(!force && (unsigned)cy < (unsigned)col->sectionCount && col->sections[cy] == 0)
+        {
+            col->meshState[cy] = ChunkColumn::kSecMeshClean;
+            continue;
+        }
+        if(!force && col->meshState[cy] == ChunkColumn::kSecMeshClean)
+            continue;
+        int startY = cy * CHUNK_SIZE;
+        if(!force && !ColumnWantsMesh(col->cx, col->cz))
             continue;
         if(!force && !SectionInPlayerZone(startX, startY, startZ))
             continue;
-        // Off-camera sections are left as raw blocks until the camera looks at them -- see SectionInView.
-        // `force` is a targeted rebuild of one named section and is never gated.
+        // At world entry, build everything from the ground band upward (including trees and hills);
+        // deep underground caves wait for the per-frame scheduler so world start stays fast.
+        if(!force && cy < minGroundCy)
+            continue;
+        int ringX = col->cx - ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+        int ringZ = col->cz - ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+        if(ringX < 0) ringX = -ringX;
+        if(ringZ < 0) ringZ = -ringZ;
+        const bool essentialGround = (ringX <= 1 && ringZ <= 1);
+        if(!force && MallFreeKB() < (essentialGround ? 48 : 192))
+            break;
         if(!force && !SectionInView(startX, startY, startZ))
             continue;
         if(!force && !SectionHasExposedFaces(startX, startY, startZ))
         {
-            col->meshId[cy] = -2;
+            col->meshState[cy] = ChunkColumn::kSecMeshClean;
             continue;
         }
         col->meshId[cy] = CreateFullMeshChunk(startX, startY, startZ);
+        if(MeshIdValid(col->meshId[cy]))
+            col->meshState[cy] = ChunkColumn::kSecMeshClean;
     }
     DirtyNeighborMeshes(col->cx, col->cz);
 }
@@ -2132,6 +2701,18 @@ void CraftWorld::DestroyMeshesForColumn(ChunkColumn* col)
                 else
                     u++;
             }
+            // The draw list too: drawWorld walks it after this and read a null transparent mesh
+            // through an id left behind here (PPSSPP: invalid read at 0 in drawWorld).
+            for(unsigned int u = 0; u < mNearestChunksIds.size(); )
+            {
+                if(mNearestChunksIds[u] == id)
+                {
+                    mNearestChunksIds[u] = mNearestChunksIds.back();
+                    mNearestChunksIds.pop_back();
+                }
+                else
+                    u++;
+            }
             mChunks[id]->reset();
             delete mChunks[id];
             mChunks[id] = 0;
@@ -2139,6 +2720,7 @@ void CraftWorld::DestroyMeshesForColumn(ChunkColumn* col)
             mTransparentChunks[id] = 0;
         }
         col->meshId[i] = -1;
+        col->meshState[i] = ChunkColumn::kSecMeshUnbuilt;
     }
 }
 
@@ -2161,49 +2743,122 @@ int CraftWorld::ColumnTopY(ChunkColumn* col) const
     if(!col)
         return 0;
     int cs = col->chunkSize;
-    for(int y = col->height - 1; y >= 0; y--)
+    for(int sy = col->sectionCount - 1; sy >= 0; sy--)
     {
-        const block_t* row = col->blocks + col->Index(0, y, 0);
-        int stride = col->Index(0, y, 1) - col->Index(0, y, 0);
-        for(int lz = 0; lz < cs; lz++)
+        const ChunkSection* sec = col->sections[sy];
+        if(!sec)
+            continue;
+        const int baseY = sy << 4;
+        int topLy = (col->height - 1) - baseY;
+        if(topLy > 15) topLy = 15;
+        for(int ly = topLy; ly >= 0; ly--)
         {
-            const block_t* p = row + lz * stride;
-            for(int lx = 0; lx < cs; lx++)
-                if(p[lx] != 0)
-                    return y;
+            const int lyOff = ly << 4;
+            for(int lz = 0; lz < cs; lz++)
+            {
+                const block_t* p = sec->blocks + (lyOff | (lz << 8));
+                for(int lx = 0; lx < cs; lx++)
+                    if(p[lx] != 0)
+                        return baseY + ly;
+            }
         }
     }
     return 0;
 }
 
-void CraftWorld::RemoveFloatingSnow(ChunkColumn* col)
+int CraftWorld::RemoveFloatingSnow(ChunkColumn* col)
 {
+    int topRemoved = -1;
     if(!col)
-        return;
+        return topRemoved;
     int cs = col->chunkSize;
     block_t snow = Snow2::getID();
-    for(int lz = 0; lz < cs; lz++)
+    for(int sy = 0; sy < col->sectionCount; sy++)
     {
-        for(int lx = 0; lx < cs; lx++)
+        ChunkSection* sec = col->sections[sy];
+        if(!sec)
+            continue;
+        const int baseY = sy << 4;
+        int maxLy = col->height - baseY;
+        if(maxLy > 16) maxLy = 16;
+        for(int ly = (sy == 0 ? 1 : 0); ly < maxLy; ly++)
         {
-            for(int y = 1; y < col->height; y++)
+            const int y = baseY + ly;
+            const int lyOff = ly << 4;
+            for(int lz = 0; lz < cs; lz++)
             {
-                int idx = col->Index(lx, y, lz);
-                if(col->blocks[idx] != snow)
-                    continue;
-                block_t under = col->blocks[col->Index(lx, y - 1, lz)];
-                if(under == 0 || under == snow || (under < blockTypes.size() && blockTypes[under].blockModel != 0))
-                    col->blocks[idx] = 0;
+                block_t* row = sec->blocks + (lyOff | (lz << 8));
+                for(int lx = 0; lx < cs; lx++)
+                {
+                    if(row[lx] != snow)
+                        continue;
+                    block_t under = col->GetBlock(lx, y - 1, lz);
+                    if(under == 0 || under == snow || (under < blockTypes.size() && blockTypes[under].blockModel != 0))
+                    {
+                        row[lx] = 0;
+                        if(y > topRemoved)
+                            topRemoved = y;
+                    }
+                }
             }
         }
     }
+    return topRemoved;
 }
 
 // Called when a column gets new block data. Only the four face neighbours share faces
 // with it, and only their sections at or below this column's highest block can have
 // drawn a wall against what used to be "air". Diagonal neighbours and sky sections are
 // left alone: each remesh costs a whole frame on the PSP.
-void CraftWorld::DirtyNeighborMeshes(int cx, int cz)
+void CraftWorld::MarkSectionDirty(int cx, int cy, int cz)
+{
+    if(cy < 0 || cy >= 16)
+        return;
+    ChunkColumn* col = FindColumn(cx, cz);
+    if(!col)
+        return;
+    int id = col->meshId[cy];
+    if(MeshIdValid(id))
+    {
+        mChunks[id]->needUpdate = true;
+        if(id < (int)mTransparentChunks.size() && mTransparentChunks[id])
+            mTransparentChunks[id]->needUpdate = true;
+        col->meshState[cy] = ChunkColumn::kSecMeshDirty;
+    }
+    else
+    {
+        col->meshState[cy] = ChunkColumn::kSecMeshUnbuilt;
+    }
+    meshPending = true;
+}
+
+void CraftWorld::MarkColumnDirty(int cx, int cz, int minCy, int maxCy)
+{
+    ChunkColumn* col = FindColumn(cx, cz);
+    if(!col)
+        return;
+    if(minCy < 0) minCy = 0;
+    if(maxCy > 15) maxCy = 15;
+    for(int cy = minCy; cy <= maxCy; cy++)
+    {
+        int id = col->meshId[cy];
+        if(MeshIdValid(id))
+        {
+            mChunks[id]->needUpdate = true;
+            if(id < (int)mTransparentChunks.size() && mTransparentChunks[id])
+                mTransparentChunks[id]->needUpdate = true;
+            col->meshState[cy] = ChunkColumn::kSecMeshDirty;
+            meshPending = true;
+        }
+        else if((unsigned)cy < (unsigned)col->sectionCount && col->sections[cy] != 0)
+        {
+            col->meshState[cy] = ChunkColumn::kSecMeshUnbuilt;
+            meshPending = true;
+        }
+    }
+}
+
+void CraftWorld::DirtyNeighborMeshes(int cx, int cz, int maxCyLimit)
 {
     ChunkColumn* self = FindColumn(cx, cz);
     int maxCy = 15;
@@ -2212,21 +2867,36 @@ void CraftWorld::DirtyNeighborMeshes(int cx, int cz)
         maxCy = ColumnTopY(self) / CHUNK_SIZE + 1;
         if(maxCy > 15) maxCy = 15;
     }
+    if(maxCy > maxCyLimit)
+        maxCy = maxCyLimit;
     static const int ox[4] = { -1, 1, 0, 0 };
     static const int oz[4] = { 0, 0, -1, 1 };
+    // Self first: decorate and a neighbour arriving both change this column's
+    // faces and baked light.
+    ChunkColumn* cols[5] = { self, 0, 0, 0, 0 };
     for(int n = 0; n < 4; n++)
+        cols[n + 1] = FindColumn(cx + ox[n], cz + oz[n]);
+    for(int n = 0; n < 5; n++)
     {
-        ChunkColumn* col = FindColumn(cx + ox[n], cz + oz[n]);
+        ChunkColumn* col = cols[n];
         if(!col)
             continue;
         for(int cy = 0; cy <= maxCy; cy++)
         {
             int id = col->meshId[cy];
-            if(!MeshIdValid(id))
-                continue;
-            mChunks[id]->needUpdate = true;
-            if(id < (int)mTransparentChunks.size() && mTransparentChunks[id])
-                mTransparentChunks[id]->needUpdate = true;
+            if(MeshIdValid(id))
+            {
+                mChunks[id]->needUpdate = true;
+                if(id < (int)mTransparentChunks.size() && mTransparentChunks[id])
+                    mTransparentChunks[id]->needUpdate = true;
+                col->meshState[cy] = ChunkColumn::kSecMeshDirty;
+                meshPending = true;
+            }
+            else if((unsigned)cy < (unsigned)col->sectionCount && col->sections[cy] != 0)
+            {
+                col->meshState[cy] = ChunkColumn::kSecMeshUnbuilt;
+                meshPending = true;
+            }
         }
     }
 }
@@ -2235,182 +2905,187 @@ void CraftWorld::RelightSharedEdges(int cx, int cz)
 {
     if(CHUNK_SIZE <= 0)
         return;
+    // Straight on the column arrays. Through initPutBlocksLight every cell paid a
+    // column lookup for the block, the refraction and the store -- 640 lines per
+    // seam pass, most of a streamed column's light time.
+    const int last = CHUNK_SIZE - 1;
+    ChunkColumn* self = FindColumn(cx, cz);
+    if(self && MeshColumnHasTerrain(self) && self->chunkSize == CHUNK_SIZE)
+    {
+        for(int i = 0; i < CHUNK_SIZE; i++)
+        {
+            LightColumnLine(self, 0, i);
+            LightColumnLine(self, last, i);
+            LightColumnLine(self, i, 0);
+            LightColumnLine(self, i, last);
+        }
+    }
     ChunkColumn* west = FindColumn(cx - 1, cz);
-    if(west)
-    {
-        int x = west->cx * CHUNK_SIZE + CHUNK_SIZE - 1;
-        int z0 = west->cz * CHUNK_SIZE;
+    if(west && west->chunkSize == CHUNK_SIZE)
         for(int lz = 0; lz < CHUNK_SIZE; lz++)
-            initPutBlocksLight(x, z0 + lz);
-    }
+            LightColumnLine(west, last, lz);
     ChunkColumn* east = FindColumn(cx + 1, cz);
-    if(east)
-    {
-        int x = east->cx * CHUNK_SIZE;
-        int z0 = east->cz * CHUNK_SIZE;
+    if(east && east->chunkSize == CHUNK_SIZE)
         for(int lz = 0; lz < CHUNK_SIZE; lz++)
-            initPutBlocksLight(x, z0 + lz);
-    }
+            LightColumnLine(east, 0, lz);
     ChunkColumn* north = FindColumn(cx, cz - 1);
-    if(north)
-    {
-        int z = north->cz * CHUNK_SIZE + CHUNK_SIZE - 1;
-        int x0 = north->cx * CHUNK_SIZE;
+    if(north && north->chunkSize == CHUNK_SIZE)
         for(int lx = 0; lx < CHUNK_SIZE; lx++)
-            initPutBlocksLight(x0 + lx, z);
-    }
+            LightColumnLine(north, lx, last);
     ChunkColumn* south = FindColumn(cx, cz + 1);
-    if(south)
-    {
-        int z = south->cz * CHUNK_SIZE;
-        int x0 = south->cx * CHUNK_SIZE;
+    if(south && south->chunkSize == CHUNK_SIZE)
         for(int lx = 0; lx < CHUNK_SIZE; lx++)
-            initPutBlocksLight(x0 + lx, z);
-    }
+            LightColumnLine(south, lx, 0);
 }
 
 static bool meshRebuildRetryDue();
+static int sSkipQueuedRebuilds = 0;
 
 void CraftWorld::TryMeshOneSection()
 {
-    if(!meshPending || meshBuildsThisFrame > 0 || loadedColumns.empty() || CHUNK_SIZE <= 0)
+    if(!meshPending || meshJobKind != kMeshJobNone || loadedColumns.empty() || CHUNK_SIZE <= 0)
         return;
-    int pcy = (int)playerPos.y / CHUNK_SIZE;
+
+    if(MallFreeKB() < 192)
+    {
+        UnmeshHiddenColumns();
+        InvalidateHeapFreeCache();
+    }
+
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+    const int pcy = (int)playerPos.y / CHUNK_SIZE;
     int chunksY = (WORLD_HEIGHT + CHUNK_SIZE - 1) / CHUNK_SIZE;
     if(chunksY > 16)
         chunksY = 16;
+
+    const unsigned int kPickSliceUs = 2500u;
+    const unsigned int pickStartUs = sceKernelGetSystemTimeLow();
+    const bool tightHeap = (MallFreeKB() < 256);
+
     for(int skipBuried = 0; skipBuried < 8; skipBuried++)
     {
+        if(skipBuried > 0 && (unsigned int)(sceKernelGetSystemTimeLow() - pickStartUs) > kPickSliceUs)
+            return;
+
         ChunkColumn* bestCol = 0;
         int bestCy = -1;
         int bestScore = 0x7fffffff;
-        // A hole the player can see always beats a brand-new section further out. Without this
-        // split, look-direction plus the old "valid meshId waits" penalty made the picker start
-        // the next horizon chunk while the hole they just crossed sat at tris=0/0.
-        ChunkColumn* bestHoleCol = 0;
-        int bestHoleCy = -1;
-        int bestHoleScore = 0x7fffffff;
+
         for(unsigned int i = 0; i < loadedColumns.size(); i++)
         {
             ChunkColumn* col = loadedColumns[i];
-            // An unfinished column is still the allocator's air until its terrain rows land. Scanning
-            // that stores meshId -2 and the ground never appears. `surfaceReady` is the point the
-            // ground and the water exist, which is before the caves.
             if(!col || (!col->generated && !col->surfaceReady))
                 continue;
+            const bool wantsMesh = ColumnWantsMesh(col->cx, col->cz);
+            const bool pinned = StreamColumnPinned(col->cx, col->cz);
+            if(!wantsMesh && !pinned)
+                continue;
+
             EnsureSurfaceBand(col);
-            int startX = col->cx * CHUNK_SIZE;
-            int startZ = col->cz * CHUNK_SIZE;
+            const int startX = col->cx * CHUNK_SIZE;
+            const int startZ = col->cz * CHUNK_SIZE;
+            int adx = col->cx - pcx; if(adx < 0) adx = -adx;
+            int adz = col->cz - pcz; if(adz < 0) adz = -adz;
+            const int ring = adx > adz ? adx : adz;
+            const int minGroundCy = col->surfaceKnown ? (col->surfaceMinY / CHUNK_SIZE) : 0;
+
             for(int cy = 0; cy < chunksY; cy++)
             {
-                if(col->meshId[cy] == -3)
-                {
-                    if(!col->generated)
-                        continue;
-                    col->meshId[cy] = -1;
-                }
-                int startY = cy * CHUNK_SIZE;
                 const int mid = col->meshId[cy];
-                if(mid == -2)
+                const bool validMid = MeshIdValid(mid);
+
+                // O(1) air skip: a NULL ChunkSection with no mesh has zero blocks.
+                if(!validMid && (unsigned)cy < (unsigned)col->sectionCount && col->sections[cy] == 0)
+                {
+                    col->meshState[cy] = ChunkColumn::kSecMeshClean;
                     continue;
-                // Already the job in flight: do not pick it again.
-                if(MeshIdValid(mid) && mid == meshJobId)
+                }
+                if(!validMid && col->meshState[cy] == ChunkColumn::kSecMeshClean)
                     continue;
-                bool emptyHole = !MeshIdValid(mid);
+                if(validMid && mid == meshJobId)
+                    continue;
+
                 bool hasFaces = false;
-                bool emptyNeedsExposeCheck = false;
+                bool dirty = false;
                 bool oomHold = false;
-                if(MeshIdValid(mid))
+                bool emptyNeedsExposeCheck = false;
+                if(validMid)
                 {
-                    SimpleMeshChunk* o = mid < (int)mChunks.size() ? mChunks[mid] : 0;
-                    SimpleMeshChunk* t = mid < (int)mTransparentChunks.size() ? mTransparentChunks[mid] : 0;
+                    SimpleMeshChunk* o = mChunks[mid];
+                    SimpleMeshChunk* t = mTransparentChunks[mid];
                     const int tris = (o ? o->trienglesCount : 0) + (t ? t->trienglesCount : 0);
-                    const bool dirty = (o && o->needUpdate) || (t && t->needUpdate);
-                    const bool oom = (o && o->outOfMemory) || (t && t->outOfMemory);
-                    hasFaces = tris > 0;
-                    emptyHole = (tris == 0);
-                    oomHold = oom;
-                    if(hasFaces && !dirty && !oom)
+                    dirty = (o && o->needUpdate) || (t && t->needUpdate);
+                    oomHold = (o && o->outOfMemory) || (t && t->outOfMemory);
+                    hasFaces = (tris > 0);
+                    if(hasFaces && !dirty && !oomHold)
+                    {
+                        col->meshState[cy] = ChunkColumn::kSecMeshClean;
                         continue;
-                    // Placeholder meshes keep needUpdate set. A finished empty with no dirty flag
-                    // is only a hole if the world still has faces -- checked after the view gate.
-                    emptyNeedsExposeCheck = emptyHole && !dirty && !oom;
+                    }
+                    emptyNeedsExposeCheck = (!hasFaces && !dirty && !oomHold);
                 }
-                if(!col->generated)
-                {
-                    // Caves are still carving below this. Draw the ground -- every section the ground
-                    // passes through, not only the summit's -- and, where the sea is higher than the
-                    // floor, the water. Deeper sections wait until the column is finished.
-                    int lo = col->surfaceMinY / CHUNK_SIZE;
-                    int hi = col->surfaceY / CHUNK_SIZE;
-                    int shore = waterLevel > col->surfaceMinY ? waterLevel / CHUNK_SIZE : lo;
-                    if(shore > hi)
-                        hi = shore;
-                    if(cy < lo || cy > hi)
-                        continue;
-                }
-                bool inZone = SectionInPlayerZone(startX, startY, startZ, col);
-                // The three columns kept one chunk past the ring, in the direction of travel. Their
-                // surface band is meshed before it enters the view, so the faces exist when the player
-                // arrives. Overworld only: a nether column is mostly exposed faces, and meshing it
-                // ahead of the camera is how that dimension runs out of memory. On-screen holes still
-                // win; the penalty below is that rule.
-                bool ahead = StreamColumnPinned(col->cx, col->cz) && (col->generated || col->surfaceReady) && dimension == 0;
-                if(!inZone)
-                {
-                    if(!ahead)
-                        continue;
-                    int band = cy - pcy;
-                    if(band < 0) band = -band;
-                    if(band > 1)
-                        continue;
-                }
-                else if(!SectionInView(startX, startY, startZ))
-                    continue;
-                if(emptyNeedsExposeCheck && !SectionHasExposedFaces(startX, startY, startZ))
-                    continue;
-                int score = SectionMeshPriority(startX, startY, startZ, col);
-                if(!inZone)
-                    score += 4096;
-                // Rebuilds of geometry already on screen wait behind anything that has never been
-                // drawn. The old +1000000 applied to every valid meshId, so a 0-triangle hole
-                // lost to a brand-new meshId=-1 at the horizon.
-                if(hasFaces)
-                    score += 1000000;
-                // Holes: empty meshes, or never-meshed ground in the ring the player is in or
-                // touching. A new column at ring 2+ is not a hole -- it waits until these are gone.
-                int adx = col->cx - ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
-                int adz = col->cz - ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
-                if(adx < 0) adx = -adx;
-                if(adz < 0) adz = -adz;
-                const int ring = adx > adz ? adx : adz;
-                // A section two or more below the ground, and not next to the player, is a deep cave.
-                // It was taking the only mesh slot (the 20:08 log: dozens of meshId=-1 under the
-                // surface while the ground the player could see waited). The cliff directly under
-                // the surface still builds. So does the section the player is in.
-                if(col->surfaceKnown && !SectionInSurfaceBand(col, startY))
-                {
-                    int gap = col->surfaceMinY / CHUNK_SIZE - cy;
-                    int vdy = cy - pcy;
-                    if(vdy < 0) vdy = -vdy;
-                    if(gap > 1 && vdy > 1)
-                        continue;
-                }
-                const bool isHole = emptyHole && (MeshIdValid(mid) || ring <= 1);
-                // A section that just failed to allocate is not rebuilt every frame. That loop
-                // held one job and left the cave empty.
+
                 if(oomHold && !meshRebuildRetryDue())
                     continue;
-                if(isHole)
+
+                const int startY = cy * CHUNK_SIZE;
+                if(!col->generated)
                 {
-                    if(score < bestHoleScore)
+                    // Before caves/trees finish, only mesh from the ground band upward.
+                    if(cy < minGroundCy)
+                        continue;
+                }
+
+                // Deep underground caves (2+ sections below ground and away from player Y)
+                // are strictly lower priority — never trees, mountains, or sky builds above ground!
+                int ady = cy - pcy;
+                if(ady < 0) ady = -ady;
+                const bool deepCave = (dimension != 1 && col->surfaceKnown && cy < minGroundCy - 1 && ady > 1);
+                if(deepCave && tightHeap)
+                    continue;
+
+                const bool inZone = SectionInPlayerZone(startX, startY, startZ, col);
+                if(!inZone)
+                {
+                    if(!(pinned && dimension == 0 && ady <= 1))
+                        continue;
+                }
+
+                if(emptyNeedsExposeCheck)
+                {
+                    const unsigned int kNoFacesRecheckUs = 2000000u;
+                    SimpleMeshChunk* o = mChunks[mid];
+                    const unsigned int nowUs = sceKernelGetSystemTimeLow();
+                    if(o && o->noFacesCheckedAt != 0 && (unsigned int)(nowUs - o->noFacesCheckedAt) < kNoFacesRecheckUs)
+                        continue;
+                    if(!SectionHasExposedFaces(startX, startY, startZ))
                     {
-                        bestHoleScore = score;
-                        bestHoleCol = col;
-                        bestHoleCy = cy;
+                        if(o)
+                            o->noFacesCheckedAt = nowUs ? nowUs : 1u;
+                        col->meshState[cy] = ChunkColumn::kSecMeshClean;
+                        continue;
                     }
                 }
-                else if(score < bestScore)
+
+                const bool inView = SectionInView(startX, startY, startZ);
+                int score = ring * 4096 + ady * 128;
+                if(!inView)
+                    score += 65536;
+                if(!inZone)
+                    score += 16384;
+                // A hole in nearby terrain takes precedence over refreshing
+                // already drawable geometry and filling underground sections.
+                if(!hasFaces && ring <= 2 && dimension == 0 && SectionInSurfaceBand(col, startY))
+                    score -= inView ? 32768 : 8192;
+                if(!hasFaces && dimension==1 && inView && ady<=1 && ring<=2)
+                    score -= 20000;
+                if(hasFaces && dirty)
+                    score += 2048;
+                if(deepCave)
+                    score += 262144;
+
+                if(score < bestScore)
                 {
                     bestScore = score;
                     bestCol = col;
@@ -2418,46 +3093,220 @@ void CraftWorld::TryMeshOneSection()
                 }
             }
         }
-        if(bestHoleCol)
-        {
-            bestCol = bestHoleCol;
-            bestCy = bestHoleCy;
-        }
+
         if(!bestCol || bestCy < 0)
         {
             meshPending = false;
             return;
         }
-        int startX = bestCol->cx * CHUNK_SIZE;
-        int startY = bestCy * CHUNK_SIZE;
-        int startZ = bestCol->cz * CHUNK_SIZE;
-        if(MeshIdValid(bestCol->meshId[bestCy]))
+
+        const int startX = bestCol->cx * CHUNK_SIZE;
+        const int startY = bestCy * CHUNK_SIZE;
+        const int startZ = bestCol->cz * CHUNK_SIZE;
+        const int mid = bestCol->meshId[bestCy];
+        if(MeshIdValid(mid))
         {
-            RequestMeshRebuild(kMeshJobFull, bestCol->meshId[bestCy], true);
+            // Remove from toUpdate if also queued there so we don't rebuild it twice.
+            for(unsigned int u = 0; u < toUpdate.size(); )
+            {
+                if(toUpdate[u] == mid)
+                    toUpdate.erase(toUpdate.begin() + u);
+                else
+                    u++;
+            }
+            RequestMeshRebuild(kMeshJobFull, mid, true);
             return;
         }
+
         if(!SectionHasExposedFaces(startX, startY, startZ))
         {
-            // Not finished yet: an empty answer is air the trees have not grown into, or stone the
-            // caves have not opened. -2 would never be rebuilt. -3 means "ask again when the column
-            // is done."
-            if(!bestCol->generated)
-            {
-                bestCol->meshId[bestCy] = -3;
-                continue;
-            }
-            bestCol->meshId[bestCy] = -2;
+            if(bestCol->generated)
+                bestCol->meshState[bestCy] = ChunkColumn::kSecMeshClean;
+            else
+                return;
             continue;
         }
-        // `false`: the walk is queued as a job rather than run here. This path used to build the section
-        // inline, which is the same 4,096-cell walk as a rebuild -- a 30 ms section, every 0.08 s, right in
-        // the middle of the streaming the perf lines are complaining about. It is thinned to one section at
-        // a time by `meshIdleTimer` either way; the job just stops that one section from being a frame.
+
         bestCol->meshId[bestCy] = CreateFullMeshChunk(startX, startY, startZ, false);
+        if(bestCol->meshId[bestCy] < 0)
+        {
+            static int sFailLogged = 0;
+            if(sFailLogged < 8)
+            {
+                sFailLogged++;
+                Aurora::Utils::Logger::Instance()->LogMessage("mesh scan: section %d,%d,%d could not be created (id %d), mallFree=%d KB heapFree=%d KB\n",
+                    startX, startY, startZ, bestCol->meshId[bestCy], MallFreeKB(), HeapFreeKB());
+            }
+            return;
+        }
         AddNearestMeshId(bestCol->meshId[bestCy]);
-        // No neighbour dirtying here: neighbours were built from real block data (the
-        // column already existed), so their faces against this section are correct.
+        // CreateFullMeshChunk already scheduled this section. Allocating a mesh
+        // changes neither blocks nor lighting. Seam changes dirty neighbours
+        // when terrain arrives, gets edited, or is unloaded.
+        bestCol->meshState[bestCy] = ChunkColumn::kSecMeshDirty;
         return;
+    }
+}
+
+void CraftWorld::StepMeshScheduler(unsigned int budgetUs)
+{
+    if(budgetUs < 1500u)
+        return;
+
+    const unsigned int schedStartUs = sceKernelGetSystemTimeLow();
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+
+    // Up to 4 small sections (e.g. tree tops, partial sky sections) can complete
+    // within a single frame's budget instead of artificially capping at 1 per frame.
+    for(int step = 0; step < 4; step++)
+    {
+        unsigned int elapsed = (unsigned int)((int)sceKernelGetSystemTimeLow() - (int)schedStartUs);
+        if(step > 0 && elapsed + 1000u >= budgetUs)
+            break;
+        unsigned int remUs = (elapsed < budgetUs) ? (budgetUs - elapsed) : 0u;
+        if(remUs < 1000u)
+            break;
+
+        // 1. Always finish or advance the active sliced job first.
+        if(meshJobKind != kMeshJobNone)
+        {
+            MC_PERF_PHASE_BEGIN(kPhMeshJob);
+            bool done = AdvanceMeshJob(remUs);
+            MC_PERF_PHASE_END(kPhMeshJob);
+            meshBuildsThisFrame = done ? 0 : 1;
+            if(!done)
+                break;
+            continue;
+        }
+
+        // 2. Priority A: fast queue (fluid/immediate) and player-adjacent edits (ring <= 1).
+        bool started = false;
+        if(sSkipQueuedRebuilds <= 0 && physicsBoxesThisFrame == 0)
+        {
+            if(!toFastUpdate.empty())
+            {
+                int fid = toFastUpdate[0];
+                toFastUpdate.erase(toFastUpdate.begin());
+                if(MeshIdValid(fid))
+                {
+                    MC_PERF_INC(kFastDrained);
+                    RequestMeshRebuild(kMeshJobFull, fid, true);
+                    started = (meshJobKind != kMeshJobNone);
+                }
+            }
+            if(!started && !toUpdate.empty())
+            {
+                int nearPick = -1;
+                int nearScore = 0x7fffffff;
+                for(unsigned int i = 0; i < toUpdate.size(); )
+                {
+                    const int cand = toUpdate[i];
+                    if(!MeshIdValid(cand))
+                    {
+                        toUpdate.erase(toUpdate.begin() + i);
+                        continue;
+                    }
+                    SimpleMeshChunk* o = mChunks[cand];
+                    SimpleMeshChunk* t = mTransparentChunks[cand];
+                    if((o->outOfMemory || t->outOfMemory) && !meshRebuildRetryDue())
+                    {
+                        i++;
+                        continue;
+                    }
+                    int adx = ChunkFloorDiv(o->chunkStartX, CHUNK_SIZE) - pcx;
+                    int adz = ChunkFloorDiv(o->chunkStartZ, CHUNK_SIZE) - pcz;
+                    if(adx < 0) adx = -adx;
+                    if(adz < 0) adz = -adz;
+                    if(adx <= 1 && adz <= 1)
+                    {
+                        int sc = SectionMeshPriority(o->chunkStartX, o->chunkStartY, o->chunkStartZ);
+                        if(sc < nearScore)
+                        {
+                            nearScore = sc;
+                            nearPick = (int)i;
+                        }
+                    }
+                    i++;
+                }
+                if(nearPick >= 0)
+                {
+                    int cid = toUpdate[nearPick];
+                    toUpdate.erase(toUpdate.begin() + nearPick);
+                    MC_PERF_INC(kToUpdateDrained);
+                    RequestMeshRebuild(kMeshJobFull, cid, true);
+                    started = (meshJobKind != kMeshJobNone);
+                }
+            }
+        }
+
+        // 3. Priority B: unified visible/streaming section scan (terrain, trees, sky, caves).
+        if(!started && meshPending)
+        {
+            meshIdleTimer = 0.0f;
+            MC_PERF_PHASE_BEGIN(kPhMeshTick);
+            TryMeshOneSection();
+            MC_PERF_PHASE_END(kPhMeshTick);
+            started = (meshJobKind != kMeshJobNone);
+        }
+
+        // 4. Priority C: any remaining deferred toUpdate entries beyond ring 1.
+        if(!started && sSkipQueuedRebuilds <= 0 && physicsBoxesThisFrame == 0 && !toUpdate.empty())
+        {
+            int pick = -1;
+            int bestDrain = 0x7fffffff;
+            for(unsigned int i = 0; i < toUpdate.size(); )
+            {
+                const int cand = toUpdate[i];
+                if(!MeshIdValid(cand))
+                {
+                    toUpdate.erase(toUpdate.begin() + i);
+                    continue;
+                }
+                SimpleMeshChunk* o = mChunks[cand];
+                SimpleMeshChunk* t = mTransparentChunks[cand];
+                if((o->outOfMemory || t->outOfMemory) && !meshRebuildRetryDue())
+                {
+                    i++;
+                    continue;
+                }
+                int sc = SectionMeshPriority(o->chunkStartX, o->chunkStartY, o->chunkStartZ);
+                if(sc < bestDrain)
+                {
+                    bestDrain = sc;
+                    pick = (int)i;
+                }
+                i++;
+            }
+            if(pick >= 0)
+            {
+                int cid = toUpdate[pick];
+                toUpdate.erase(toUpdate.begin() + pick);
+                MC_PERF_INC(kToUpdateDrained);
+                RequestMeshRebuild(kMeshJobFull, cid, true);
+                started = (meshJobKind != kMeshJobNone);
+            }
+        }
+
+        if(!started)
+            break;
+
+        // Immediately advance the newly started job within remaining budget.
+        elapsed = (unsigned int)((int)sceKernelGetSystemTimeLow() - (int)schedStartUs);
+        if(elapsed + 500u < budgetUs && meshJobKind != kMeshJobNone)
+        {
+            MC_PERF_PHASE_BEGIN(kPhMeshJob);
+            bool done = AdvanceMeshJob(budgetUs - elapsed);
+            MC_PERF_PHASE_END(kPhMeshJob);
+            meshBuildsThisFrame = done ? 0 : 1;
+            if(!done)
+                break;
+        }
+        else
+        {
+            meshBuildsThisFrame = (meshJobKind != kMeshJobNone) ? 1 : 0;
+            break;
+        }
     }
 }
 
@@ -2563,13 +3412,10 @@ void CraftWorld::AuditHoles(float dt)
                     mTransparentChunks[id]->needUpdate = true;
             }
             holes++;
-            // A -2 here is the mesher having decided this had no faces, then being wrong once the
-            // neighbours arrived. Standing still never woke it. Do that now.
-            if(id == -2 || id == -3)
-            {
-                col->meshId[cy] = -1;
-                id = -1;
-            }
+            if(id < 0)
+                col->meshState[cy] = ChunkColumn::kSecMeshUnbuilt;
+            else
+                col->meshState[cy] = ChunkColumn::kSecMeshDirty;
             meshPending = true;
             if(logged < 6)
             {
@@ -2620,7 +3466,7 @@ void CraftWorld::TickUnmeshedColumns(float dt)
     int startZ = col->cz * CHUNK_SIZE;
     for(int cy = 0; cy < chunksY; cy++)
     {
-        if(MeshIdValid(col->meshId[cy]) || col->meshId[cy] == -2)
+        if(MeshIdValid(col->meshId[cy]) || col->meshState[cy] == ChunkColumn::kSecMeshClean)
             continue;
         int startY = cy * CHUNK_SIZE;
         if(physicsBoxesThisFrame == 0 && SectionNeedsPhysics(startX, startY, startZ))
@@ -2679,6 +3525,7 @@ void CraftWorld::SetWorldSavePath(std::string path)
     RemoveChunkDir(path);
     colFileDim = -1;
     worldSavePath = path;
+    Aurora::Utils::Logger::Instance()->LogMessage("world save path %s\n", worldSavePath.c_str());
     EnsureChunkDir();
     SaveLoadedColumns();
     for(int i = 0; i < 12; i++)
@@ -2696,19 +3543,19 @@ static void RemoveDirTree(const std::string& dir)
     SceUID d = sceIoDopen(dir.c_str());
     if(d < 0)
         return;
-    SceIoDirent ent;
-    memset(&ent, 0, sizeof(ent));
-    while(sceIoDread(d, &ent) > 0)
-    {
-        if(ent.d_name[0] == '.' && (ent.d_name[1] == 0 || (ent.d_name[1] == '.' && ent.d_name[2] == 0)))
-        {
-            memset(&ent, 0, sizeof(ent));
-            continue;
-        }
-        entries.push_back(dir + "/" + ent.d_name);
+        SceIoDirent ent;
         memset(&ent, 0, sizeof(ent));
-    }
-    sceIoDclose(d);
+        while(sceIoDread(d, &ent) > 0)
+        {
+            if(ent.d_name[0] == '.' && (ent.d_name[1] == 0 || (ent.d_name[1] == '.' && ent.d_name[2] == 0)))
+            {
+                memset(&ent, 0, sizeof(ent));
+                continue;
+            }
+        entries.push_back(dir + "/" + ent.d_name);
+            memset(&ent, 0, sizeof(ent));
+        }
+        sceIoDclose(d);
 
     for(size_t i = 0; i < entries.size(); i++)
     {
@@ -2723,8 +3570,8 @@ static void RemoveDirTree(const std::string& dir)
         else
             sceIoRemove(entries[i].c_str());
     }
-    sceIoRmdir(dir.c_str());
-}
+        sceIoRmdir(dir.c_str());
+    }
 
 void CraftWorld::RemoveChunkDir(const std::string& lmsPath)
 {
@@ -2802,6 +3649,28 @@ bool CraftWorld::ColumnFileKnownAbsent(int cx, int cz)
     return (colFileBits[bit >> 3] & (1u << (bit & 7))) == 0;
 }
 
+bool CraftWorld::ColumnFileMayExist(int cx, int cz)
+{
+    if(worldSavePath.empty())
+        return false;
+    return !ColumnFileKnownAbsent(cx, cz);
+}
+
+void CraftWorld::DirtyColumnMeshes(ChunkColumn* col)
+{
+    if(!col)
+        return;
+    for(int cy = 0; cy < 16; cy++)
+    {
+        int id = col->meshId[cy];
+        if(!MeshIdValid(id))
+            continue;
+        mChunks[id]->needUpdate = true;
+        mTransparentChunks[id]->needUpdate = true;
+    }
+    meshPending = true;
+}
+
 void CraftWorld::NoteColumnFile(int cx, int cz, bool exists)
 {
     if(colFileSide <= 0 || cx < 0 || cz < 0 || cx >= colFileSide || cz >= colFileSide)
@@ -2817,7 +3686,19 @@ void CraftWorld::EnsureChunkDir()
 {
     if(worldSavePath.empty())
         return;
+    // "Save/world1.lmsd". sceIoMkdir does not create parents, and a fresh install has no
+    // Save folder. The mkdir then fails, every column write fails, and the unloader
+    // deletes the only copy. Walking back regenerates bare terrain where the village was.
     std::string dir = worldSavePath + "d";
+    for(size_t i = 0; i < dir.size(); i++)
+    {
+        if(dir[i] != '/' && dir[i] != '\\')
+            continue;
+        if(i == 0)
+            continue;
+        std::string parent = dir.substr(0, i);
+        sceIoMkdir(parent.c_str(), 0777);
+    }
     sceIoMkdir(dir.c_str(), 0777);
     if(dimension != 0)
     {
@@ -2825,13 +3706,25 @@ void CraftWorld::EnsureChunkDir()
         sprintf(sub, "%s/d%d", dir.c_str(), dimension);
         sceIoMkdir(sub, 0777);
     }
+    SceUID check = sceIoDopen(dir.c_str());
+    if(check >= 0)
+        sceIoDclose(check);
+    else
+    {
+        static int logged = 0;
+        if(logged < 3)
+        {
+            logged++;
+            Aurora::Utils::Logger::Instance()->LogMessage("column dir missing: %s (%08x)\n", dir.c_str(), (unsigned int)check);
+        }
+    }
 }
 
 std::string CraftWorld::ColumnFilePath(int cx, int cz)
 {
     char name[256];
     if(dimension == 0)
-        sprintf(name, "%sd/c.%d.%d.gz", worldSavePath.c_str(), cx, cz);
+    sprintf(name, "%sd/c.%d.%d.gz", worldSavePath.c_str(), cx, cz);
     else
         // Other dimensions get their own subdirectory. The overworld's files stay exactly where
         // they have always been, so every world saved before dimensions existed still loads and
@@ -2840,22 +3733,32 @@ std::string CraftWorld::ColumnFilePath(int cx, int cz)
     return std::string(name);
 }
 
-void CraftWorld::SaveColumnFile(ChunkColumn* col)
+bool CraftWorld::SaveColumnFile(ChunkColumn* col)
 {
     // A column the sliced loader has not finished is air and unlit stone. Writing it would make the
     // next visit load that half-built column and never generate the rest.
     if(!col || !col->generated || worldSavePath.empty())
-        return;
+        return false;
     MC_PERF_PHASE_BEGIN(kPhSave);
     EnsureColumnFileIndex();
     // level 1: block data compresses well anyway and the PSP CPU is the bottleneck
-    gzFile f = gzopen(ColumnFilePath(col->cx, col->cz).c_str(), "wb1");
+    const std::string path = ColumnFilePath(col->cx, col->cz);
+    gzFile f = gzopen(path.c_str(), "wb1");
     if(!f)
     {
         MC_PERF_PHASE_END(kPhSave);
-        return;
+        static int logged = 0;
+        if(logged < 4)
+        {
+            logged++;
+            Aurora::Utils::Logger::Instance()->LogMessage("column save failed c.%d.%d %s\n", col->cx, col->cz, path.c_str());
+        }
+        return false;
     }
-    int magic = 0x3243484C; // LHC2: block ids are 16-bit. LHC L (0x4C43484C) was 8-bit.
+    int magic = 0x3343484C; // LHC3: LHC2 plus the terrain generation version. LHC2 was 16-bit ids.
+    // Everything saved from here is generated, so an unstamped version is this build's terrain,
+    // not old terrain. See the same note in ColumnSaver::Write.
+    int genVersion = col->fileGenVersion > 0 ? col->fileGenVersion : kTerrainGenVersion;
     gzwrite(f, &magic, sizeof(int));
     gzwrite(f, &worldSeed, sizeof(int));
     gzwrite(f, &worldStamp, sizeof(int));
@@ -2863,12 +3766,50 @@ void CraftWorld::SaveColumnFile(ChunkColumn* col)
     gzwrite(f, &col->cz, sizeof(int));
     gzwrite(f, &col->chunkSize, sizeof(int));
     gzwrite(f, &col->height, sizeof(int));
-    int vol = col->Volume();
-    gzwrite(f, col->blocks, sizeof(block_t) * vol);
-    gzwrite(f, col->settings, sizeof(block_settings_t) * vol);
+    gzwrite(f, &genVersion, sizeof(int));
+    const int sliceCells = col->chunkSize * col->height;
+    block_t bSlice[16 * 128];
+    block_settings_t sSlice[16 * 128];
+    for(int lz = 0; lz < col->chunkSize; lz++)
+    {
+        block_t* dst = bSlice;
+        for(int sy = 0; sy < col->sectionCount; sy++)
+        {
+            int rows = col->height - (sy << 4);
+            if(rows > 16) rows = 16;
+            if(rows <= 0) break;
+            const int n = rows * 16;
+            const ChunkSection* s = col->sections[sy];
+            if(s)
+                memcpy(dst, s->blocks + (lz << 8), sizeof(block_t) * (unsigned int)n);
+            else
+                memset(dst, 0, sizeof(block_t) * (unsigned int)n);
+            dst += n;
+        }
+        gzwrite(f, bSlice, sizeof(block_t) * (unsigned int)sliceCells);
+    }
+    for(int lz = 0; lz < col->chunkSize; lz++)
+    {
+        block_settings_t* dst = sSlice;
+        for(int sy = 0; sy < col->sectionCount; sy++)
+        {
+            int rows = col->height - (sy << 4);
+            if(rows > 16) rows = 16;
+            if(rows <= 0) break;
+            const int n = rows * 16;
+            const ChunkSection* s = col->sections[sy];
+            if(s)
+                memcpy(dst, s->settings + (lz << 8), (unsigned int)n);
+            else
+                memset(dst, 0, (unsigned int)n);
+            dst += n;
+        }
+        gzwrite(f, sSlice, sizeof(block_settings_t) * (unsigned int)sliceCells);
+    }
     gzclose(f);
     NoteColumnFile(col->cx, col->cz, true);
     MC_PERF_PHASE_END(kPhSave);
+    return true;
 }
 
 bool CraftWorld::LoadColumnFile(int cx, int cz)
@@ -2880,10 +3821,7 @@ bool CraftWorld::LoadColumnFile(int cx, int cz)
     ChunkColumn* held = ColumnSaver::Reclaim(cx, cz);
     if(held != 0)
     {
-        held->generated = true;
-        held->surfaceReady = true;
-        MC_PERF_INC(kColumnsDone);
-        HashInsertColumn(held);
+        AdoptLoadedColumn(held);
         return true;
     }
     if(ColumnFileKnownAbsent(cx, cz))
@@ -2903,7 +3841,26 @@ bool CraftWorld::LoadColumnFile(int cx, int cz)
     // overwritten when this column is generated and saved.
     const int kColumnMagicV1 = 0x4C43484C;
     const int kColumnMagicV2 = 0x3243484C;
-    if((magic != kColumnMagicV1 && magic != kColumnMagicV2) || fileSeed != worldSeed || fileStamp != worldStamp ||
+    const int kColumnMagicV3 = 0x3343484C;
+    int fileGenVersion = 1;    // LHC2 and older carry no version: the pre-rework generator
+    if(magic == kColumnMagicV3)
+        gzread(f, &fileGenVersion, sizeof(int));
+    // A loaded world can come back with a stamp that is not the one written into its column
+    // files (the save on disk has the real one). Rejecting them regenerates the ground under
+    // the player, which drops them out of the sky. The seed still has to match, so a column
+    // left behind by a different world is not adopted. One adopt per seed: a later file with
+    // a third stamp is still rejected.
+    const bool magicOk = magic == kColumnMagicV1 || magic == kColumnMagicV2 || magic == kColumnMagicV3;
+    const bool shapeOk = fileCx == cx && fileCz == cz && cs == CHUNK_SIZE && ht == WORLD_HEIGHT;
+    static int sAdoptedSeed = -1;
+    if(magicOk && shapeOk && fileSeed == worldSeed && fileStamp != worldStamp && sAdoptedSeed != worldSeed)
+    {
+        Aurora::Utils::Logger::Instance()->LogMessage("column stamp adopt %d -> %d (file c.%d.%d)\n",
+            worldStamp, fileStamp, cx, cz);
+        worldStamp = fileStamp;
+        sAdoptedSeed = worldSeed;
+    }
+    if((magic != kColumnMagicV1 && magic != kColumnMagicV2 && magic != kColumnMagicV3) || fileSeed != worldSeed || fileStamp != worldStamp ||
        fileCx != cx || fileCz != cz || cs != CHUNK_SIZE || ht != WORLD_HEIGHT)
     {
         gzclose(f);
@@ -2933,30 +3890,127 @@ bool CraftWorld::LoadColumnFile(int cx, int cz)
         return false;
     }
     ChunkColumn* col = new ChunkColumn(cx, cz, CHUNK_SIZE, WORLD_HEIGHT);
-    int vol = col->Volume();
+    col->fileGenVersion = fileGenVersion;
+    col->EnsureAllSections();
     if(magic == kColumnMagicV1)
     {
-        unsigned char* narrow = new unsigned char[vol];
-        int got = gzread(f, narrow, vol);
-        if(got == vol)
+        unsigned char narrow[256];
+        for(int lz = 0; lz < col->chunkSize; lz++)
         {
-            for(int i = 0; i < vol; i++)
-                col->blocks[i] = narrow[i];
+            for(int sy = 0; sy < col->sectionCount; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                const int n = rows * 16;
+                int got = gzread(f, narrow, n);
+                if(got == n && col->sections[sy])
+                {
+                    block_t* dst = col->sections[sy]->blocks + (lz << 8);
+                    for(int i = 0; i < n; i++)
+                        dst[i] = narrow[i];
+                }
+            }
         }
-        delete[] narrow;
-        gzread(f, col->settings, vol);
+        for(int lz = 0; lz < col->chunkSize; lz++)
+        {
+            for(int sy = 0; sy < col->sectionCount; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                if(col->sections[sy])
+                    gzread(f, col->sections[sy]->settings + (lz << 8), rows * 16);
+            }
+        }
     }
     else
     {
-        gzread(f, col->blocks, sizeof(block_t) * vol);
-        gzread(f, col->settings, vol);
+        const int sliceCells = col->chunkSize * col->height;
+        block_t bSlice[16 * 128];
+        block_settings_t sSlice[16 * 128];
+        for(int lz = 0; lz < col->chunkSize; lz++)
+        {
+            gzread(f, bSlice, sizeof(block_t) * (unsigned int)sliceCells);
+            const block_t* src = bSlice;
+            for(int sy = 0; sy < col->sectionCount; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                const int n = rows * 16;
+                if(col->sections[sy])
+                    memcpy(col->sections[sy]->blocks + (lz << 8), src, sizeof(block_t) * (unsigned int)n);
+                src += n;
+            }
+        }
+        for(int lz = 0; lz < col->chunkSize; lz++)
+        {
+            gzread(f, sSlice, sizeof(block_settings_t) * (unsigned int)sliceCells);
+            const block_settings_t* src = sSlice;
+            for(int sy = 0; sy < col->sectionCount; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                const int n = rows * 16;
+                if(col->sections[sy])
+                    memcpy(col->sections[sy]->settings + (lz << 8), src, (unsigned int)n);
+                src += n;
+            }
+        }
     }
+    col->CompactEmptySections();
     gzclose(f);
-    col->generated = true;
-    MC_PERF_INC(kColumnsDone);
-    col->surfaceReady = true;
-    HashInsertColumn(col);
+    AdoptLoadedColumn(col);
     return true;
+}
+
+void CraftWorld::AdoptLoadedColumn(ChunkColumn* col)
+{
+    col->generated = true;
+    col->decorated = true;
+    col->surfaceReady = true;
+    MC_PERF_INC(kColumnsDone);
+    HashInsertColumn(col);
+    // Neighbours that drew while this file was missing sealed their shared faces as
+    // rock. Without a seam remesh those sides stay invisible until something else
+    // dirties them (breaking a block). Same follow-up as a freshly generated column.
+    InitColumnLighting(col);
+    RelightSharedEdges(col->cx, col->cz);
+    DirtyNeighborMeshes(col->cx, col->cz);
+    meshPending = true;
+    if(columnArrivedHook)
+    {
+        columnArrivedHook(this, col, kColumnTerrain);
+        columnArrivedHook(this, col, kColumnLit);
+    }
+}
+
+int CraftWorld::QueueColumnFileLoad(int cx, int cz, ChunkColumn*& pending)
+{
+    pending = 0;
+    if(worldSavePath.empty())
+        return kColumnLoadNone;
+    // Reclaim would spin until the write ends (tens of ms at the worker's priority). Ask again later.
+    if(ColumnSaver::Writing(cx, cz))
+        return kColumnLoadBusy;
+    ChunkColumn* held = ColumnSaver::Reclaim(cx, cz);
+    if(held != 0)
+    {
+        AdoptLoadedColumn(held);
+        return kColumnLoadAdopted;
+    }
+    if(ColumnFileKnownAbsent(cx, cz))
+        return kColumnLoadNone;
+    ChunkColumn* col = new ChunkColumn(cx, cz, CHUNK_SIZE, WORLD_HEIGHT);
+    if(!ColumnSaver::EnqueueLoad(col, ColumnFilePath(cx, cz).c_str(), worldSeed, worldStamp))
+    {
+        delete col;
+        return kColumnLoadNone;
+    }
+    pending = col;
+    return kColumnLoadQueued;
 }
 
 void CraftWorld::SaveLoadedColumns()
@@ -2974,9 +4028,12 @@ void CraftWorld::MarkAllColumnsGenerated()
     for(unsigned int i = 0; i < loadedColumns.size(); i++)
     {
         loadedColumns[i]->generated = true;
+        loadedColumns[i]->decorated = true;
         loadedColumns[i]->surfaceReady = true;
         RemoveFloatingSnow(loadedColumns[i]);   // caves / lakes may have carved under a snow layer
+        loadedColumns[i]->CompactEmptySections();
     }
+    ChunkColumn::TrimPool(0);
     worldGenerating = false;
     spawnGenClip = false;
     Aurora::Utils::Logger::Instance()->LogMessage("gen done columns=%d region=%d..%d,%d..%d heapUsedKB=%d heapFreeKB=%d\n",
@@ -3068,6 +4125,24 @@ int CraftWorld::EffectiveViewDistance() const
     return view;
 }
 
+float CraftWorld::WorldFogEnd() const
+{
+    int view = EffectiveViewDistance();
+    int cs = CHUNK_SIZE > 0 ? CHUNK_SIZE : 16;
+    // Reach full sky fog right at the far chunk edge so distant terrain fades
+    // smoothly into the horizon instead of showing a sharp chunk cutoff.
+    return (float)(view * cs + 2);
+}
+
+float CraftWorld::WorldFogStart() const
+{
+    float end = WorldFogEnd();
+    float start = end * 0.52f;
+    if(start < 12.0f)
+        start = 12.0f;
+    return start;
+}
+
 bool CraftWorld::ColumnWithinStreamRing(int cx, int cz)
 {
     if(CHUNK_SIZE <= 0)
@@ -3116,10 +4191,110 @@ int CraftWorld::StreamRadius()
     // reach actually exist: 5x5 = 25 resident instead of 7x7 = 49. The cost is the pre-load buffer
     // ring (the chunks you can't see yet), which is what a low-memory device should be spending
     // first -- the alternative measured here was not a shorter view, it was an out-of-memory exit.
-    int radius = view + (lowMemoryMode ? 0 : 2);
+    //
+    // View 3 must not add a buffer. view+2 there is radius 5 = 121 columns, and even view+0 is 49,
+    // which is already past what a 32 MB heap can mesh. The extra look-ahead at 3 is the facing
+    // pins, not another ring. StreamKeepCount then caps how many of those 49 actually stay.
+    int extra = 0;
+    if(!lowMemoryMode && view <= 2)
+        extra = 2;
+    int radius = view + extra;
     if(radius < 2)
         radius = 2;
     return radius;
+}
+
+int CraftWorld::StreamKeepCount()
+{
+    int view = EffectiveViewDistance();
+    if(lowMemoryMode)
+    {
+        // The near ring is protected from eviction through radius two.
+        // Favor the visible part while there is room for another column above the reserve.
+        // Keep the original limit under pressure and in other dimensions.
+        if(dimension == 0 && view >= 2 && HeapFreeKB() >= kWorldReserveKB + 3 * kColumnCostKB)
+            return 21;
+        return 16;
+    }
+    if(bigMemory)
+    {
+        // 64 MB partition (PSP-2000/3000/Go/Vita/PPSSPP-Slim): plenty of RAM for
+        // full square rings up to RD 6 (13x13 = 169 columns).
+        int side = 2 * view + 1;
+        int keep = side * side;
+        if(keep < 25) keep = 25;
+        if(keep > 169) keep = 169;
+        return keep;
+    }
+    // 32 MB partition (PSP-1000): with 16-byte vertices and 12 KB sparse sub-sections,
+    // RD 3 fits the full 7x7 ring (49) and RD 4 fits 7x7 + a wide facing cone (58).
+    if(view >= 4)
+        return 58;
+    if(view == 3)
+        return 49;
+    int r = StreamRadius();
+    int keep = (2 * r + 1) * (2 * r + 1);
+    if(keep < 25)
+        keep = 25;
+    if(keep > 25)
+        keep = 25;
+    return keep;
+}
+
+void CraftWorld::LogShellMeasure()
+{
+    int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+    int distCount[4] = {0, 0, 0, 0};
+    int arrayBytes = 0;
+    for(unsigned int i = 0; i < loadedColumns.size(); i++)
+    {
+        ChunkColumn* col = loadedColumns[i];
+        if(!col)
+            continue;
+        int dx = col->cx - pcx;
+        int dz = col->cz - pcz;
+        if(dx < 0) dx = -dx;
+        if(dz < 0) dz = -dz;
+        int dist = dx > dz ? dx : dz;
+        if(dist > 3)
+            dist = 3;
+        distCount[dist]++;
+        arrayBytes += col->AllocatedBytes();
+    }
+
+    int surfaceBytes = 0;
+    int caveBytes = 0;
+    int surfaceN = 0;
+    int caveN = 0;
+    const std::vector<SimpleMeshChunk*>* lists[2] = {&mChunks, &mTransparentChunks};
+    for(int list = 0; list < 2; list++)
+    {
+        const std::vector<SimpleMeshChunk*>& meshes = *lists[list];
+        for(unsigned int i = 0; i < meshes.size(); i++)
+        {
+            SimpleMeshChunk* mesh = meshes[i];
+            if(!mesh || mesh->meshBytes <= 0)
+                continue;
+            if(mesh->surfaceBand)
+            {
+                surfaceBytes += mesh->meshBytes;
+                surfaceN++;
+            }
+            else
+            {
+                caveBytes += mesh->meshBytes;
+                caveN++;
+            }
+        }
+    }
+
+    Aurora::Utils::Logger::Instance()->LogMessage(
+        "shell measure view=%d columns=%d d0=%d d1=%d d2=%d d3=%d arrayKB=%d surfaceKB=%d surfaceN=%d caveKB=%d caveN=%d mallUsedKB=%d mallFreeKB=%d\n",
+        EffectiveViewDistance(), (int)loadedColumns.size(),
+        distCount[0], distCount[1], distCount[2], distCount[3],
+        arrayBytes / 1024, surfaceBytes / 1024, surfaceN, caveBytes / 1024, caveN,
+        HeapUsedKB(), MallFreeKB());
 }
 
 bool CraftWorld::ColumnLoadedAt(int x, int z)
@@ -3139,7 +4314,84 @@ bool CraftWorld::ColumnLoadedAt(int x, int z)
 // "is this column due to go" but "the heap is full and this is the one to give back". Those two limits
 // answer different questions, so neither may veto the other -- see the early return below, which is
 // where an earlier version of this got it wrong.
-void CraftWorld::UnloadDistantColumns(int avoidRing, int keepCount)
+void CraftWorld::EmergencyShedMemory(int level)
+{
+    // Inside a failed allocation, so: free, never allocate, and above all do
+    // not save -- SaveColumnFile compresses into a fresh buffer, which would
+    // recurse straight back into the failure. The shed columns revert to
+    // whatever the card already holds for them; the alternative on the table
+    // was aborting, which risks the edits in every resident column.
+    //
+    // First pass costs no data at all: meshes outside the stream ring are
+    // destroyed (they rebuild on demand), which returns the most fragmented
+    // buffers in the heap. Then columns go, rings tightening as the easy
+    // ones run out -- beyond the stream ring, beyond the view, and finally
+    // everything past the player's immediate neighbours. That last ring is
+    // the one the ordinary pressure path may never cross; here the choice is
+    // between a column the streamer will simply reload and not running at
+    // all. (The first field test of this net shed nothing at all: at 19
+    // resident columns every one of them was inside ring 2, and the retry
+    // failed on the same 56 KB.)
+    //
+    // The two halves are separate levels, with a retry between them: the flight
+    // probe's two rescues were both a 56 KB column array, which the recycled
+    // arrays alone answer exactly -- no column had to be thrown away for them.
+    InvalidateHeapFreeCache();
+    if(level == 0)
+    {
+        ChunkColumn::TrimPool(0);
+        // Hidden meshes are the cheapest give-back: the player cannot see them, and they
+        // rebuild when the camera turns. This used to only drop meshes outside StreamRadius,
+        // which at view 3 is the whole 7x7 -- nothing to shed, then abort.
+        UnmeshHiddenColumns();
+        return;
+    }
+
+    static const int kRings[4] = { -1, -2, 2, 1 };
+    for(int r = 0; r < 4; r++)
+    {
+        int ring = kRings[r];
+        if(ring == -1)
+            ring = StreamRadius();
+        else if(ring == -2)
+        {
+            ring = (int)mainOptions.horizontalViewDistance;
+            if(ring < 2)
+                ring = 2;
+        }
+        for(int i = 0; i < 6; i++)
+        {
+            const int before = (int)loadedColumns.size();
+            UnloadDistantColumns(ring, -1, true);
+            if((int)loadedColumns.size() == before)
+                break;
+        }
+    }
+    // Spawn used to sit entirely inside StreamRadius (6x6 inside ring 3), so the
+    // walk above freed nothing and the retry aborted. Discard down to the 3x3.
+    while((int)loadedColumns.size() > 9)
+    {
+        const int before = (int)loadedColumns.size();
+        UnloadDistantColumns(0, 9, true);
+        if((int)loadedColumns.size() == before)
+            break;
+    }
+    if(level < 2)
+        return;
+
+    // Last resort before abort(): every mesh, then every column but the player's.
+    for(unsigned int i = 0; i < loadedColumns.size(); i++)
+        DestroyMeshesForColumn(loadedColumns[i]);
+    while((int)loadedColumns.size() > 1)
+    {
+        const int before = (int)loadedColumns.size();
+        UnloadDistantColumns(0, 1, true);
+        if((int)loadedColumns.size() == before)
+            break;
+    }
+}
+
+void CraftWorld::UnloadDistantColumns(int avoidRing, int keepCount, bool discard)
 {
     if(CHUNK_SIZE <= 0 || loadedColumns.empty())
         return;
@@ -3148,9 +4400,7 @@ void CraftWorld::UnloadDistantColumns(int avoidRing, int keepCount)
     {
         int radius = StreamRadius();
         avoidRing = radius + 1;
-        keepCount = (2 * radius + 1) * (2 * radius + 1);
-        if(keepCount < 25)
-            keepCount = 25;
+        keepCount = StreamKeepCount();
     }
 
     // The two limits are tested separately on purpose. This was one conjunctive test --
@@ -3194,8 +4444,176 @@ void CraftWorld::UnloadDistantColumns(int avoidRing, int keepCount)
     }
     if(farthest < 0)
         return;
+    UnloadColumnAt(farthest, discard);
+}
 
-    ChunkColumn* col = loadedColumns[farthest];
+float CraftWorld::ColumnFacingDot(int cx, int cz) const
+{
+#ifdef MC_NO_FACING_STREAM
+    return 0.0f;    // probe A/B switch: plain distance order, nothing dropped behind
+#endif
+    if(!viewFrustumValid || CHUNK_SIZE <= 0)
+        return 0.0f;
+    Vector3 v = ViewDirectionFromFrustum();
+    float vlen = sqrtf(v.x * v.x + v.z * v.z);
+    if(vlen < 0.2f)
+        return 0.0f;
+    float ox = (cx * CHUNK_SIZE + CHUNK_SIZE * 0.5f) - playerPos.x;
+    float oz = (cz * CHUNK_SIZE + CHUNK_SIZE * 0.5f) - playerPos.z;
+    float olen = sqrtf(ox * ox + oz * oz);
+    if(olen < 1.0f)
+        return 0.0f;
+    return (v.x * ox + v.z * oz) / (vlen * olen);
+}
+
+static int ColumnChebyshev(int cx, int cz, int pcx, int pcz)
+{
+    int adx = cx - pcx; if(adx < 0) adx = -adx;
+    int adz = cz - pcz; if(adz < 0) adz = -adz;
+    return adx > adz ? adx : adz;
+}
+
+bool CraftWorld::ColumnLookHorizontal() const
+{
+    if(!viewFrustumValid)
+        return false;
+    Vector3 v = ViewDirectionFromFrustum();
+    return (v.x * v.x + v.z * v.z) >= 0.04f;
+}
+
+bool CraftWorld::ColumnWantsMesh(int cx, int cz) const
+{
+#ifdef MC_NO_FACING_STREAM
+    return true;
+#endif
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+    const int dist = ColumnChebyshev(cx, cz, pcx, pcz);
+    const int view = EffectiveViewDistance();
+    // Never mesh beyond the active render distance (fixes RD 1 drawing RD 2 chunks).
+    if(dist > view)
+        return false;
+    // On 64 MB hardware, keep the entire active ring meshed all around (up to RD 6).
+    // On 32 MB hardware, keep up to ring 3 all around and a wide forward arc at ring 4.
+    int fullRing = view;
+    if(!bigMemory && fullRing > 3)
+        fullRing = 3;
+    if(lowMemoryMode && fullRing > 2)
+        fullRing = 2;
+    if(dist <= fullRing)
+        return true;
+    if(!ColumnLookHorizontal())
+        return true;
+    return ColumnFacingDot(cx, cz) >= -0.15f;
+}
+
+void CraftWorld::UnmeshHiddenColumns()
+{
+#ifdef MC_NO_FACING_STREAM
+        return;
+#endif
+    if(CHUNK_SIZE <= 0)
+        return;
+    for(unsigned int i = 0; i < loadedColumns.size(); i++)
+    {
+        ChunkColumn* col = loadedColumns[i];
+        if(!col || StreamColumnPinned(col->cx, col->cz))
+            continue;
+        if(ColumnWantsMesh(col->cx, col->cz))
+            continue;
+        bool any = false;
+        for(int s = 0; s < 16; s++)
+        {
+            if(col->meshId[s] == meshJobId && MeshIdValid(meshJobId))
+            {
+                any = false;
+                break;
+            }
+            if(MeshIdValid(col->meshId[s]))
+                any = true;
+        }
+        if(any)
+            DestroyMeshesForColumn(col);
+    }
+}
+
+bool CraftWorld::ColumnSkippedBehind(int cx, int cz) const
+{
+#ifdef MC_NO_FACING_STREAM
+    return false;
+#endif
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+    const int dist = ColumnChebyshev(cx, cz, pcx, pcz);
+    const int view = EffectiveViewDistance();
+    int fullRing = view;
+    if(!bigMemory && fullRing > 3)
+        fullRing = 3;
+    if(lowMemoryMode && fullRing > 2)
+        fullRing = 2;
+    // Always load the full ring up to fullRing, even when looking down while flying.
+    if(dist <= fullRing)
+        return false;
+    if(!ColumnLookHorizontal())
+        return false;
+    return ColumnFacingDot(cx, cz) < -0.15f;
+}
+
+bool CraftWorld::ColumnDroppableBehind(int cx, int cz) const
+{
+#ifdef MC_NO_FACING_STREAM
+    return false;
+#endif
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+    const int dist = ColumnChebyshev(cx, cz, pcx, pcz);
+    const int view = EffectiveViewDistance();
+    int fullRing = view;
+    if(!bigMemory && fullRing > 3)
+        fullRing = 3;
+    if(lowMemoryMode && fullRing > 2)
+        fullRing = 2;
+    // Never drop columns inside the active full ring just because the player turned the camera.
+    if(dist <= fullRing)
+        return false;
+    if(!viewFrustumValid)
+        return false;
+    if(!ColumnLookHorizontal())
+        return false;
+    return ColumnFacingDot(cx, cz) < -0.35f;
+}
+
+bool CraftWorld::UnloadBehindColumn()
+{
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
+    int pick = -1;
+    int pickDist = -1;
+    for(int i = (int)loadedColumns.size() - 1; i >= 0; i--)
+    {
+        ChunkColumn* col = loadedColumns[i];
+        if(!col || StreamColumnPinned(col->cx, col->cz))
+            continue;
+        if(!col->generated && !col->surfaceReady)
+            continue;
+        if(!ColumnDroppableBehind(col->cx, col->cz))
+            continue;
+        const int d = ColumnChebyshev(col->cx, col->cz, pcx, pcz);
+        if(d > pickDist)
+        {
+            pickDist = d;
+            pick = i;
+        }
+    }
+    if(pick < 0)
+        return false;
+    UnloadColumnAt(pick, false);
+    return true;
+}
+
+void CraftWorld::UnloadColumnAt(int index, bool discard)
+{
+    ChunkColumn* col = loadedColumns[index];
     int cx = col->cx;
     int cz = col->cz;
     DestroyMeshesForColumn(col);
@@ -3203,18 +4621,24 @@ void CraftWorld::UnloadDistantColumns(int avoidRing, int keepCount)
     // Recorded before the delete, so an on-demand block read cannot rebuild it on the next tick.
     RememberEvictedColumn(cx, cz);
     streamOpsThisFrame++;
-    if(!worldSavePath.empty() && col->generated)
+    if(discard == false && !worldSavePath.empty() && col->generated)
     {
         // Off the frame: the saver thread compresses and writes it while this thread waits on the GE
         // and the vblank, and ReapSavedColumns deletes it once the file is on the card. With both
         // saver slots busy the write happens here, as it always did.
+        // The column stays resident if that write does not happen. Deleting it and generating the
+        // square again is how a village, or a house, was gone on the walk back.
         MC_PERF_PHASE_BEGIN(kPhSave);
         EnsureColumnFileIndex();
         const bool queued = ColumnSaver::Enqueue(col, ColumnFilePath(cx, cz).c_str(), worldSeed, worldStamp);
         MC_PERF_PHASE_END(kPhSave);
         if(queued)
             return;
-        SaveColumnFile(col);
+        if(SaveColumnFile(col) == false)
+        {
+            HashInsertColumn(col);
+            return;
+        }
     }
     delete col;
 }
@@ -3232,7 +4656,6 @@ void CraftWorld::ReapSavedColumns()
             NoteColumnFile(doneCx[i], doneCz[i], true);
         else
         {
-            // The column is gone with its file unwritten; say so, but not once per column.
             static unsigned int sNextSaveFailLogAt = 0;
             const unsigned int now = sceKernelGetSystemTimeLow();
             if(sNextSaveFailLogAt == 0 || (int)(now - sNextSaveFailLogAt) >= 0)
@@ -3240,8 +4663,21 @@ void CraftWorld::ReapSavedColumns()
                 sNextSaveFailLogAt = now + 5000000u;
                 int stage = 0, code = 0;
                 ColumnSaver::LastFailure(stage, code);
-                Aurora::Utils::Logger::Instance()->LogMessage("column save failed off-frame (c.%d.%d) stage=%d code=%08x\n",
-                    done[i] ? done[i]->cx : -1, done[i] ? done[i]->cz : -1, stage, (unsigned int)code);
+                Aurora::Utils::Logger::Instance()->LogMessage("column save failed off-frame (c.%d.%d) stage=%d code=%08x path=%s\n",
+                    done[i] ? done[i]->cx : -1, done[i] ? done[i]->cz : -1, stage, (unsigned int)code,
+                    ColumnSaver::LastFailPath());
+            }
+            // The worker's copy is the only one. Write it here instead; if that fails too, the
+            // column goes back into the world rather than being deleted and generated again.
+            if(done[i] && !worldSavePath.empty() && SaveColumnFile(done[i]) == false)
+            {
+                if(FindColumn(done[i]->cx, done[i]->cz) == 0)
+                {
+                    HashInsertColumn(done[i]);
+                    DirtyNeighborMeshes(done[i]->cx, done[i]->cz);
+                    meshPending = true;
+                    continue;
+                }
             }
         }
         delete done[i];
@@ -3254,7 +4690,7 @@ static const float kPortalTravelTime = 2.0f;
 // The nether's lava sea. Mirrors NETHER_LAVA_LEVEL in WorldGenerator.cpp, which is file-static there.
 static const int kPortalNetherLavaLevel = 31;
 
-void CraftWorld::UnloadAllColumns()
+void CraftWorld::UnloadAllColumns(bool writeFiles)
 {
     // The sliced column is about to be deleted with everything else. Drop the job first so the next
     // frame does not resume it into freed memory, and so a half-built column is not what gets saved
@@ -3275,7 +4711,7 @@ void CraftWorld::UnloadAllColumns()
             loadedColumns.pop_back();
             continue;
         }
-        if(!worldSavePath.empty())
+        if(writeFiles && !worldSavePath.empty())
             SaveColumnFile(col);
         DestroyMeshesForColumn(col);
         HashRemoveColumn(col);   // erases it from loadedColumns too
@@ -3456,42 +4892,45 @@ bool CraftWorld::FindPortalNear(int wx, int wz, int &outX, int &outY, int &outZ)
     return true;
 }
 
-// The camera roll while the player is in a portal, in radians. Two harmonics rather than one, so it
-// reads as water rather than a metronome, and the peak is about 3.7 degrees -- clearly visible, and
-// still far short of the point where a roll starts to feel like the game is broken.
-float CraftWorld::GetPortalWobbleAngle() const
-{
-    if(portalWobble <= 0.0f)
-        return 0.0f;
-
-    // Eased in over the first fraction of a second. Without this the very first frame inside the portal
-    // already carried the full amplitude, so the camera appeared to snap sideways the instant the player
-    // stepped in rather than being drawn through -- the "too sharp" half of the entrance.
-    const float kRamp = 0.7f;
-    float envelope = portalTimer / kRamp;
-    if(envelope > 1.0f)
-        envelope = 1.0f;
-    envelope = envelope * envelope * (3.0f - 2.0f * envelope);   // smoothstep
-
-    return (sinf(portalWobble) + 0.30f * sinf(portalWobble * 2.0f)) * 0.050f * envelope;
-}
-
-// The purple wash over the screen during a transition. The ceiling is 0.78 rather than 1 on purpose:
-// the world has to stay readable underneath, and a fully opaque frame reads as a loading screen rather
-// than as being pulled through something.
-static const float kPortalFadeMaxAlpha = 0.78f;
-
 float CraftWorld::GetPortalOverlayAlpha() const
 {
-    if(portalFade <= 0.0f)
-        return 0.0f;
-    const float a = portalFade > 1.0f ? 1.0f : portalFade;
-    // Square root, not square. The pull lasts kPortalTravelTime and portalFade climbs linearly across it,
-    // so squaring pushed the wash under 20% for the whole of the first 1.1 seconds and left it at its
-    // ceiling for only the instant before the swap -- which is why the transition read as having no
-    // overlay at all rather than as a subtle one. The root rises immediately and still eases, so the
-    // colour is plainly there while the player is being pulled and strongest as the world changes.
-    return sqrtf(a) * kPortalFadeMaxAlpha;
+    const float a = portalFade;
+    return a * (0.66f + 0.22f * a * a);
+}
+
+void CraftWorld::DrawPortalOverlay() const
+{
+    const float alpha = GetPortalOverlayAlpha();
+    if(alpha <= 0.0f) return;
+    TextureManager* tm=TextureManager::Instance();
+    int tex=texturePortalAnimationId;
+    int side=tex>=0 ? (int)tm->getWidth(tex) : 0;
+    int row=animationPortalFrame*side;
+    if(side<=0 || row+side>tm->getHeight(tex)){
+        tex=TextureHelper::Instance()->GetTexture(TextureHelper::PortalFade);
+        if(tex<0) return;
+        side=16; row=0;
+    }
+    const unsigned flags=sceGuGetAllStatus();
+    sceGuEnable(GU_TEXTURE_2D);
+    tm->SetTextureModeulate(tex);
+    // Use the animation's RGB, with uniform opacity from the transition clock.
+    // The portal block's own alpha and the HUD's alpha cutoff must not punch holes here.
+    sceGuTexFunc(GU_TFX_MODULATE,GU_TCC_RGB);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuDisable(GU_DEPTH_TEST);
+    sceGuDisable(GU_FOG);
+    sceGuEnable(GU_BLEND);
+    sceGuBlendFunc(GU_ADD,GU_SRC_ALPHA,GU_ONE_MINUS_SRC_ALPHA,0,0);
+    sceGuColor(GU_COLOR(1,1,1,alpha));
+    struct Corner {short u,v,x,y,z;};
+    Corner* q=(Corner*)sceGuGetMemory(2*sizeof(Corner));
+    q[0]={0,(short)row,0,0,0};
+    q[1]={(short)side,(short)(row+side),480,272,0};
+    sceGuDrawArray(GU_SPRITES,GU_TEXTURE_16BIT|GU_VERTEX_16BIT|GU_TRANSFORM_2D,2,0,q);
+    sceGuColor(0xffffffff);
+    sceGuTexFunc(GU_TFX_MODULATE,GU_TCC_RGBA);
+    sceGuSetAllStatus(flags);
 }
 
 // Builds a minimum 4x5 obsidian ring (a 2x3 interior) standing on the floor at (px, py-1, pz), in the
@@ -3528,10 +4967,15 @@ bool CraftWorld::BuildPortalFrameAt(int px, int py, int pz)
     return TryLightPortal(px, py, pz);
 }
 
-void CraftWorld::TravelToDimension(int newDim)
+void CraftWorld::TravelToDimension(int newDim,bool respawn)
 {
     if(newDim == dimension || newDim < 0 || newDim > 2)
         return;
+    struct DemandSyncScope
+    {
+        DemandSyncScope() { sDemandGenSync = true; }
+        ~DemandSyncScope() { sDemandGenSync = false; }
+    } demandSync;
 
     // The player lands here immediately and the mesher culls against the neighbours, so the whole ring
     // has to exist, not just the centre column -- a single column would leave a hole around them. This
@@ -3569,10 +5013,22 @@ void CraftWorld::TravelToDimension(int newDim)
 
     // 3. Switch. The clock is per dimension, so coming back to a visited one restores the time of day it
     // was left at -- that is what keeps the nether dark and the overworld on its own cycle.
+    // A flying attack and its owner never follow a player through the portal.
+    for(int i=(int)mZombies.size()-1;i>=0;--i)
+        if(mZombies[i]->netherType) DestroyZombie(i);
+    netherSpawnWait=1.5f;
     dimension = newDim;
     if(visited)
         worldDayTime = dimState[newDim].dayTime;
 
+    // A respawn must never build a portal at the death coordinates.
+    if(respawn){
+        playerPos=playerSpawnPointPosition;
+        ensureRing((int)playerPos.x,(int)playerPos.z);
+        portalFade=portalWobble=portalTimer=portalCooldown=0;
+        portalLeaveFirst=true;travelledThisFrame=false;
+        return;
+    }
     // Java's 1:8 scaling: the nether is entered at an eighth of the overworld coordinates and left at
     // eight times the nether ones. Both directions clamp away from the world edge, because a portal at
     // the border has nowhere to build.
@@ -3650,6 +5106,15 @@ void CraftWorld::TravelToDimension(int newDim)
         }
 
         dimState[dimension].portalPos = Vector3((float)targetX, (float)surfaceY, (float)targetZ);
+        // The arrival point is one block in front of the ring. New cavern
+        // overhangs can put that exact cell above a drop or a lava stream.
+        if(dimension==1){
+            for(int dx=0;dx<=1;dx++){
+                block_t& floor=GetBlock(targetX+dx,surfaceY-1,targetZ+1);
+                if(!BlockSolid(targetX+dx,surfaceY-1,targetZ+1) || BlockIsLava(floor))
+                    floor=Obsidian::getID();
+            }
+        }
         BuildPortalFrameAt(targetX, surfaceY, targetZ);
 
         // Stand the player in front of the portal, not in it, so the cooldown below is a courtesy
@@ -3659,7 +5124,7 @@ void CraftWorld::TravelToDimension(int newDim)
 
     portalTimer = 0.0f;
     portalCooldown = 3.0f;
-    portalWobble = 0.0f;
+    // Keep the stretch phase continuous through the swap.
     portalFade = 1.0f;   // fully washed at the moment of the swap, then decayed by the cooldown above
     portalLeaveFirst = true;
     travelledThisFrame = true;
@@ -3667,49 +5132,22 @@ void CraftWorld::TravelToDimension(int newDim)
 
 void CraftWorld::UpdatePortalTravel(float dt)
 {
-    // The wash decays on its own schedule so that it outlives the swap: TravelToDimension leaves it at
-    // 1 and the cooldown fades it out, instead of the colour vanishing in the frame the world changes.
-    portalFade -= dt * 1.6f;
-    if(portalFade < 0.0f)
-        portalFade = 0.0f;
-
-    const bool inPortal = PlayerInPortal();
-
-    // Arrival latch. Landing inside the destination frame is normal -- that is where the frame is -- and
-    // without this the player would be pulled straight back the moment the cooldown expired, just for
-    // standing still. Nothing happens until they have been outside a portal at least once.
-    if(portalLeaveFirst)
+    const bool inPortal = (gameModeWorld==1 || HP>0) && PlayerInPortal();
+    if(!inPortal) portalLeaveFirst=false;
+    const bool blocked = portalLeaveFirst || portalCooldown>0.0f;
+    if(portalCooldown>0.0f) portalCooldown-=dt;
+    if(!inPortal || blocked)
     {
-        if(inPortal)
-        {
-            portalTimer = 0.0f;
-            portalWobble = 0.0f;
-            return;
-        }
-        portalLeaveFirst = false;
-    }
-
-    if(portalCooldown > 0.0f)
-    {
-        portalCooldown -= dt;
-        portalTimer = 0.0f;
-        portalWobble = 0.0f;
+        portalTimer=0.0f;
+        portalFade-=(dt>0.05f?0.05f:dt)*1.6f;
+        if(portalFade<=0.0f){ portalFade=0.0f; portalWobble=0.0f; }
+        else portalWobble+=(dt>0.05f?0.05f:dt)*1.85f;
         return;
     }
-
-    if(!inPortal)
-    {
-        portalTimer = 0.0f;
-        portalWobble = 0.0f;
-        return;
-    }
-
-    portalWobble += dt * 3.6f;   // the wave's phase -- slow enough to read as being pulled, not shaken
-    portalTimer += dt;
-    // Ramps with the timer, so the screen fills purple at the same rate the player is being pulled.
-    portalFade += dt / kPortalTravelTime;
-    if(portalFade > 1.0f)
-        portalFade = 1.0f;
+    portalWobble+=dt*1.85f;
+    portalTimer+=dt;
+    portalFade+=dt/kPortalTravelTime;
+    if(portalFade>1.0f) portalFade=1.0f;
 
     if(portalTimer >= kPortalTravelTime)
         TravelToDimension(dimension == 1 ? 0 : 1);
@@ -3719,7 +5157,7 @@ void CraftWorld::UpdatePortalTravel(float dt)
 // the next column is (visible ring vs. buffer ring).
 static float gStreamNextDelay = 0.12f;
 
-void CraftWorld::UpdateStreaming()
+void CraftWorld::UpdateStreaming(unsigned int budgetUs)
 {
     MC_PERF_INC(kStreamOps);
     spawnGenClip = false;
@@ -3740,9 +5178,89 @@ void CraftWorld::UpdateStreaming()
     perfInStreaming = true;
     MC_PERF_PHASE_BEGIN(kPhStreamOther);
     ReapSavedColumns();
+    // Only drop off-camera meshes/columns when we are actually over budget or low on heap;
+    // doing it unconditionally every frame caused hitching whenever the player turned the camera.
+    if((int)loadedColumns.size() > StreamKeepCount() || lowMemoryMode)
+    {
+        UnmeshHiddenColumns();
+        if(ColumnSaver::HasFreeSlot())
+            UnloadBehindColumn();
+    }
     int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
     int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
     int radius = StreamRadius();
+#if MC_PERF_ENABLED
+    {
+        // Probe metric: visible-ring columns in front of the camera that have no terrain yet, averaged
+        // over the second. The thing a flier sees as "chunks ahead take too long".
+        static unsigned int sAheadAt = 0, sAheadSamples = 0, sAheadMissing = 0, sAheadMax = 0;
+        static unsigned int sMeshMissing = 0, sMeshMax = 0;
+        static float sLastPx = 0.0f, sLastPz = 0.0f;
+        static bool sHaveLastP = false;
+        const int view = EffectiveViewDistance();
+        unsigned int missing = 0;
+        unsigned int meshMiss = 0;
+        for(int dz = -view; dz <= view; dz++)
+            for(int dx = -view; dx <= view; dx++)
+            {
+                if(!viewFrustumValid)
+                    continue;
+                Vector3 v = ViewDirectionFromFrustum();
+                float ox = dx * (float)CHUNK_SIZE, oz = dz * (float)CHUNK_SIZE;
+                float vl = sqrtf(v.x * v.x + v.z * v.z), ol = sqrtf(ox * ox + oz * oz);
+                if(vl < 0.2f || ol < 1.0f || (v.x * ox + v.z * oz) / (vl * ol) < 0.5f)
+                    continue;
+                ChunkColumn* c = FindColumn(pcx + dx, pcz + dz);
+                // Ground is what the flier falls into. Caves still running is not a hole.
+                if(!c || (!c->generated && !c->surfaceReady))
+                    missing++;
+                else
+                {
+                    bool haveMesh = false;
+                    int lo = c->surfaceKnown ? c->surfaceMinY / CHUNK_SIZE : 0;
+                    int hi = c->surfaceKnown ? c->surfaceY / CHUNK_SIZE : 15;
+                    if(lo < 0) lo = 0;
+                    if(hi > 15) hi = 15;
+                    for(int cy = lo; cy <= hi && !haveMesh; cy++)
+                    {
+                        if(MeshIdValid(c->meshId[cy]))
+                            haveMesh = true;
+                    }
+                    if(!haveMesh)
+                        meshMiss++;
+                }
+            }
+        sAheadSamples++;
+        sAheadMissing += missing;
+        sMeshMissing += meshMiss;
+        if(missing > sAheadMax)
+            sAheadMax = missing;
+        if(meshMiss > sMeshMax)
+            sMeshMax = meshMiss;
+        const unsigned int now = sceKernelGetSystemTimeLow();
+        if(sAheadAt == 0)
+            sAheadAt = now;
+        if(now - sAheadAt >= 1000000u)
+        {
+            float crossed = 0.0f;
+            if(sHaveLastP)
+                crossed = sqrtf((playerPos.x - sLastPx) * (playerPos.x - sLastPx) +
+                                (playerPos.z - sLastPz) * (playerPos.z - sLastPz)) / (float)CHUNK_SIZE;
+            sLastPx = playerPos.x;
+            sLastPz = playerPos.z;
+            sHaveLastP = true;
+            Aurora::Utils::Logger::Instance()->LogTelemetryf(
+                "ahead missing avg=%u.%02u max=%u mesh=%u.%02u meshMax=%u columns=%d surface/s=%u gen/s=%u crossed=%.2f\n",
+                sAheadMissing / sAheadSamples, (sAheadMissing * 100u / sAheadSamples) % 100u, sAheadMax,
+                sMeshMissing / sAheadSamples, (sMeshMissing * 100u / sAheadSamples) % 100u, sMeshMax,
+                (int)loadedColumns.size(), gSurfReadySec, gGeneratedSec, crossed);
+            sAheadAt = now;
+            sAheadSamples = sAheadMissing = sAheadMax = 0;
+            sMeshMissing = sMeshMax = 0;
+            gSurfReadySec = gGeneratedSec = 0;
+        }
+    }
+#endif
 
     int bestCx = 0, bestCz = 0, bestScore = 0x7fffffff;
     bool needLoad = false;
@@ -3761,7 +5279,28 @@ void CraftWorld::UpdateStreaming()
                 continue;
             int adx = dx < 0 ? -dx : dx;
             int adz = dz < 0 ? -dz : dz;
-            int score = adx + adz;
+            // Closest column first. Facing is only a tie-break inside the same
+            // ring -- a far hole in front must not beat ground under the player.
+            int ring = adx > adz ? adx : adz;
+            int score;
+            if(ring <= 2)
+            {
+                score = ring * 16 + adx + adz;
+                // At the base-memory cap only part of ring two may fit.
+                // Fill its camera-facing arc first without outranking ring one.
+                if(ring == 2 && lowMemoryMode && dimension == 0)
+                    score -= (int)(ColumnFacingDot(cx, cz) * 10.0f);
+            }
+            else
+            {
+                if(ColumnSkippedBehind(cx, cz))
+                    continue;
+                score = 1000 + ring * 16 + adx + adz - (int)(ColumnFacingDot(cx, cz) * 4.0f);
+            }
+            // A column that already has ground is not a hole. Finish its caves after
+            // every facing surface exists, or the flier arrives at air.
+            if(existing && existing->surfaceReady)
+                score += 5000;
             if(score < bestScore)
             {
                 bestScore = score;
@@ -3780,9 +5319,7 @@ void CraftWorld::UpdateStreaming()
     // most one tick, and never stacked with the load.
     if(!worldSavePath.empty())
     {
-        int keep = (2 * radius + 1) * (2 * radius + 1);
-        if(keep < 25)
-            keep = 25;
+        int keep = StreamKeepCount();
         // The lookahead row is supposed to be resident. Counting it as surplus makes the unloader
         // fight the loader on every tick.
         int over = (int)loadedColumns.size() - keep - sPinCount;
@@ -3815,11 +5352,20 @@ void CraftWorld::UpdateStreaming()
         int passes = unloadNow ? 1 : 0;
         if(passes && sNextUnloadAt != 0 && (int)(sNextUnloadAt - unloadNowUs) > 0)
             passes = 0;
+        // With both saver slots taken the unload would compress and write on this frame (~70 ms
+        // measured). One extra resident column for a tick or two is cheaper, unless memory is gone.
+        if(passes && !ColumnSaver::HasFreeSlot() && HeapFreeKB() >= kStreamFloorKB)
+            passes = 0;
         for(int i = 0; i < passes; i++)
         {
             UnloadDistantColumns();
             sNextUnloadAt = unloadNowUs + 120000u;
         }
+        // A column well behind the camera is memory the columns ahead need. It goes to the saver
+        // thread only, never a write on this frame, and keeps the same spacing as the unload above.
+        const bool spaced = sNextUnloadAt == 0 || (int)(sNextUnloadAt - unloadNowUs) <= 0;
+        if(passes == 0 && spaced && ColumnSaver::HasFreeSlot() && UnloadBehindColumn())
+            sNextUnloadAt = unloadNowUs + 120000u;
     }
     // Memory pressure. The count above is a shape, not a budget: radius 3 asks for 49 columns, and 49
     // columns plus their meshes is more than a PSP-1000 has left once the textures and sounds are
@@ -3865,10 +5411,35 @@ void CraftWorld::UpdateStreaming()
         if(pressureNow >= sPressureNextAt && HeapFreeKB() < kWorldReserveKB)
         {
             sPressureNextAt = pressureNow + 500000u;
-            for(int i = 0; i < kPressureUnloadPerTick && HeapFreeKB() < kWorldReserveKB; i++)
+            // Recycled column arrays first: nothing has to be reloaded or remeshed to give them back.
+            // The free figure is cached, so drop it for the loop below to see what that bought.
+            // Two are kept back: streaming alternates an unload with a load, so the next column
+            // birth takes one instead of asking a fragmented heap for 56 KB in one piece.
+            if(ChunkColumn::TrimPool(2) > 0)
+                gHeapFreeKBCached = -1;
+            // The couple-per-tick budget is pacing for the ordinary case: it
+            // assumes the streamer and the mesher between them ask for less
+            // than it returns. Creative flight breaks that assumption -- a
+            // tick can demand a fresh column (~180 KB) plus a section mesh
+            // (up to ~700 KB of scratch) while the budget returns ~360 KB,
+            // and the measured session still died at 1.4 MB nominally free
+            // because "free" is a total, not a contiguous hole. Below the
+            // stream floor the deficit is no longer pacing-shaped, so the
+            // budget scales with it; the ring rules in UnloadDistantColumns
+            // still bound what may be taken, so this cannot eat the view.
+            const int shedBudget = (HeapFreeKB() < kStreamFloorKB) ? 8 : kPressureUnloadPerTick;
+            for(int i = 0; i < shedBudget && HeapFreeKB() < kWorldReserveKB; i++)
             {
+                // Same rule as the ring unload above: no synchronous card write while there is
+                // memory to wait with. Below the floor the save happens here, as it always did.
+                if(!ColumnSaver::HasFreeSlot() && HeapFreeKB() >= kStreamFloorKB)
+                    break;
                 int before = (int)loadedColumns.size();
                 UnloadDistantColumns(radius, -1);
+                // Then what is inside the ring but well behind the camera: the streamer will not
+                // reload those while the camera faces away (ColumnSkippedBehind).
+                if((int)loadedColumns.size() == before)
+                    UnloadBehindColumn();
                 if((int)loadedColumns.size() == before)
                     break;      // nothing left outside the ring the streamer will not reload
                 streamOpsThisFrame++;
@@ -3881,13 +5452,16 @@ void CraftWorld::UpdateStreaming()
         {
             // Hold the streamer off while the memory just won is spent on meshing rather than on the
             // next column. See sNoLoadUntil.
-            sNoLoadUntil = pressureNow + 1500000u;
+            // 1.5 s froze prefetch for a whole sprint-chunk. 200 ms is enough
+            // that the shed is not reloaded on the next tick.
+            sNoLoadUntil = pressureNow + 200000u;
 
             static unsigned int sPressureReportAt = 0;
             if(sPressureReportAt == 0 || pressureNow - sPressureReportAt >= 1000000u)
             {
                 sPressureReportAt = pressureNow;
-                Aurora::Utils::Logger::Instance()->LogMessage(
+                // Telemetry: a synced LogMessage is ~25 ms, and this fires while the player moves.
+                Aurora::Utils::Logger::Instance()->LogTelemetryf(
                     "mem pressure: freeKB=%d gave back %d column(s) outside ring %d, columns=%d\n",
                     HeapFreeKB(), gaveBack, radius, (int)loadedColumns.size());
             }
@@ -3915,8 +5489,39 @@ void CraftWorld::UpdateStreaming()
     // Anti-thrash cooldown, last so it overrides every gate above rather than being overridden by
     // one. Signed difference, so the comparison wraps with the clock instead of against it.
     bool cooledDown = sNoLoadUntil != 0 && (int)(sNoLoadUntil - sceKernelGetSystemTimeLow()) > 0;
-    if(needLoad && cooledDown)
+    // The shedder only gives back columns outside the ring, so the ones touching the player are never
+    // what it just freed. Holding those back left the player (a flier especially) reading into columns
+    // that did not exist, which is the demand-generate hitch.
+    const bool adjacentToPlayer = (bestCx - pcx <= 1 && pcx - bestCx <= 1 && bestCz - pcz <= 1 && pcz - bestCz <= 1);
+    // HeapFreeKB includes the virgin tail. mallFreeKB=20 after spawn is why
+    // a later 98 KB mesh hit abort() at RD3. Stop growing until a hole exists.
+    if(needLoad && MallFreeKB() < 192)
+    {
+        UnmeshHiddenColumns();
+        if(ColumnSaver::HasFreeSlot())
+            UnloadBehindColumn();
+        InvalidateHeapFreeCache();
+        if(MallFreeKB() < 80 && !adjacentToPlayer)
+            needLoad = false;
+        if(MallFreeKB() < 48)
+            needLoad = false;
+    }
+    // Cooldown only drops the buffer ring. A facing hole at distance 2 is
+    // what sprint-fly falls into if we hold it for even 200 ms.
+    if(needLoad && cooledDown && !adjacentToPlayer && ColumnFacingDot(bestCx, bestCz) < 0.3f)
         needLoad = false;
+    // View 3's search ring is 7x7, but StreamKeepCount is 36. Drop a column behind so a facing
+    // one can come in. If nothing behind can go, do not grow past the keep -- that is the
+    // 49-column fill that aborted the heap when render distance was raised.
+    if((int)loadedColumns.size() > StreamKeepCount() && ColumnSaver::HasFreeSlot())
+        UnloadBehindColumn();
+    if(needLoad && (int)loadedColumns.size() >= StreamKeepCount())
+    {
+        if(ColumnSaver::HasFreeSlot())
+            UnloadBehindColumn();
+        if((int)loadedColumns.size() >= StreamKeepCount() && !adjacentToPlayer)
+            needLoad = false;
+    }
     // One column in flight, a few milliseconds at a time. The resident ring is filled first. When it
     // is full, the three columns in front of the player are filled the same way, so a sprint meets
     // ground that already has blocks. A card read is still one shot -- gzip on the memory stick does
@@ -3925,9 +5530,18 @@ void CraftWorld::UpdateStreaming()
     bool didFileLoad = false;
     // A column the player can already see that has no surface yet is the hole. Give that
     // generate the longer slice. Once the ground exists, the mesher is the thing that is behind.
-    unsigned int kStreamSliceUs = 6000;
-    if(StreamJobBusy() && sStreamJob.col && !sStreamJob.col->surfaceReady)
-        kStreamSliceUs = 10000;
+    // Terrain rows are the hole. 12 ms finishes a surface in one or two frames
+    // so sprint-fly sees ground. Caves after that take a short slice so the
+    // mesher can draw what just landed.
+    // Combined with the mesher this must stay inside the frame budget.
+    // 12 ms terrain was the hitch: the column appeared, but the frame lagged.
+    unsigned int kStreamSliceUs = budgetUs;
+    if(kStreamSliceUs == 0)
+        kStreamSliceUs = 6000;
+    if(kStreamSliceUs > 6000)
+        kStreamSliceUs = 6000;
+    if(StreamJobBusy() && sStreamJob.col && sStreamJob.col->surfaceReady && kStreamSliceUs > 3500)
+        kStreamSliceUs = 3500;
     if(StreamJobBusy())
         StreamAdvanceJob(this, kStreamSliceUs);
     else if(needLoad)
@@ -3938,7 +5552,7 @@ void CraftWorld::UpdateStreaming()
         else if(began == 1)
             didFileLoad = true;
     }
-    else if(!cooledDown)
+    else if(!cooledDown || MallFreeKB() >= 80)
     {
         int pinCx = 0, pinCz = 0;
         if(StreamPickPin(this, pcx, pcz, pinCx, pinCz))
@@ -3956,7 +5570,7 @@ void CraftWorld::UpdateStreaming()
         gStreamNextDelay = 0.0f;
     else if(didFileLoad)
         gStreamNextDelay = 0.12f;
-    else if(needLoad || (pinMissing && !cooledDown))
+    else if(needLoad || pinMissing)
         gStreamNextDelay = 0.0f;
     else
         gStreamNextDelay = 0.2f;
@@ -4178,20 +5792,45 @@ void CraftWorld::destroyMap()
 
 int CraftWorld::FindChestID(Vector3 pos)
 {
-    Vector3 intPos = Vector3((int)pos.x,(int)pos.y,(int)pos.z);
-
-    int id = -1;
-    for(unsigned int i = 0; i < mChests.size(); i++)
-    {
-        Chest* NewChest = mChests[i];
-        if(NewChest->chestX == (int)intPos.x && NewChest->chestY == (int)intPos.y && NewChest->chestZ == (int)intPos.z)
-        {
-            id = i;
-            break;
-        }
+    int x=(int)pos.x,y=(int)pos.y,z=(int)pos.z;
+    int key=ChestKeyX(x), legacy=-1;
+    for(unsigned i=0;i<mChests.size();++i){
+        Chest* c=mChests[i];
+        if(c->chestY!=y || c->chestZ!=z)continue;
+        if(c->chestX==key)return i;
+        if(c->chestX==x)legacy=i;
     }
-
-    return id;
+    if(dimension!=1 || !ColumnLoadedAt(x,z))return -1;
+    NetherFeatures::Layout layout(worldSeed,x,z);
+    int fx,fz;
+    // Earlier saves have no dimension tag. Keep their existing player chests usable.
+    if(y!=layout.floor+1 || !layout.treasure(x,z,fx,fz))return legacy;
+    block_t tile=GetBlock(x,y,z);
+    if(tile<ChestBlock1::getID() || tile>ChestBlock4::getID())return -1;
+    // Materialize once on open or on break. No per-column entity allocations or
+    // use of the world RNG. Empty slots persist through the normal chest save path.
+    Chest* c=new Chest(key,y,z);
+    unsigned rng=NetherFeatures::hash(worldSeed^0x6be031a3u,x,z);
+    auto roll=[&](unsigned bound){rng=NetherFeatures::mix(rng+0x9e3779b9u);return rng%bound;};
+    int rolls=2+roll(3);
+    for(int k=0;k<rolls;k++){
+        int slot=roll(27);
+        while(c->chestSlotId[slot]!=-1)slot=(slot+1)%27;
+        int pick=roll(60),id,amount=1;
+        bool stacks=true;
+        if(pick<15){id=GoldenBar::getID();amount=1+roll(3);}
+        else if(pick<25){id=IronBar::getID();amount=1+roll(5);}
+        else if(pick<33){id=Obsidian::getID();amount=2+roll(3);}
+        else if(pick<38){id=DiamondItem::getID();amount=1+roll(3);}
+        else {
+            id=pick<43?GoldenSword::getID():pick<48?GoldenChestplate::getID():
+               pick<53?FlintAndSteel::getID():Saddle::getID();
+            stacks=false;amount=FreshItemAmount(id);
+        }
+        c->chestSlotId[slot]=id;c->chestSlotAm[slot]=amount;c->chestSlotSt[slot]=stacks;
+    }
+    mChests.push_back(c);
+    return (int)mChests.size()-1;
 }
 
 int CraftWorld::FindFurnaceID(Vector3 pos)
@@ -4260,7 +5899,7 @@ int CraftWorld::FindMonsterSpawnerID(Vector3 pos)
     for(unsigned int i = 0; i < mMonsterSpawners.size(); i++)
     {
         MonsterSpawnerEntity* TestMS = mMonsterSpawners[i];
-        if(TestMS->GetPosition() == intPos)
+        if(TestMS->InNether()==(dimension==1) && TestMS->GetPosition() == intPos)
         {
             id = i;
             break;
@@ -4310,16 +5949,22 @@ void CraftWorld::InitLightValues()
     fogColor = lightColor * 0.8f;
 }
 
+#include "PackTerrain.inl"
+
 void CraftWorld::GetTexturesIds()
 {
     textureTerrainId = TextureHelper::Instance()->GetTexture(TextureHelper::Terrain1);
     textureTerrainMipsId = TextureHelper::Instance()->GetTexture(TextureHelper::Terrain2);
     textureItemsId = TextureHelper::Instance()->GetTexture(TextureHelper::Items1);
+    Zombie::PrepareDrops(textureItemsId);
     textureWaterAnimationId = TextureHelper::Instance()->GetTexture(TextureHelper::WaterAnimation);
     textureLavaAnimationId = TextureHelper::Instance()->GetTexture(TextureHelper::LavaAnimation);
 	textureFireAnimationId = TextureHelper::Instance()->GetTexture(TextureHelper::FireAnimation);
 	textureFireAnimation2Id = TextureHelper::Instance()->GetTexture(TextureHelper::FireAnimation2);
 	texturePortalAnimationId = TextureHelper::Instance()->GetTexture(TextureHelper::PortalAnimation);
+    PreparePackTerrain(textureTerrainId,textureTerrainMipsId);
+    // Frozen animations still need a first frame, especially the empty portal cell.
+    CopyTerrainFrames(*this,true);
     textureLeatherArmor1Id = TextureHelper::Instance()->GetTexture(TextureHelper::leatherArmor1);
     textureLeatherArmor2Id = TextureHelper::Instance()->GetTexture(TextureHelper::leatherArmor2);
     textureChainArmor1Id = TextureHelper::Instance()->GetTexture(TextureHelper::chainmailArmor1);
@@ -4330,7 +5975,7 @@ void CraftWorld::GetTexturesIds()
     textureDiamondArmor2Id = TextureHelper::Instance()->GetTexture(TextureHelper::diamondArmor2);
     textureGoldenArmor1Id = TextureHelper::Instance()->GetTexture(TextureHelper::goldenArmor1);
     textureGoldenArmor2Id = TextureHelper::Instance()->GetTexture(TextureHelper::goldenArmor2);
-    textureVegetationColorMapId = TextureHelper::Instance()->GetTexture(TextureHelper::vegetationColorMap);
+    textureVegetationColorMapId = -1; // Biome tint is calculated at mesh build time.
     textureClockId = TextureHelper::Instance()->GetTexture(TextureHelper::clockTexture);
     textureCompassId = TextureHelper::Instance()->GetTexture(TextureHelper::compassTexture);
     textureSkyColorId = TextureHelper::Instance()->GetTexture(TextureHelper::skyColorTexture);
@@ -4831,7 +6476,7 @@ bool CraftWorld::IsRedstoneConductive(block_t b)
     {
         return false;
     }
-    if(b == TNTBlock::getID() || b == Redstoneoff::getID() || b == RedstoneBlock::getID())
+    if(b == TNTBlock::getID() || b == Redstoneoff::getID() || b == RedstoneBlock::getID() || IsPistonBlock(b))
     {
         return false;
     }
@@ -5002,9 +6647,22 @@ int CraftWorld::GetRedstonePowerTo(int x, int y, int z)
         }
         else if(IsRedstoneConductive(nb))
         {
-            // The one step of conduction. `IsRedstoneConductive` first, because it is one vector read and
-            // it throws out air, wire, torches and TNT before any of them can cost a dust walk.
-            int p = GetBlockRedstonePower(nx,ny,nz);
+            // A redstone lamp weakly powered by dust lights *itself* only and does not
+            // conduct dust power onward into neighboring lamps (only strong power from a
+            // repeater, lever/button, or torch underneath conducts through a lamp).
+            int p = 0;
+            if(IsRedstoneLampBlock(nb))
+            {
+                p = RepeaterOutputAt(nx, ny, nz);
+                int bp = GetButtonPowerAt(nx, ny, nz);
+                if(bp > p) p = bp;
+                if(ny - 1 >= 0 && IsRedstoneTorchLit(GetBlock(nx, ny - 1, nz)))
+                    p = 15;
+            }
+            else
+            {
+                p = GetBlockRedstonePower(nx, ny, nz);
+            }
             if(p > best)
             {
                 best = p;
@@ -5137,7 +6795,10 @@ void CraftWorld::ClearStateCellNibble(int x, int y, int z)
         return;
     }
     int cs = col->chunkSize;
-    block_settings_t& blockSettings = col->settings[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    ChunkSection* sec = ((unsigned)(y >> 4) < (unsigned)col->sectionCount) ? col->sections[y >> 4] : 0;
+    if(!sec)
+        return;
+    block_settings_t& blockSettings = sec->settings[ChunkColumn::SectionIndex(x - col->cx * cs, y & 15, z - col->cz * cs)];
     blockSettings &= (block_settings_t)(~OpRedstonePowerMask);
 }
 
@@ -5656,7 +7317,7 @@ bool CraftWorld::ExtendPiston(int x, int y, int z)
 
     // The arm's travel, on top of the world that has just moved: the base is already the extended id and
     // the head is already in the cell in front, so all that is left is to draw the pair further apart.
-    StartPistonStroke(x, y, z, facing, true);
+    StartPistonStroke(x, y, z, facing, true, distance);
     return true;
 }
 
@@ -5749,7 +7410,7 @@ bool CraftWorld::RetractPiston(int x, int y, int z)
     // The arm's travel, on top of the world that has just moved. The head cell is empty from here on --
     // or holds the block a sticky piston pulled into it -- so the stroke is drawn by the base, which is
     // the cell both halves of the piston can be reached from.
-    StartPistonStroke(x, y, z, facing, false);
+    StartPistonStroke(x, y, z, facing, false, pulled ? 1 : 0);
     return true;
 }
 
@@ -5768,9 +7429,10 @@ bool CraftWorld::RetractPiston(int x, int y, int z)
 //                4 px rod stub, and the head -- which is already standing in the cell in front -- is
 //                drawn by the *base* at the fraction of the way out the stroke has reached. The head
 //                cell draws nothing.
-//   retracting   the base is already the retracted cube and the head cell has already lost its block, so
-//                the base draws the cube and the head travelling back into it. Again the head cell draws
-//                nothing, and here it has nothing to draw anyway.
+//   retracting   the base's id is already the retracted cube, but it keeps the extended shape for the
+//                stroke: the recess the arm slides back into, with the pulled block on the plate.
+//                The closed cube is what the mesher builds once the stroke is gone. The head cell
+//                draws nothing.
 //
 // Both cases are then one line of code: the base draws the head at `progress` of the way along the push,
 // which is `progress * 16` pixels, and the head cell stays silent while the stroke lasts. The travel is
@@ -5780,18 +7442,8 @@ bool CraftWorld::RetractPiston(int x, int y, int z)
 // entirely, which is why the stroke can start and end anywhere without a visible seam. At progress 1 the
 // head is where the resting mesher puts it, again to the pixel.
 //
-// Two details make it look like an arm rather than like two boxes sliding:
-//
-//   * The rod stays rigid and travels with the plate, as vanilla's piston_head model does, and its
-//     sprite columns are counted from the plate's back face so the arm's bands slide along with it.
-//     Telescoping it instead -- anchored to the base's mouth, and so 12 px at home and 28 px out --
-//     looks the same, because the length it gains is inside the base's body, but it reaches past the
-//     end of the sprite's own 16 columns and puts a second set of flanks exactly on the base's rod
-//     stub's for the middle of the travel. See emitHead for why one way of stating the arm's length
-//     is worth more than the two.
-//   * The faces that would land coplanar mid-slide are left out, and only for as long as a stroke lasts
-//     -- see emitHead (the plate's back face, for the one pose where it is on the base's recess floor)
-//     and the rod stub's front cap in CraftWorld_MeshBlocks.cpp.
+// The base mesh owns the first four pixels of rod. Clip the moving rod at
+// the cell boundary so it never draws over that stub.
 //
 // The cost is the reason this is a *frame* animation and not a per-step one. A pose is a whole chunk
 // walk, and the engine's redstone queue takes one chunk a frame, so a stroke asks for the two cells it
@@ -5801,11 +7453,50 @@ bool CraftWorld::RetractPiston(int x, int y, int z)
 // rebuild happens, not the one it asked for.
 static const float kPistonStrokeTime = 0.1f;   // Java's two ticks, both of them animated
 
-void CraftWorld::StartPistonStroke(int x, int y, int z, int facing, bool extending)
+// The face under a cell a block just left lives in the neighbour section when that cell
+// sits on a 16-block boundary. The cell's own section is already queued.
+static void PistonExposeNeighbors(CraftWorld* world, int x, int y, int z)
+{
+    const int self = world->getChunkId(Vector3((float)x, (float)y, (float)z));
+    static const int ox[6] = {-1, 1, 0, 0, 0, 0};
+    static const int oy[6] = {0, 0, -1, 1, 0, 0};
+    static const int oz[6] = {0, 0, 0, 0, -1, 1};
+    for(int n = 0; n < 6; n++)
+    {
+        const int nid = world->getChunkId(Vector3((float)(x + ox[n]), (float)(y + oy[n]), (float)(z + oz[n])));
+        if(nid != -1 && nid != self)
+            world->QueueRedstoneMesh(nid, true);
+    }
+}
+
+static void PistonExposeStroke(CraftWorld* world, int x, int y, int z, int facing, bool extending, int moved)
+{
+    if(facing < 0 || facing > 5)
+        return;
+    const int dx = CraftWorld::PistonDirX(facing);
+    const int dy = CraftWorld::PistonDirY(facing);
+    const int dz = CraftWorld::PistonDirZ(facing);
+    PistonExposeNeighbors(world, x + dx, y + dy, z + dz);
+    if(extending)
+    {
+        for(int k = 2; k <= moved; k++)
+            PistonExposeNeighbors(world, x + dx * k, y + dy * k, z + dz * k);
+    }
+    else if(moved > 0)
+    {
+        PistonExposeNeighbors(world, x + dx * 2, y + dy * 2, z + dz * 2);
+    }
+}
+
+void CraftWorld::StartPistonStroke(int x, int y, int z, int facing, bool extending, int moved)
 {
     const int hx = x + PistonDirX(facing);
     const int hy = y + PistonDirY(facing);
     const int hz = z + PistonDirZ(facing);
+    if(moved < 0)
+        moved = 0;
+    if(moved > kPistonPushLimit)
+        moved = kPistonPushLimit;
 
     for(unsigned int i = 0; i < mPistonStrokes.size(); i++)
     {
@@ -5815,21 +7506,31 @@ void CraftWorld::StartPistonStroke(int x, int y, int z, int facing, bool extendi
             // to rather than reversed: the ids have already changed, so the pose the last frame drew
             // belongs to the state before this one and finishing it would show the piston arriving back
             // where it came from.
+            // A short pulse can reverse an arm partway through its travel.
+            if(mPistonStrokes[i].facing != facing)
+                mPistonStrokes[i].progress = extending ? 0.0f : 1.0f;
+            mPistonStrokes[i].pendingParts = 0;
+            mPistonStrokes[i].jobCanPublish = false;
+            mPistonStrokes[i].settleTime = 0;
             mPistonStrokes[i].facing = facing;
             mPistonStrokes[i].extending = extending ? 1 : 0;
-            mPistonStrokes[i].progress = extending ? 0.0f : 1.0f;
+            mPistonStrokes[i].moved = (unsigned char)moved;
+            mPistonStrokes[i].fresh = 1;
             QueueRedstoneMesh(x, y, z, extending == false);
             QueueRedstoneMesh(hx, hy, hz, false);
+            PistonExposeStroke(this, x, y, z, facing, extending, moved);
             return;
         }
     }
 
-    PistonStroke s;
+    PistonStroke s = {};
     s.x = x;
     s.y = y;
     s.z = z;
     s.facing = facing;
     s.extending = extending ? 1 : 0;
+    s.moved = (unsigned char)moved;
+    s.fresh = 1;
     // 0 is the head home -- the plate covering the recess, which the world has just left behind -- and 1
     // is the head fully out. An extension therefore starts at 0 and a retraction at 1, and both travel
     // towards the other end.
@@ -5843,6 +7544,7 @@ void CraftWorld::StartPistonStroke(int x, int y, int z, int facing, bool extendi
     // keeps the strongest one, so the pair costs one chunk walk, not two.
     QueueRedstoneMesh(x, y, z, extending == false);
     QueueRedstoneMesh(hx, hy, hz, false);
+    PistonExposeStroke(this, x, y, z, facing, extending, moved);
 }
 
 void CraftWorld::UpdatePistonStrokes(float dt)
@@ -5850,34 +7552,81 @@ void CraftWorld::UpdatePistonStrokes(float dt)
     for(unsigned int i = 0; i < mPistonStrokes.size(); )
     {
         PistonStroke& s = mPistonStrokes[i];
-        s.progress += (s.extending ? 1.0f : -1.0f) * (dt / kPistonStrokeTime);
+        if(s.pendingParts)
+        {
+            // An unloaded section or failed allocation may never publish.
+            s.settleTime += dt;
+            if(s.settleTime >= 1.0f)
+                mPistonStrokes.erase(mPistonStrokes.begin() + i);
+            else
+                ++i;
+            continue;
+        }
+        // A hitch longer than the stroke used to finish it inside the same update that started it,
+        // so the arm and the pushed block were never drawn anywhere but the end pose.
+        float step = dt / kPistonStrokeTime;
+        if(s.fresh)
+        {
+            s.fresh = 0;
+            step = 0.0f;
+        }
+        else if(step > 0.25f)
+            step = 0.25f;
+        s.progress += (s.extending ? 1.0f : -1.0f) * step;
 
         const bool done = (s.extending ? (s.progress >= 1.0f) : (s.progress <= 0.0f));
-        // Copied out before the erase: `s` points into the vector, and the queue call below is what the
-        // rest of this needs the cell for.
-        const int sx = s.x, sy = s.y, sz = s.z;
-        const bool baseOpaque = (s.extending == 0);
-
         if(done)
         {
-            // Back at rest. The ids never moved, so the resting pose *is* what the mesher builds for a
-            // cell with no stroke on it, and dropping the entry together with one last request is the
-            // whole of the finish -- no snapping, because the pose it stops on is the pose it ends at.
-            mPistonStrokes.erase(mPistonStrokes.begin() + i);
+            // The static mesher can now draw the final pose. Keep drawing the
+            // overlay until a new full build has actually replaced each section.
+            s.progress = s.extending ? 1.0f : 0.0f;
+            s.jobCanPublish = false;
+            const int last = s.extending ? (int)s.moved : (s.moved ? 2 : 1);
+            s.pendingParts = s.extending ? ((1u << (last + 1)) - 2u) : (s.moved ? 3u : 1u);
+            for(int k = 0; k <= last; ++k)
+                QueueRedstoneMesh(s.x + PistonDirX(s.facing) * k,
+                                  s.y + PistonDirY(s.facing) * k,
+                                  s.z + PistonDirZ(s.facing) * k, true);
         }
-        else
-        {
-            i++;
-        }
-
-        // One request a frame for the base, and only ever for the base: the head cell's own geometry does
-        // not depend on the progress -- it is a suppressed head on the way out and air or a pulled block
-        // on the way back, and StartPistonStroke has already asked for its one rebuild -- while the
-        // base's does, so asking for it again every frame is asking for exactly the work that has to be
-        // redone. The queue holds one entry per chunk and the flush takes one chunk a frame, so a stroke
-        // is drawn in as many poses as the budget allows and never runs ahead of it.
-        QueueRedstoneMesh(sx, sy, sz, baseOpaque);
+        ++i;
     }
+}
+
+bool CraftWorld::PistonSlide(int x, int y, int z, float* ox, float* oy, float* oz) const
+{
+    for(unsigned int i = 0; i < mPistonStrokes.size(); i++)
+    {
+        const PistonStroke& s = mPistonStrokes[i];
+        if(s.pendingParts || s.moved == 0 || s.facing < 0 || s.facing > 5)
+            continue;
+        const int dx = kPistonDirX[s.facing];
+        const int dy = kPistonDirY[s.facing];
+        const int dz = kPistonDirZ[s.facing];
+        if(s.extending)
+        {
+            // Steps 2..moved are the blocks now sitting one cell ahead of where they started.
+            for(int k = 2; k <= (int)s.moved; k++)
+            {
+                if(x == s.x + dx * k && y == s.y + dy * k && z == s.z + dz * k)
+                {
+                    const float back = s.progress - 1.0f;
+                    *ox = back * (float)dx;
+                    *oy = back * (float)dy;
+                    *oz = back * (float)dz;
+                    return true;
+                }
+            }
+        }
+        else if(x == s.x + dx && y == s.y + dy && z == s.z + dz)
+        {
+            // The pulled block already occupies the head cell. progress 1 is where it was pulled from.
+            *ox = s.progress * (float)dx;
+            *oy = s.progress * (float)dy;
+            *oz = s.progress * (float)dz;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CraftWorld::GetPistonStroke(int x, int y, int z, bool isHead, int facing, float* progress, bool* extending)
@@ -5907,7 +7656,7 @@ bool CraftWorld::GetPistonStroke(int x, int y, int z, bool isHead, int facing, f
 
     for(unsigned int i = 0; i < mPistonStrokes.size(); i++)
     {
-        if(mPistonStrokes[i].x == bx && mPistonStrokes[i].y == by && mPistonStrokes[i].z == bz
+        if(!mPistonStrokes[i].pendingParts && mPistonStrokes[i].x == bx && mPistonStrokes[i].y == by && mPistonStrokes[i].z == bz
            && mPistonStrokes[i].facing == facing)
         {
             *progress = mPistonStrokes[i].progress;
@@ -5916,6 +7665,259 @@ bool CraftWorld::GetPistonStroke(int x, int y, int z, bool isHead, int facing, f
         }
     }
     return false;
+}
+
+// The moving head, drawn from the base cell the way the chunk mesher draws a resting one, then
+// slid by `progress` of a block. Kept off the chunk mesh so a clock does not rebuild the section
+// on every frame of the travel. Vertices are stored relative to the base's section: absolute
+// coordinates of a couple of thousand make the GE drop the fractional bits, and the piston's
+// bands then bend as the camera turns.
+void CraftWorld::RenderPistonStrokes()
+{
+    if(mPistonStrokes.empty())
+        return;
+
+    TextureManager::Instance()->SetTextureModeulate(TextureHelper::Instance()->GetTexture(TextureHelper::Terrain1));
+    sceGuEnable(GU_TEXTURE_2D);
+    sceGuEnable(GU_DEPTH_TEST);
+
+    const float pixel = 1.0f / 16.0f;
+    static const int kLatX[6] = { 1, 1, 0, 0, 0, 1};
+    static const int kLatY[6] = { 0, 0, 0, 1, 1, 0};
+    static const int kLatZ[6] = { 0, 0, 1, 0, 0, 0};
+    static const int kTanX[6] = { 0, 0, 0, 0, 1, 0};
+    static const int kTanY[6] = { 0, 0, 1, 0, 0, 1};
+    static const int kTanZ[6] = { 1,-1, 0, 1, 0, 0};
+
+    for(unsigned int i = 0; i < mPistonStrokes.size(); i++)
+    {
+        const PistonStroke& s = mPistonStrokes[i];
+        if(s.facing < 0 || s.facing > 5)
+            continue;
+        const int f = s.facing;
+        const float dx = (float)kPistonDirX[f], dy = (float)kPistonDirY[f], dz = (float)kPistonDirZ[f];
+        const float lx = (float)kLatX[f], ly = (float)kLatY[f], lz = (float)kLatZ[f];
+        const float tx = (float)kTanX[f], ty = (float)kTanY[f], tz = (float)kTanZ[f];
+
+        const block_t baseId = GetBlock(s.x, s.y, s.z);
+        if(baseId <= 0 || baseId >= blockTypes.size() || !IsPistonBaseBlock(baseId))
+            continue;
+        const BaseBlock& tiles = blockTypes[IsStickyPiston(baseId) ? StickyPistonHead::getID() : PistonHead::getID()];
+        float light = BlockFinalLight(s.x, s.y, s.z);
+        if(light < 0.1f)
+            light = 0.1f;
+
+        const int csx = ChunkFloorDiv(s.x, CHUNK_SIZE) * CHUNK_SIZE;
+        const int csy = ChunkFloorDiv(s.y, CHUNK_SIZE) * CHUNK_SIZE;
+        const int csz = ChunkFloorDiv(s.z, CHUNK_SIZE) * CHUNK_SIZE;
+
+        struct V { float x, y, z, u, v; };
+        CraftPSPVertex* buf = (CraftPSPVertex*)sceGuGetMemory(256 * sizeof(CraftPSPVertex));
+        if(!buf)
+            continue;
+        int n = 0;
+        auto put = [&](const V& a, const V& b, const V& c, const V& d, float shade)
+        {
+            if(n + 24 > 256)
+                return;
+            auto mix = [](const V& p, const V& q, float t) -> V {
+                V r;
+                r.x = p.x + (q.x - p.x) * t;
+                r.y = p.y + (q.y - p.y) * t;
+                r.z = p.z + (q.z - p.z) * t;
+                r.u = p.u + (q.u - p.u) * t;
+                r.v = p.v + (q.v - p.v) * t;
+                return r;
+            };
+            // One quad bows under the GE's screen-space texture mapping as the view changes.
+            // Four quads keep the bands straight.
+            V ab = mix(a, b, 0.5f), bc = mix(b, c, 0.5f), cd = mix(c, d, 0.5f), da = mix(d, a, 0.5f);
+            V mid = mix(ab, cd, 0.5f);
+            const V sub[4][4] = {
+                {a, ab, mid, da},
+                {ab, b, bc, mid},
+                {da, mid, cd, d},
+                {mid, bc, c, cd}
+            };
+            const unsigned int col = GU_COLOR(light * shade, light * shade, light * shade, 1.0f);
+            for(int s = 0; s < 4; s++)
+            {
+                const int idx[6] = {0, 1, 2, 2, 3, 0};
+                for(int k = 0; k < 6; k++)
+                {
+                    const V& p = sub[s][idx[k]];
+                    buf[n].u = p.u;
+                    buf[n].v = p.v;
+                    buf[n].color = col;
+                    buf[n].x = p.x;
+                    buf[n].y = p.y;
+                    buf[n].z = p.z;
+                    n++;
+                }
+            }
+        };
+        auto frame = [&](float pu, float pv, float pa, int tileX, int tileY, float su, float sv) -> V {
+            const float fu = pu - 8.0f, fv = pv - 8.0f, fa = pa - 8.0f;
+            V o;
+            o.x = (float)s.x + 0.5f + (lx * fu + tx * fv + dx * fa) * pixel - (float)csx;
+            o.y = (float)s.y + 0.5f + (ly * fu + ty * fv + dy * fa) * pixel - (float)csy;
+            o.z = (float)s.z + 0.5f + (lz * fu + tz * fv + dz * fa) * pixel - (float)csz;
+            o.u = percent * ((float)tileX + su / 16.0f);
+            o.v = percent * ((float)tileY + sv / 16.0f);
+            return o;
+        };
+        auto shadeOf = [&](float nx, float ny, float nz) -> float {
+            if(ny < 0.0f) return 0.6f;
+            if(nx != 0.0f) return 0.65f;
+            if(nz != 0.0f) return 0.85f;
+            return 1.0f;
+        };
+        auto face = [&](float nx, float ny, float nz, const V q[4]) {
+            V a = q[0], b = q[1], c = q[2], d = q[3];
+            const float e1x = b.x - a.x, e1y = b.y - a.y, e1z = b.z - a.z;
+            const float e2x = c.x - a.x, e2y = c.y - a.y, e2z = c.z - a.z;
+            if((e1y * e2z - e1z * e2y) * nx + (e1z * e2x - e1x * e2z) * ny + (e1x * e2y - e1y * e2x) * nz < 0.0f)
+            {
+                V tmp = b; b = d; d = tmp;
+            }
+            put(a, b, c, d, shadeOf(nx, ny, nz));
+        };
+
+        const float off = s.progress * 16.0f;
+        const int sideX = tiles.upPlane_x, sideY = tiles.upPlane_y;
+        const int faceX = tiles.forPlane_x, faceY = tiles.forPlane_y;
+        V q[4];
+
+        // Plate flanks, arm band along the 4 px edge.
+        const float a0 = 12.0f + off, a1 = 16.0f + off;
+        q[0] = frame(16, 0, a0, sideX, sideY, 16, 4); q[1] = frame(16, 0, a1, sideX, sideY, 16, 0);
+        q[2] = frame(16, 16, a1, sideX, sideY, 0, 0); q[3] = frame(16, 16, a0, sideX, sideY, 0, 4);
+        face(lx, ly, lz, q);
+        q[0] = frame(0, 0, a0, sideX, sideY, 0, 4); q[1] = frame(0, 0, a1, sideX, sideY, 0, 0);
+        q[2] = frame(0, 16, a1, sideX, sideY, 16, 0); q[3] = frame(0, 16, a0, sideX, sideY, 16, 4);
+        face(-lx, -ly, -lz, q);
+        q[0] = frame(0, 16, a0, sideX, sideY, 0, 4); q[1] = frame(0, 16, a1, sideX, sideY, 0, 0);
+        q[2] = frame(16, 16, a1, sideX, sideY, 16, 0); q[3] = frame(16, 16, a0, sideX, sideY, 16, 4);
+        face(tx, ty, tz, q);
+        q[0] = frame(0, 0, a0, sideX, sideY, 16, 4); q[1] = frame(0, 0, a1, sideX, sideY, 16, 0);
+        q[2] = frame(16, 0, a1, sideX, sideY, 0, 0); q[3] = frame(16, 0, a0, sideX, sideY, 0, 4);
+        face(-tx, -ty, -tz, q);
+
+        // Pushing face.
+        // Match the resting mesher's world-oriented cap UVs on all six axes.
+        auto cap = [&](float a, int u, int v, float sign) {
+            const float nx = sign * dx, ny = sign * dy, nz = sign * dz;
+            for(int j = 0; j < 4; ++j)
+            {
+                const float l = j >= 2 ? 8.0f : -8.0f;
+                const float t = j == 1 || j == 2 ? 8.0f : -8.0f;
+                const float wx = 8 + lx*l + tx*t, wy = 8 + ly*l + ty*t, wz = 8 + lz*l + tz*t;
+                const float u0 = nx > 0 ? wz : nx < 0 ? 16-wz : nz < 0 ? 16-wx : wx;
+                const float v0 = ny < 0 ? wz : ny > 0 ? 16-wz : 16-wy;
+                q[j] = frame(l+8, t+8, a, u, v, u0, v0);
+            }
+            face(nx, ny, nz, q);
+        };
+        cap(a1, faceX, faceY, 1);
+        if(off > 0)
+            cap(a0, tiles.botPlane_x, tiles.botPlane_y, -1);
+
+        const float r0 = 16.0f, r1 = a0;
+        auto uAt = [&](float a) { return r1 - a; };
+        if(r1 > r0)
+        {
+            q[0] = frame(10, 6, r0, sideX, sideY, uAt(r0), 4); q[1] = frame(10, 6, r1, sideX, sideY, uAt(r1), 4);
+            q[2] = frame(10, 10, r1, sideX, sideY, uAt(r1), 0); q[3] = frame(10, 10, r0, sideX, sideY, uAt(r0), 0);
+            face(lx, ly, lz, q);
+            q[0] = frame(6, 6, r0, sideX, sideY, uAt(r0), 0); q[1] = frame(6, 6, r1, sideX, sideY, uAt(r1), 0);
+            q[2] = frame(6, 10, r1, sideX, sideY, uAt(r1), 4); q[3] = frame(6, 10, r0, sideX, sideY, uAt(r0), 4);
+            face(-lx, -ly, -lz, q);
+            q[0] = frame(6, 10, r0, sideX, sideY, uAt(r0), 0); q[1] = frame(6, 10, r1, sideX, sideY, uAt(r1), 0);
+            q[2] = frame(10, 10, r1, sideX, sideY, uAt(r1), 4); q[3] = frame(10, 10, r0, sideX, sideY, uAt(r0), 4);
+            face(tx, ty, tz, q);
+            q[0] = frame(6, 6, r0, sideX, sideY, uAt(r0), 4); q[1] = frame(6, 6, r1, sideX, sideY, uAt(r1), 4);
+            q[2] = frame(10, 6, r1, sideX, sideY, uAt(r1), 0); q[3] = frame(10, 6, r0, sideX, sideY, uAt(r0), 0);
+            face(-tx, -ty, -tz, q);
+
+        }
+        if(s.pendingParts && !(s.pendingParts & (s.extending ? 2u : 1u)))
+            n = 0;
+        if(n > 0 || s.moved > 0)
+        {
+            sceGumPushMatrix();
+            ScePspFVector3 origin = {(float)csx, (float)csy, (float)csz};
+            sceGumTranslate(&origin);
+            if(n > 0)
+                sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, n, 0, buf);
+
+            // The block rides on the plate. Its verts stay in this section's coordinates -- the
+            // same space as the head -- so the fraction of the slide is not lost in a translation
+            // of a couple of thousand, which is what left a gap under the block it started on.
+            // Blend stays off and depth is written, or the cube is see-through against the ground.
+            if(s.moved > 0)
+            {
+                const int prevBlend = sceGuGetStatus(GU_BLEND);
+                sceGuDisable(GU_BLEND);
+                sceGuDepthMask(0);
+                const int steps = s.extending ? (int)s.moved : 1;
+                const int first = s.extending ? 2 : 1;
+                for(int k = first; k <= steps; k++)
+                {
+                    if(s.pendingParts && !(s.pendingParts & (1u << k)))
+                        continue;
+                    const int bx = s.x + kPistonDirX[f] * k;
+                    const int by = s.y + kPistonDirY[f] * k;
+                    const int bz = s.z + kPistonDirZ[f] * k;
+                    const block_t id = GetBlock(bx, by, bz);
+                    if(id <= 0 || id >= blockTypes.size() || blockTypes[id].blockModel != 0)
+                        continue;
+                    if(blockTypes[id].verticesLeftRight == NULL)
+                        continue;
+                    // Extend: step k started at step k-1. Retract: the one pulled block started one cell past the head.
+                    const float along = s.extending ? ((float)(k - 1) + s.progress) : (1.0f + s.progress);
+                    const float cx = (float)(s.x - csx) + 0.5f + along * dx;
+                    const float cy = (float)(s.y - csy) + 0.5f + along * dy;
+                    const float cz = (float)(s.z - csz) + 0.5f + along * dz;
+                    const float bl = BlockFinalLight(bx, by, bz);
+                    const Aurora::Graphics::TexturesPSPVertex* srcs[3] = {
+                        blockTypes[id].verticesLeftRight, blockTypes[id].verticesBackFront, blockTypes[id].verticesBottomTop
+                    };
+                    const int counts[3] = {
+                        blockTypes[id].pointsLeftRight, blockTypes[id].pointsBackFront, blockTypes[id].pointsBottomTop
+                    };
+                    const float shades[3] = {0.51f, 0.71f, 1.0f};
+                    for(int part = 0; part < 3; part++)
+                    {
+                        int count = counts[part];
+                        if(srcs[part] == NULL || count <= 0)
+                            continue;
+                        if(count > 48)
+                            count = 48;
+                        // Allocate from GE command buffer so subsequent parts/pistons never overwrite
+                        // vertices before the PSP GE finishes drawing this call.
+                        Aurora::Graphics::TexturesPSPVertex* tmp = (Aurora::Graphics::TexturesPSPVertex*)sceGuGetMemory(count * sizeof(Aurora::Graphics::TexturesPSPVertex));
+                        if(!tmp)
+                            continue;
+                        for(int v = 0; v < count; v++)
+                        {
+                            tmp[v].u = srcs[part][v].u;
+                            tmp[v].v = srcs[part][v].v;
+                            tmp[v].x = srcs[part][v].x + cx;
+                            tmp[v].y = srcs[part][v].y + cy;
+                            tmp[v].z = srcs[part][v].z + cz;
+                        }
+                        const float shade = bl * shades[part];
+                        sceGuColor(GU_COLOR(shade, shade, shade, 1.0f));
+                        sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, count, 0, tmp);
+                    }
+                }
+                sceGuColor(GU_COLOR(1.0f, 1.0f, 1.0f, 1.0f));
+                if(prevBlend)
+                    sceGuEnable(GU_BLEND);
+            }
+            sceGumPopMatrix();
+        }
+    }
 }
 
 void CraftWorld::ClearPistonStrokes()
@@ -5927,6 +7929,10 @@ void CraftWorld::MoveBlockCell(int fromX, int fromY, int fromZ, int toX, int toY
 {
     const block_t b = GetBlock(fromX,fromY,fromZ);
     const block_settings_t state = GetBlockSettingsNoCheck(fromX,fromY,fromZ);
+    // A stair's half is not part of IsStateCellBlock -- that flag also makes the light readers skip the
+    // cell -- so it travels on its own. A pushed hanging stair stayed hanging.
+    const int movedModel = blockTypes[b].blockModel;
+    const bool movedStairTop = (movedModel >= 6 && movedModel <= 9) && StairIsTop(fromX,fromY,fromZ);
 
     GetBlock(fromX,fromY,fromZ) = 0;
     // Only ever clear a nibble that *was* state. For every other block the nibble is the cell's own light
@@ -5946,6 +7952,10 @@ void CraftWorld::MoveBlockCell(int fromX, int fromY, int fromZ, int toX, int toY
     if(IsStateCellBlock(b))
     {
         GetBlockSettings(toX,toY,toZ) = (block_settings_t)(state & OpRedstonePowerMask);
+    }
+    else if(movedModel >= 6 && movedModel <= 9)
+    {
+        SetStairTop(toX,toY,toZ, movedStairTop);
     }
 
     // A light source has to take its light with it: the only record of where it is lives in the light
@@ -6074,6 +8084,7 @@ void CraftWorld::PistonPushEntities(int x, int y, int z, int facing, int distanc
     PistonShoveMobs(mChickens,  this, x, y, z, facing, distance);
     PistonShoveMobs(mSpiders,   this, x, y, z, facing, distance);
     PistonShoveMobs(mSkeletons, this, x, y, z, facing, distance);
+    PistonShoveMobs(mVillagers, this, x, y, z, facing, distance);
 }
 
 void CraftWorld::BreakPistonPartner(int x, int y, int z)
@@ -6340,94 +8351,336 @@ BoundingBox CraftWorld::GetBlockSelectionBox(int x, int y, int z, block_t b)
     return GetBlockCollideBox(x,y,z,b);
 }
 
-// The step a pick loop takes: the distance from `t` to the far wall of the cell the look is in, plus a
-// hair so that the sample taken at the returned distance is inside the *next* cell. One iteration per
-// cell the ray crosses, which is what makes a pick exact -- a fixed step visits cells on a grid, and can
-// miss a whole cell whose crossing is shorter than the step. The header says why that matters (a 1 px
-// selection plate), and tools/check-wire-aim.py walks the geometry every way and counts the misses.
+// Distance along the look from the origin to the far wall of integer cell (cx, cy, cz).
+static float CellExitT(const float o[3], const float d[3], int cx, int cy, int cz)
+{
+    float best = 1e30f;
+    const int cell[3] = { cx, cy, cz };
+    for(int a = 0; a < 3; ++a)
+    {
+        float at = 1e30f;
+        if(d[a] > 1e-8f)
+            at = ((float)(cell[a] + 1) - o[a]) / d[a];
+        else if(d[a] < -1e-8f)
+            at = ((float)cell[a] - o[a]) / d[a];
+        if(at < best)
+            best = at;
+    }
+    return best;
+}
+
+// The step a pick loop takes. The sample is just inside the next cell the look enters, close to the
+// wall it crossed, so a cell entered near the end of the reach is still inside the reach. The old step
+// added a hair past the wall, and once the coordinate was large enough that the hair did not move the
+// float, the next call saw no wall ahead and added a whole block. tools/check-wire-aim.py walks this.
 float CraftWorld::NextCellDistance(const Vector3 &origin, const Vector3 &dir, float t)
 {
-    // The hair is there for float error *at* the wall: floorf() of a sample sitting exactly on a boundary
-    // rounds by luck, and half a thousandth of a block is far too short to hide a cell a look really
-    // crosses. It also has to be non-zero, or a step that lands exactly on a wall would not advance.
-    const float hair = 0.0005f;
+    const float tiny = 1e-5f;
+    const float o[3] = { origin.x, origin.y, origin.z };
+    const float d[3] = { dir.x, dir.y, dir.z };
+    int cell[3];
+    for(int a = 0; a < 3; ++a)
+        cell[a] = (int)floorf(o[a] + d[a] * t);
 
-    // The far wall of the cell the look is in, per axis, and the wall beyond it.
-    float axisO[3];
-    float axisWall[3];
-    float axisPast[3];
-    bool axisLive[3];
-    bool axisHasWall[3];
-
-    float first = -1.0f;
-    int firstAxis = -1;
-    for(int axis = 0; axis < 3; ++axis)
+    float tExit = CellExitT(o, d, cell[0], cell[1], cell[2]);
+    // The float sample is still on the exit face of the cell floor() reported. Step into the cell the
+    // look is entering and sample that one, or the face cell is never tested.
+    if(tExit <= t + tiny)
     {
-        const float d = (axis == 0) ? dir.x : ((axis == 1) ? dir.y : dir.z);
-        const float o = (axis == 0) ? origin.x : ((axis == 1) ? origin.y : origin.z);
-        axisO[axis] = o;
-        axisWall[axis] = 0.0f;
-        axisPast[axis] = 0.0f;
-        axisLive[axis] = (d < -1E-06f || d > 1E-06f);
-        axisHasWall[axis] = false;
-        if(!axisLive[axis])
+        for(int a = 0; a < 3; ++a)
         {
-            continue;   // parallel to this pair of walls, so it meets neither of them
-        }
-        // The cell the look is in *at* t, because that is the cell the caller has just clipped. Taking
-        // the cell from a sample at t + hair instead reads the far wall of the next cell along whenever
-        // the look crossed a boundary inside that hair -- the caller then steps over that cell and never
-        // clips its box. That is the same corner graze this walk exists to stop, at the hair's scale
-        // rather than a stride's, and it is a 1 px plate's worth of aim to lose.
-        const float cell = floorf(o + d * t);
-        // The wall the look is heading for: the far side of that cell in the direction of travel.
-        const float wall = (d > 0.0f) ? (cell + 1.0f) : cell;
-        const float at = (wall - o) / d;
-        if(at > t)
-        {
-            axisWall[axis] = wall;
-            axisPast[axis] = (d > 0.0f) ? (wall + 1.0f) : (wall - 1.0f);
-            axisHasWall[axis] = true;
-            if(first < 0.0f || at < first)
+            float at = 1e30f;
+            if(d[a] > 1e-8f)
+                at = ((float)(cell[a] + 1) - o[a]) / d[a];
+            else if(d[a] < -1e-8f)
+                at = ((float)cell[a] - o[a]) / d[a];
+            if(at <= t + tiny)
             {
-                first = at;
-                firstAxis = axis;
+                if(d[a] > 1e-8f)
+                    cell[a] += 1;
+                else if(d[a] < -1e-8f)
+                    cell[a] -= 1;
             }
         }
-    }
-    if(first < 0.0f)
-    {
-        return t + 1.0f;   // a unit vector always meets a wall; a caller must still not spin if one does not
+        tExit = CellExitT(o, d, cell[0], cell[1], cell[2]);
+        float mid = t + (tExit - t) * 0.5f;
+        if(!(mid > t))
+            mid = t + 0.001f;
+        return mid;
     }
 
-    // Where the look leaves the cell this step is entering: past the wall it crosses. On the first axis
-    // that is the wall after it; on the others it is the wall this step already crosses, which the look
-    // meets at the same time or later.
-    float second = -1.0f;
-    for(int axis = 0; axis < 3; ++axis)
+    // Every axis that meets this wall steps. A shared wall is a corner, and the cell entered is the
+    // diagonal one; the two face neighbours have no thickness along the look.
+    int nx[3] = { cell[0], cell[1], cell[2] };
+    for(int a = 0; a < 3; ++a)
     {
-        if(!axisHasWall[axis])
+        float at = 1e30f;
+        if(d[a] > 1e-8f)
+            at = ((float)(cell[a] + 1) - o[a]) / d[a];
+        else if(d[a] < -1e-8f)
+            at = ((float)cell[a] - o[a]) / d[a];
+        if(at <= tExit + tiny)
         {
+            if(d[a] > 1e-8f)
+                nx[a] += 1;
+            else if(d[a] < -1e-8f)
+                nx[a] -= 1;
+        }
+    }
+    float tFar = CellExitT(o, d, nx[0], nx[1], nx[2]);
+    float span = tFar - tExit;
+    float half = span * 0.5f;
+    // Close to the entry. Half a block further on used to fall past the reach, so the last cell the
+    // look entered was never tested. The inset still has to clear the wall in float.
+    float near = fabsf(tExit) * 2e-5f + 1e-4f;
+    float inset = (half < near) ? half : near;
+    if(!(inset > 0.0f && inset < span))
+        inset = (half > 0.0f) ? half : 1e-4f;
+    float mid = tExit + inset;
+    if(!(mid > t))
+        mid = t + 0.001f;
+    return mid;
+}
+
+// Index is the model minus 6. The offset is the high side. That is the direction the stair faces:
+// model 6 high +Z, model 7 high -Z, model 8 high +X, model 9 high -X. The low side is the opposite.
+// A corner is decided from the high side first, then the low side. Using the low side instead turns a
+// 2x2 ring into four separate nubs.
+static const int kStairFaceX[4] = { 0, 0, 1, -1 };
+static const int kStairFaceZ[4] = { 1, -1, 0, 0 };
+static const int kStairHigh[4] = { 0xC, 0x3, 0xA, 0x5 };
+// The upside-down bit, kept in the low nibble of the cell settings. See StairIsTop.
+static const int kStairTopBit = 4;
+
+static bool StairFacingOf(CraftWorld* world, int x, int y, int z, int& facing, bool& top)
+{
+    block_t id = world->GetBlock(x, y, z);
+    int model = world->blockTypes[id].blockModel;
+    if(model < 6 || model > 9)
+        return false;
+    facing = model - 6;
+    top = world->StairIsTop(x, y, z);
+    return true;
+}
+
+bool CraftWorld::StairIsTop(int x, int y, int z)
+{
+    if(x < 0 || y < 0 || z < 0 || x >= worldLimit || y >= WORLD_HEIGHT || z >= worldLimit)
+        return false;
+    const block_t id = GetBlock(x, y, z);
+    const int model = blockTypes[id].blockModel;
+    if(model < 6 || model > 9)
+        return false;
+    return (GetBlockSettingsNoCheck(x, y, z) & kStairTopBit) != 0;
+}
+
+void CraftWorld::SetStairTop(int x, int y, int z, bool top)
+{
+    const block_t id = GetBlock(x, y, z);
+    const int model = blockTypes[id].blockModel;
+    if(model < 6 || model > 9)
+        return;
+    block_settings_t& s = GetBlockSettings(x, y, z);
+    s = (block_settings_t)((s & (block_settings_t)~kStairTopBit) | (top ? kStairTopBit : 0));
+}
+
+bool CraftWorld::StairPlacedUpsideDown(const Vector3& normal, const Vector3& hitPos)
+{
+    // Java BlockStairs.getStateForPlacement: TOP when the clicked face is DOWN, or when it is a side
+    // face and the hit is above the midline. A top face is always a normal stair.
+    if(normal.y > 0.5f)
+        return false;
+    if(normal.y < -0.5f)
+        return true;
+    return (hitPos.y - floorf(hitPos.y)) > 0.5f;
+}
+
+bool CraftWorld::StairCoversQuadrant(int x, int y, int z, int band, int quad)
+{
+    if(x < 0 || y < 0 || z < 0 || x >= worldLimit || y >= WORLD_HEIGHT || z >= worldLimit)
+        return false;
+    const block_t id = GetBlock(x, y, z);
+    if(id == 0)
+        return false;
+    const BaseBlock& bt = blockTypes[id];
+    if(bt.blockModel >= 6 && bt.blockModel <= 9)
+    {
+        // A stair fills its slab band completely and its step band only where the mask says.
+        const bool top = StairIsTop(x, y, z);
+        const bool slabBand = (band == 0) ? !top : top;
+        if(slabBand)
+            return true;
+        return (StairTopMask(x, y, z) & (1 << quad)) != 0;
+    }
+    if(bt.blockModel == 1)
+        return band == 0; // a slab sits on the cell floor only
+    if(bt.blockModel == 0 && !bt.transparent && bt.solid)
+        return true;
+    return false;
+}
+
+int CraftWorld::StairTopMask(int x, int y, int z)
+{
+    int facing = 0;
+    bool top = false;
+    if(!StairFacingOf(this, x, y, z, facing, top))
+        return 0;
+
+    int other = 0;
+    bool otherTop = false;
+    int frontX = x + kStairFaceX[facing];
+    int frontZ = z + kStairFaceZ[facing];
+    // The stair on the high side. A different axis means the two high halves meet in one quarter.
+    if(StairFacingOf(this, frontX, y, frontZ, other, otherTop) && otherTop == top && ((facing < 2) != (other < 2)))
+    {
+        int opp = other ^ 1;
+        int beside = 0;
+        bool besideTop = false;
+        bool sameRun = StairFacingOf(this, x + kStairFaceX[opp], y, z + kStairFaceZ[opp], beside, besideTop)
+                        && beside == other && besideTop == top;
+        if(!sameRun)
+            return kStairHigh[facing] & kStairHigh[other];
+    }
+
+    int back = facing ^ 1;
+    if(StairFacingOf(this, x + kStairFaceX[back], y, z + kStairFaceZ[back], other, otherTop) && otherTop == top && ((facing < 2) != (other < 2)))
+    {
+        int beside = 0;
+        bool besideTop = false;
+        bool sameRun = StairFacingOf(this, x + kStairFaceX[other], y, z + kStairFaceZ[other], beside, besideTop)
+                        && beside == other && besideTop == top;
+        if(!sameRun)
+            return kStairHigh[facing] | kStairHigh[other];
+    }
+    return kStairHigh[facing];
+}
+
+bool CraftWorld::StairContainsPoint(int x, int y, int z, float relX, float relY, float relZ)
+{
+    // In the slab band the stair is full; the step band is solid only in the masked quarters.
+    const bool upper = relY >= 0.5f;
+    const bool top = StairIsTop(x, y, z);
+    if(upper == top)
+        return true;
+    int qx = relX >= 0.5f ? 1 : 0;
+    int qz = relZ >= 0.5f ? 1 : 0;
+    return (StairTopMask(x, y, z) & (1 << (qz * 2 + qx))) != 0;
+}
+
+void CraftWorld::RebuildStairNeighborMeshes(const Vector3& pos)
+{
+    const int x = (int)floorf(pos.x);
+    const int y = (int)floorf(pos.y);
+    const int z = (int)floorf(pos.z);
+    const int self = getChunkId(Vector3((float)x, (float)y, (float)z));
+    const int dx[4] = { 1, -1, 0, 0 };
+    const int dz[4] = { 0, 0, 1, -1 };
+    for(int i = 0; i < 4; ++i)
+    {
+        const int nx = x + dx[i];
+        const int nz = z + dz[i];
+        const block_t id = GetBlock(nx, y, nz);
+        const int model = blockTypes[id].blockModel;
+        if(model < 6 || model > 9)
             continue;
-        }
-        const float d = (axis == 0) ? dir.x : ((axis == 1) ? dir.y : dir.z);
-        const float wall = (axis == firstAxis) ? axisPast[axis] : axisWall[axis];
-        const float at = (wall - axisO[axis]) / d;
-        if(at > first && (second < 0.0f || at < second))
-        {
-            second = at;
-        }
+        const int cid = getChunkId(Vector3((float)nx, (float)y, (float)nz));
+        if(cid != -1 && cid != self)
+            RebuildFullMeshChunkNow(cid);
     }
-    if(second > 0.0f && second < first + hair)
+}
+
+static Vector3 BoxHitFace(const BoundingBox& box, const Vector3& hit)
+{
+    const float eps = 0.02f;
+    if(hit.x <= box.min.x + eps)
+        return Vector3(-1.0f, 0.0f, 0.0f);
+    if(hit.x >= box.max.x - eps)
+        return Vector3(1.0f, 0.0f, 0.0f);
+    if(hit.y <= box.min.y + eps)
+        return Vector3(0.0f, -1.0f, 0.0f);
+    if(hit.y >= box.max.y - eps)
+        return Vector3(0.0f, 1.0f, 0.0f);
+    if(hit.z <= box.min.z + eps)
+        return Vector3(0.0f, 0.0f, -1.0f);
+    if(hit.z >= box.max.z - eps)
+        return Vector3(0.0f, 0.0f, 1.0f);
+    return Vector3(0.0f, 0.0f, 0.0f);
+}
+
+bool CraftWorld::SelectionRayHit(const Ray& ray, float x, float y, float z, float& dist, Vector3* faceNormal)
+{
+    dist = -1.0f;
+    int ix = (int)floorf(x);
+    int iy = (int)floorf(y);
+    int iz = (int)floorf(z);
+    block_t id = GetBlock(ix, iy, iz);
+    int model = blockTypes[id].blockModel;
+    if(model >= 6 && model <= 9)
     {
-        // A look can cross a cell in less than the hair -- it clips a corner of it, or crosses a wall
-        // and the next one at almost the same distance. The sample has to land *in* that cell, not past
-        // it, or the loop never clips its box; the middle of the cell is the one distance that is in it
-        // by construction. The cell is that thin for one look in thousands -- it is a shared edge of two
-        // blocks, seen exactly -- but "the pick is the geometry" has to hold for the one look too.
-        return (first + second) * 0.5f;
+        const float fx = (float)ix;
+        const float fy = (float)iy;
+        const float fz = (float)iz;
+        const bool top = StairIsTop(ix, iy, iz);
+        // The slab is the full half the step is not in: the lower half for an upright stair, the upper
+        // half for one that hangs.
+        const float slabLo = top ? 0.5f : 0.0f;
+        const float slabHi = top ? 1.0f : 0.5f;
+        const float stepLo = top ? 0.0f : 0.5f;
+        const float stepHi = top ? 0.5f : 1.0f;
+        BoundingBox parts[5];
+        int count = 0;
+        parts[count++] = BoundingBox(Vector3(fx, fy + slabLo, fz), Vector3(fx + 1.0f, fy + slabHi, fz + 1.0f));
+        int mask = StairTopMask(ix, iy, iz);
+        const float x0s[4] = { 0.0f, 0.5f, 0.0f, 0.5f };
+        const float x1s[4] = { 0.5f, 1.0f, 0.5f, 1.0f };
+        const float z0s[4] = { 0.0f, 0.0f, 0.5f, 0.5f };
+        const float z1s[4] = { 0.5f, 0.5f, 1.0f, 1.0f };
+        for(int q = 0; q < 4; ++q)
+        {
+            if((mask & (1 << q)) == 0)
+                continue;
+            parts[count++] = BoundingBox(
+                Vector3(fx + x0s[q], fy + stepLo, fz + z0s[q]),
+                Vector3(fx + x1s[q], fy + stepHi, fz + z1s[q]));
+        }
+        float best = -1.0f;
+        BoundingBox bestBox;
+        for(int i = 0; i < count; ++i)
+        {
+            float hit = -1.0f;
+            ray.hasIntersected(parts[i], hit);
+            if(hit >= 0.0f && (best < 0.0f || hit < best))
+            {
+                best = hit;
+                bestBox = parts[i];
+            }
+        }
+        dist = best;
+        if(best >= 0.0f && faceNormal != 0)
+        {
+            Vector3 at = ray.origin + ray.direction * best;
+            *faceNormal = BoxHitFace(bestBox, at);
+        }
+        return best >= 0.0f;
     }
-    return first + hair;
+
+    BoundingBox collider = GetBlockSelectionBox(ix, iy, iz, id);
+    float fx = floorf(x);
+    float fy = floorf(y);
+    float fz = floorf(z);
+    BoundingBox testBox(
+        fx + 0.5f + collider.min.x, fy + 0.5f + collider.min.y, fz + 0.5f + collider.min.z,
+        fx + 0.5f + collider.max.x, fy + 0.5f + collider.max.y, fz + 0.5f + collider.max.z);
+    ray.hasIntersected(testBox, dist);
+    if(dist >= 0.0f && faceNormal != 0)
+    {
+        // The placement ray used to read the face off (hit - cell centre). That is right for a full cube
+        // only: a torch, a button or a wire is a small box well off centre, and a hit near its edge then
+        // named the wrong face. The face of the box that was actually hit is exact.
+        Vector3 at = ray.origin + ray.direction * dist;
+        *faceNormal = BoxHitFace(testBox, at);
+    }
+    return dist != -1.0f;
 }
 
 void CraftWorld::ButtonSupportPos(int x, int y, int z, int& sx, int& sy, int& sz)
@@ -6663,11 +8916,9 @@ void CraftWorld::SetRedstoneLampLit(int x, int y, int z, bool lit)
     }
     QueueLightAreaIn(Vector3((float)x,(float)y,(float)z));
 
-    // The lamp's own cell changed, and everything it neighbours can now disagree with what it read a
-    // moment ago (a lamp is conductive, so a powered one feeds the wire the same way any powered block
-    // does -- through `GetBlockRedstonePower`, which reads this cell).
-    UpdateRedstonePower(x,y,z);
-
+    // Both lamp states conduct identically. Only lighting and geometry
+    // change here. Re-entering the network walk for each lamp can exhaust
+    // the PSP stack on a long row.
     int cid = getChunkId(Vector3((float)x,(float)y,(float)z));
     if(cid != -1)
     {
@@ -6839,7 +9090,14 @@ int CraftWorld::RepeaterInputPowered(int x, int y, int z)
         // about the cell behind (`bx,bz`) answers "is something driving the upstream repeater", and in a
         // plain A -> B chain the answer to that is no -- the cell behind A holds dust, not a repeater --
         // so B never fired and a chain stalled on its second stage.
-        return RepeaterOutputAt(x,y,z);
+        // Only this rear cell can supply the input. An output facing the
+        // repeater from the front must not complete a misaligned chain.
+        return RepeaterFacingFromState(GetRepeaterState(bx,y,bz)) == f ? 15 : 0;
+    }
+    if(IsRedstoneTorchBlock(b))
+    {
+        return IsRedstoneTorchLit(b) &&
+               RedstoneTorchPowersTowards(TorchFaceFromBlock(b), bx-x, 0, bz-z) ? 15 : 0;
     }
     if(b == Redstoneoff::getID())
     {
@@ -6956,22 +9214,11 @@ void CraftWorld::EvaluateRepeater(int x, int y, int z)
     }
 }
 
-// Flip one repeater's output and propagate the change. Split out so the timer loop stays readable.
-void CraftWorld::SetRepeaterPowered(int x, int y, int z, bool powered)
+// Called after all repeater outputs for this tick have been committed.
+void CraftWorld::NotifyRepeaterOutput(int x, int y, int z, bool powered)
 {
-    block_t now = GetBlock(x,y,z);
-    if(IsRepeaterBlock(now) == false)
-    {
+    if(GetBlock(x,y,z) != (powered ? RepeaterOn::getID() : RepeaterOff::getID()))
         return;
-    }
-    block_t want = powered ? RepeaterOn::getID() : RepeaterOff::getID();
-    if(now == want)
-    {
-        return;
-    }
-    MC_PERF_INC(kRepeaterFlips);
-    GetBlock(x,y,z) = want;
-
     // The output edge moves: refresh the wire around it, then light any TNT sitting in front of it,
     // which is how a repeater fires a cannon stage.
     UpdateRedstonePower(x,y,z);
@@ -7024,50 +9271,81 @@ void CraftWorld::UpdateRepeaters(float dt)
     {
         return;
     }
-    // The pass is bounded by the list as it stood when the pass began, so an entry added *by* the pass
-    // waits for the next one. A timer that changes the world can arm more work -- extending a piston
-    // rewrites the redstone around it and any of that can arm another piston -- and without the bound
-    // that new entry is measured against the same dt that made the first one due. On a frame long
-    // enough to reach the smallest delay (the piston's 0.05 s -- anything under 20 fps) every newly
-    // appended entry is due on arrival, so the loop never reaches its end. That is not a slow frame but
-    // a frame that never finishes: a hung game with the audio buffer still draining.
-    const unsigned int pending = mRepeaterTimers.size();
-    for(unsigned int i = 0; i < pending && i < mRepeaterTimers.size(); )
+    // Collect, commit, then notify.
+    // 1) Advance all currently armed timers and extract the ones that are due.
+    //    Removing them before firing ensures any new timer armed by a firing
+    //    component (repeater, torch, piston) starts with its full delay on the
+    //    *next* frame instead of having this frame's dt subtracted immediately.
+    std::vector<RepeaterTimer> due;
+    for(unsigned int i = 0; i < mRepeaterTimers.size(); )
     {
         mRepeaterTimers[i].timeLeft -= dt;
         if(mRepeaterTimers[i].timeLeft <= 0.0f)
         {
-            int rx = mRepeaterTimers[i].x;
-            int ry = mRepeaterTimers[i].y;
-            int rz = mRepeaterTimers[i].z;
-            int kind = mRepeaterTimers[i].kind;
+            due.push_back(mRepeaterTimers[i]);
             mRepeaterTimers.erase(mRepeaterTimers.begin() + i);
-            if(kind == 1)
-            {
-                // A redstone torch re-check carries no payload: it just asks the world "have you changed?"
-                EvaluateRedstoneTorch(rx, ry, rz);
-                continue;
-            }
-            if(kind == 2)
-            {
-                // A piston carries no payload either, and for the same reason: it re-reads the power at
-                // its own cell and extends or retracts to match. This is the only place a piston moves,
-                // so the world is settled by the time it does -- see SchedulePiston.
-                EvaluatePiston(rx, ry, rz);
-                continue;
-            }
-            // Re-read the input now, rather than trusting the value that armed the tick: a signal that
-            // came and went inside the delay leaves the output where it was. A lock that appeared during
-            // the delay also cancels the tick.
-            if(IsRepeaterBlock(GetBlock(rx,ry,rz)) && RepeaterIsLocked(rx,ry,rz) == false)
-            {
-                SetRepeaterPowered(rx, ry, rz, RepeaterInputPowered(rx,ry,rz) > 0);
-            }
         }
         else
         {
             i++;
         }
+    }
+
+    // 1.5) Snapshot pre-tick state for all due repeaters BEFORE any of them mutate
+    //      the world. Without this, in a repeater clock where A (turn OFF) and B (turn ON)
+    //      expire on the same frame, B turning ON first makes A see B==ON and stay ON,
+    //      locking the entire clock solid.
+    std::vector<unsigned char> dueRepAction(due.size(), 0); // 0=skip, 1=off, 2=on
+    for(unsigned int i = 0; i < due.size(); i++)
+    {
+        if(due[i].kind != 0)
+            continue;
+        const int rx = due[i].x, ry = due[i].y, rz = due[i].z;
+        block_t b = GetBlock(rx, ry, rz);
+        if(!IsRepeaterBlock(b) || RepeaterIsLocked(rx, ry, rz))
+            continue;
+        // A scheduled rising edge survives a short pulse. Notification
+        // rechecks its input and arms a falling edge if the pulse ended.
+        if(b == RepeaterOff::getID())
+            dueRepAction[i] = 2;
+        else if(!RepeaterInputPowered(rx, ry, rz))
+            dueRepAction[i] = 1;
+    }
+
+    // Apply simultaneous edges before notifying any neighbours. Otherwise
+    // the first notification can schedule a phantom pulse in a repeater
+    // that is also changing on this tick.
+    for(unsigned int i = 0; i < due.size(); ++i)
+    {
+        if(!dueRepAction[i])
+            continue;
+        GetBlock(due[i].x, due[i].y, due[i].z) =
+            dueRepAction[i] == 1 ? RepeaterOff::getID() : RepeaterOn::getID();
+        MC_PERF_INC(kRepeaterFlips);
+    }
+
+    for(unsigned int i = 0; i < due.size(); i++)
+    {
+        const int rx = due[i].x;
+        const int ry = due[i].y;
+        const int rz = due[i].z;
+        const int kind = due[i].kind;
+        if(kind == 1)
+        {
+            // A redstone torch re-check carries no payload: it just asks the world "have you changed?"
+            EvaluateRedstoneTorch(rx, ry, rz);
+            continue;
+        }
+        if(kind == 2)
+        {
+            // A piston carries no payload either, and for the same reason: it re-reads the power at
+            // its own cell and extends or retracts to match. This is the only place a piston moves,
+            // so the world is settled by the time it does -- see SchedulePiston.
+            EvaluatePiston(rx, ry, rz);
+            continue;
+        }
+        if(dueRepAction[i])
+            NotifyRepeaterOutput(rx, ry, rz, dueRepAction[i] != 1);
     }
 }
 
@@ -7547,38 +9825,38 @@ void CraftWorld::UpdateRedstonePower(int x, int y, int z)
         cy.push_back(seedY[s]);
         cz.push_back(seedZ[s]);
 
-        for(unsigned int i = 0; i < cx.size() && i < 512; i++)
+        // Discover the same steps the dust power query can traverse. A
+        // downstream wire must be notified on both rising and falling edges.
+        auto visit = [&](int nx, int ny, int nz, bool step)
+        {
+            if(nx < 0 || ny < 0 || nz < 0 || nx >= worldLimit || ny >= WORLD_HEIGHT || nz >= worldLimit)
+                return;
+            block_t b = GetBlock(nx,ny,nz);
+            if(b != dustId && (step || b != sourceId))
+                return;
+            for(unsigned int j = 0; j < cx.size(); ++j)
+                if(cx[j] == nx && cy[j] == ny && cz[j] == nz)
+                    return;
+            cx.push_back(nx);
+            cy.push_back(ny);
+            cz.push_back(nz);
+        };
+        for(unsigned int i = 0; i < cx.size() && i < 512; ++i)
         {
             MC_PERF_INC(kRsWalkCells);
-            for(int dir = 0; dir < 6; dir++)
+            const int wx = cx[i], wy = cy[i], wz = cz[i];
+            const bool wire = GetBlock(wx,wy,wz) == dustId;
+            const bool up = wire && wy + 1 < WORLD_HEIGHT && !RedstoneClimbCut(this,wx,wy+1,wz);
+            for(int dir = 0; dir < 6; ++dir)
             {
-                int nx = cx[i] + dx[dir];
-                int ny = cy[i] + dy[dir];
-                int nz = cz[i] + dz[dir];
-                if(nx < 0 || ny < 0 || nz < 0 || nx >= worldLimit || ny >= WORLD_HEIGHT || nz >= worldLimit)
-                {
+                const int nx = wx + dx[dir], nz = wz + dz[dir];
+                if(nx < 0 || nz < 0 || nx >= worldLimit || nz >= worldLimit)
                     continue;
-                }
-                block_t b = GetBlock(nx,ny,nz);
-                if(b != dustId && b != sourceId)
-                {
-                    continue;
-                }
-                bool seen = false;
-                for(unsigned int j = 0; j < cx.size(); j++)
-                {
-                    if(cx[j] == nx && cy[j] == ny && cz[j] == nz)
-                    {
-                        seen = true;
-                        break;
-                    }
-                }
-                if(!seen)
-                {
-                    cx.push_back(nx);
-                    cy.push_back(ny);
-                    cz.push_back(nz);
-                }
+                visit(nx, wy + dy[dir], nz, false);
+                if(!wire || dy[dir]) continue;
+                if(up) visit(nx, wy+1, nz, true);
+                if(wy > 0 && !RedstoneClimbCut(this,nx,wy,nz))
+                    visit(nx, wy-1, nz, true);
             }
         }
 
@@ -7768,7 +10046,7 @@ void CraftWorld::UpdateRedstonePower(int x, int y, int z)
             }
         }
 
-        // Any repeater hanging off this wire network has just had its input change, so re-decide it.
+        // Notify mechanisms along the entire wire, including when its power falls to zero.
         // The dust BFS cannot reach a repeater by itself -- a repeater is a one-way component, not wire,
         // so the walk stops at it -- which means a repeater further along a long line would otherwise
         // never be re-checked when the signal at the far end moves, and a chain would stall after the
@@ -7784,9 +10062,30 @@ void CraftWorld::UpdateRedstonePower(int x, int y, int z)
                 {
                     continue;
                 }
-                if(IsRepeaterBlock(GetBlock(nx,ny,nz)))
-                {
+                const block_t neighbor = GetBlock(nx,ny,nz);
+                if(IsRepeaterBlock(neighbor))
                     EvaluateRepeater(nx,ny,nz);
+                else if(IsRedstoneLampBlock(neighbor))
+                    EvaluateRedstoneLamp(nx,ny,nz);
+                else if(IsPistonBaseBlock(neighbor))
+                    SchedulePiston(nx,ny,nz);
+            }
+        }
+        // Also re-evaluate repeaters in the 5x5x5 window around the event *after* the dust BFS
+        // has settled (the pre-BFS pass saw stale dust power for repeaters fed through a solid block).
+        for(int sz = -2; sz <= 2; sz++)
+        {
+            for(int sy = -2; sy <= 2; sy++)
+            {
+                for(int sx = -2; sx <= 2; sx++)
+                {
+                    int nx = x + sx;
+                    int ny = y + sy;
+                    int nz = z + sz;
+                    if(nx < 0 || ny < 0 || nz < 0 || nx >= worldLimit || ny >= WORLD_HEIGHT || nz >= worldLimit)
+                        continue;
+                    if(IsRepeaterBlock(_GetBlock(nx, ny, nz)))
+                        EvaluateRepeater(nx, ny, nz);
                 }
             }
         }
@@ -7933,6 +10232,102 @@ void CraftWorld::DestroyTNTentity(int id)
     }
 }
 
+void CraftWorld::NoteFallingBlockRemesh(int x, int y, int z)
+{
+    const int id = getChunkId(Vector3((float)x, (float)y, (float)z));
+    if(!MeshIdValid(id))
+        return;
+    mChunks[id]->needUpdate = true;
+    if(id < (int)mTransparentChunks.size() && mTransparentChunks[id])
+        mTransparentChunks[id]->needUpdate = true;
+    for(unsigned int i = 0; i < fallingRemeshPending.size(); i++)
+    {
+        if(fallingRemeshPending[i] == id)
+            return;
+    }
+    fallingRemeshPending.push_back(id);
+}
+
+void CraftWorld::FlushFallingBlockRemeshes()
+{
+    if(fallingRemeshPending.empty())
+        return;
+    // A few sections now so spawn clears the start cell and land shows the block this frame.
+    // Anything beyond that stays queued -- a wide collapse must not freeze the PSP.
+    static const int kFallRemeshNowMax = 3;
+    const int n = (int)fallingRemeshPending.size();
+    for(int i = 0; i < n; i++)
+    {
+        const int id = fallingRemeshPending[i];
+        if(!MeshIdValid(id))
+            continue;
+        if(i < kFallRemeshNowMax)
+            RebuildFullMeshChunkNow(id);
+        else
+            AddChunkToUpdate(id);
+    }
+    fallingRemeshPending.clear();
+}
+
+bool CraftWorld::SpawnFallingBlock(int x, int y, int z, int drawId, int landId)
+{
+    if(mFallingBlocks.size() >= 12)
+        return false;
+    GetBlock(x, y, z) = 0;
+    // Deferred remesh left the gravel in the mesh while the entity fell, and a stale in-flight job
+    // could even republish it at the start cell ("jump back"). Coalesce an immediate remesh instead.
+    NoteFallingBlockRemesh(x, y, z);
+    mFallingBlocks.push_back(new FallingBlock(this, Vector3((float)x + 0.5f, (float)y + 0.5f, (float)z + 0.5f), drawId, landId));
+    return true;
+}
+
+void CraftWorld::TryStartFall(int x, int y, int z, int drawId, int landId)
+{
+    if(y <= 0)
+        return;
+    block_t below = GetBlockNoCheck(x, y - 1, z);
+    if(below != 0 && !FluidWashesAway(below))
+        return;
+    if(SpawnFallingBlock(x, y, z, drawId, landId))
+        return;
+    GetBlock(x, y, z) = 0;
+    GetBlock(x, y - 1, z) = (block_t)landId;
+    NoteFallingBlockRemesh(x, y, z);
+    NoteFallingBlockRemesh(x, y - 1, z);
+}
+
+void CraftWorld::UpdateFallingBlocks(float dt)
+{
+    for(int i = (int)mFallingBlocks.size() - 1; i >= 0; i--)
+    {
+        FallingBlock* b = mFallingBlocks[i];
+        if(b == NULL)
+        {
+            mFallingBlocks.erase(mFallingBlocks.begin() + i);
+            continue;
+        }
+        b->Update(dt);
+        if(b->toDestroy)
+        {
+            delete b;
+            mFallingBlocks.erase(mFallingBlocks.begin() + i);
+        }
+    }
+    FlushFallingBlockRemeshes();
+}
+
+void CraftWorld::RenderFallingBlocks()
+{
+    if(mFallingBlocks.empty())
+        return;
+    TextureManager::Instance()->SetTextureModeulate(TextureHelper::Instance()->GetTexture(TextureHelper::Terrain1));
+    for(unsigned int i = 0; i < mFallingBlocks.size(); i++)
+    {
+        if(mFallingBlocks[i] && mFallingBlocks[i]->toDestroy == false)
+            mFallingBlocks[i]->Render();
+    }
+}
+
 void CraftWorld::CollisionWithOtherZombies(Zombie *Zombie1)
 {
 
@@ -7954,7 +10349,7 @@ block_t CraftWorld::_GetBlock (const int x, const int y, const int z) // id бл
     if(!col)
         return 0;
     int cs = col->chunkSize;
-    return col->blocks[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    return col->GetBlock(x - col->cx * cs, y, z - col->cz * cs);
 }
 
 block_t CraftWorld::_GetBlockNoCheck(const int x, const int y, const int z) // id блока в данной координате
@@ -7971,9 +10366,8 @@ block_t CraftWorld::_GetBlockNoCheck(const int x, const int y, const int z) // i
     if(!col || y < 0 || y >= col->height)
         return 0;
     int cs = col->chunkSize;
-    return col->blocks[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    return col->GetBlock(x - col->cx * cs, y, z - col->cz * cs);
 }
-
 
 block_t& CraftWorld::GetBlock (const int x, const int y, const int z) // id блока в данной координате
 {
@@ -8003,7 +10397,7 @@ block_t& CraftWorld::GetBlock (const int x, const int y, const int z) // id бл
     if(!col)
         return writeSink;
     int cs = col->chunkSize;
-    return col->blocks[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    return col->BlockRef(x - col->cx * cs, y, z - col->cz * cs);
 }
 
 block_t& CraftWorld::GetBlockNoCheck(const int x, const int y, const int z) // id блока в данной координате
@@ -8012,7 +10406,7 @@ block_t& CraftWorld::GetBlockNoCheck(const int x, const int y, const int z) // i
     if(!col || y < 0 || y >= col->height)
         return dummyBlock;
     int cs = col->chunkSize;
-    return col->blocks[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    return col->BlockRef(x - col->cx * cs, y, z - col->cz * cs);
 }
 
 void CraftWorld::AddBlockType(block_t id, const BaseBlock& block)
@@ -8046,7 +10440,7 @@ block_settings_t& CraftWorld::GetBlockSettings(const int x, const int y, const i
     if(!col)
         return dummySettings;
     int cs = col->chunkSize;
-    return col->settings[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    return col->SettingsRef(x - col->cx * cs, y, z - col->cz * cs);
 }
 
 block_settings_t& CraftWorld::GetBlockSettingsNoCheck(const int x, const int y, const int z)
@@ -8055,41 +10449,29 @@ block_settings_t& CraftWorld::GetBlockSettingsNoCheck(const int x, const int y, 
     if(!col || y < 0 || y >= col->height)
         return dummySettings;
     int cs = col->chunkSize;
-    return col->settings[col->Index(x - col->cx * cs, y, z - col->cz * cs)];
+    return col->SettingsRef(x - col->cx * cs, y, z - col->cz * cs);
 }
 
 int CraftWorld::GetShadowLevel(const int x, const int y, const int z)
 {
-    int value = 0;
     if (x >= 0 && x < worldLimit && z >= 0 && z < worldLimit && y >= 0 && y < WORLD_HEIGHT)
     {
-        block_t s = GetBlockSettingsNoCheck(x,y,z);
-        if((s & OpFirstShadowBit) != 0)
-            value += 8;
-        if((s & OpSecondShadowBit) != 0)
-            value += 4;
-        if((s & OpThirdShadowBit) != 0)
-            value += 2;
-        if((s & OpFourthShadowBit) != 0)
-            value += 1;
-        return value;
+        ChunkColumn* col = ColumnForBlock(x, z);
+        if(!col || y >= col->height)
+            return 0;
+        int cs = col->chunkSize;
+        return (col->GetSettings(x - col->cx * cs, y, z - col->cz * cs) >> 4) & 15;
     }
     return 0;
 }
 
 int CraftWorld::GetShadowLevelNoCheck(const int x, const int y, const int z)
 {
-    block_t s = GetBlockSettingsNoCheck(x,y,z);
-    int value = 0;
-    if((s & OpFirstShadowBit) != 0)
-        value += 8;
-    if((s & OpSecondShadowBit) != 0)
-        value += 4;
-    if((s & OpThirdShadowBit) != 0)
-        value += 2;
-    if((s & OpFourthShadowBit) != 0)
-        value += 1;
-    return value;
+    ChunkColumn* col = ColumnForBlock(x, z);
+    if(!col || y < 0 || y >= col->height)
+        return 0;
+    int cs = col->chunkSize;
+    return (col->GetSettings(x - col->cx * cs, y, z - col->cz * cs) >> 4) & 15;
 }
 
 void CraftWorld::SetShadowLevel (const int x, const int y, const int z, int level)
@@ -8290,15 +10672,24 @@ void CraftWorld::SetLightLevel(const int x, const int y, const int z, unsigned i
         if(!col || y >= col->height)
             return;
         int cs = col->chunkSize;
-        int index = col->Index(x - col->cx * cs, y, z - col->cz * cs);
-        if (IsStateCellBlock(col->blocks[index]))
+        const int lx = x - col->cx * cs;
+        const int lz = z - col->cz * cs;
+        const int sy = y >> 4;
+        if((unsigned)sy >= (unsigned)col->sectionCount)
+            return;
+        ChunkSection* sec = col->sections[sy];
+        if(!sec)
+        {
+            if((level & 15u) == 0u)
+                return;
+            sec = col->EnsureSection(sy);
+            if(!sec)
+                return;
+        }
+        const int index = ChunkColumn::SectionIndex(lx, y & 15, lz);
+        if (IsStateCellBlock(sec->blocks[index]))
             return; // this nibble holds the block's state, not light
-        block_settings_t& blockSettings = col->settings[index];
-        int current = blockSettings & 15;
-        //clear this value
-        blockSettings ^= current & 15;
-        //set new value
-        blockSettings ^= level & 15;
+        sec->settings[index] = (block_settings_t)((sec->settings[index] & 0xF0u) | (level & 15u));
     }
 }
 
@@ -8314,15 +10705,24 @@ bool CraftWorld::SetLightLevelNoCheck(const int x, const int y, const int z, uns
     if(!col || y < 0 || y >= col->height)
         return false;
     int cs = col->chunkSize;
-    int index = col->Index(x - col->cx * cs, y, z - col->cz * cs);
-    if (IsStateCellBlock(col->blocks[index]))
+    const int lx = x - col->cx * cs;
+    const int lz = z - col->cz * cs;
+    const int sy = y >> 4;
+    if((unsigned)sy >= (unsigned)col->sectionCount)
+        return false;
+    ChunkSection* sec = col->sections[sy];
+    if(!sec)
+    {
+        if((level & 15u) == 0u)
+            return true;
+        sec = col->EnsureSection(sy);
+        if(!sec)
+            return false;
+    }
+    const int index = ChunkColumn::SectionIndex(lx, y & 15, lz);
+    if (IsStateCellBlock(sec->blocks[index]))
         return false; // this nibble holds the block's state, not light
-    block_settings_t& blockSettings = col->settings[index];
-    int current = blockSettings & 15;
-    //clear this value
-    blockSettings ^= current & 15;
-    //set new value
-    blockSettings ^= level & 15;
+    sec->settings[index] = (block_settings_t)((sec->settings[index] & 0xF0u) | (level & 15u));
     return true;
 }
 
@@ -8333,14 +10733,20 @@ int CraftWorld::GetLightLevel(const int x, const int y, const int z)
         ChunkColumn* col = ColumnForBlock(x, z);
         if(!col || y >= col->height)
             return 0;
+        const int sy = y >> 4;
+        if((unsigned)sy >= (unsigned)col->sectionCount)
+            return 0;
+        const ChunkSection* sec = col->sections[sy];
+        if(!sec)
+            return 0;
         int cs = col->chunkSize;
-        int index = col->Index(x - col->cx * cs, y, z - col->cz * cs);
+        const int index = ChunkColumn::SectionIndex(x - col->cx * cs, y & 15, z - col->cz * cs);
         // Reading a button's state as light made a pressed button (state 8-13) look like a light
         // source of that level to every neighbour that samples it. Repeaters store facing/delay in the
         // same nibble and must be skipped for the same reason.
-        if (IsStateCellBlock(col->blocks[index]))
+        if (IsStateCellBlock(sec->blocks[index]))
             return 0;
-        return col->settings[index] & 15;
+        return sec->settings[index] & 15;
     }
     return 0;
 }
@@ -8350,11 +10756,17 @@ int CraftWorld::GetLightLevelNoCheck(const int x, const int y, const int z)
     ChunkColumn* col = ColumnForBlock(x, z);
     if(!col || y < 0 || y >= col->height)
         return 0;
+    const int sy = y >> 4;
+    if((unsigned)sy >= (unsigned)col->sectionCount)
+        return 0;
+    const ChunkSection* sec = col->sections[sy];
+    if(!sec)
+        return 0;
     int cs = col->chunkSize;
-    int index = col->Index(x - col->cx * cs, y, z - col->cz * cs);
-    if (IsStateCellBlock(col->blocks[index]))
+    const int index = ChunkColumn::SectionIndex(x - col->cx * cs, y & 15, z - col->cz * cs);
+    if (IsStateCellBlock(sec->blocks[index]))
         return 0; // the nibble holds the block's state, not light
-    return col->settings[index] & 15;
+    return sec->settings[index] & 15;
 }
 
 bool CraftWorld::CheckForTorchSupport(const int x, const int y, const int z,int blockID)
@@ -8527,7 +10939,6 @@ bool CraftWorld::DestroyAroundItemFrames(const int x, const int y, const int z)
 
 
 static int sLightTravelCalls = 0;
-static int sSkipQueuedRebuilds = 0;
 
 void CraftWorld::SetLigtSourcePosition(const int x, const int y, const int z,int blockID) // Установить источник света
 {
@@ -8543,35 +10954,95 @@ void CraftWorld::SetLigtSourcePosition(const int x, const int y, const int z,int
 void CraftWorld::RemoveLigtSourceAtPosition(const int x, const int y, const int z,int blockID) // Выпилить источник света
 {
     MC_PERF_INC(kLightRemoves);
-    int cells = 0;
-    for(int zz = z-9; zz <= z+9; zz++)
-    {
-        int area_size = 9-abs(zz-z);
-        for(int xx = x-area_size; xx <= x+area_size; xx++)
-        {
-            for(int yy = y-area_size; yy <= y+area_size; yy++)
-            {
-                cells++;
-                if (xx >= 0 && yy >= 0 && zz >= 0 && xx < worldLimit && yy < WORLD_HEIGHT && zz < worldLimit)
-                {
-                    // Two cheap outs that together skip most of this box, which a torch flip walks in full.
-                    // shouldBe <= 0 means the cell is outside the reach of an 11 level source, and
-                    // current == 0 means there is nothing to pull back. The original write in both cases was
-                    // SetLightLevel(..., 0) onto a cell that is already 0, so skipping it changes nothing.
-                    int shouldBe = 11-(TaxicabDistance2d(xx,zz,x,z)+abs(yy-y));
-                    if(shouldBe <= 0)
-                        continue;
+    if(x < 0 || y < 0 || z < 0 || x >= worldLimit || y >= WORLD_HEIGHT || z >= worldLimit)
+        return;
 
-                    int current = GetLightLevel(xx,yy,zz);
-                    if(current > 0 && current <= shouldBe)
-                    {
-                        SetLightLevel(xx,yy,zz,0);
-                    }
+    const int startLvl = GetLightLevel(x, y, z);
+    if(startLvl <= 0)
+        return;
+
+    // True incremental BFS light removal (Java-style):
+    // 1) Zero only the connected cells whose light was strictly decreasing from (x, y, z).
+    // 2) Collect any adjacent brighter/equal cells (lit by another surviving source) as
+    //    re-flood seeds so neighboring torches/glowstone/lava seamlessly fill back in.
+    struct RemNode { short x, y, z; unsigned char level; };
+    static const int kRemMax = 2048;
+    static const int kRefloodMax = 512;
+    static RemNode sRemQ[kRemMax];
+    static RemNode sReflood[kRefloodMax];
+
+    int head = 0, tail = 0, count = 0;
+    int refloodCount = 0;
+    int cells = 0;
+
+    SetLightLevel(x, y, z, 0);
+    sRemQ[tail].x = (short)x;
+    sRemQ[tail].y = (short)y;
+    sRemQ[tail].z = (short)z;
+    sRemQ[tail].level = (unsigned char)startLvl;
+    tail = 1;
+    count = 1;
+
+    static const int kDx[6] = { 1, -1, 0, 0, 0, 0 };
+    static const int kDy[6] = { 0, 0, 1, -1, 0, 0 };
+    static const int kDz[6] = { 0, 0, 0, 0, 1, -1 };
+
+    while(count > 0)
+    {
+        const RemNode cur = sRemQ[head];
+        head++;
+        if(head >= kRemMax) head = 0;
+        count--;
+        cells++;
+
+        for(int d = 0; d < 6; d++)
+        {
+            const int nx = cur.x + kDx[d];
+            const int ny = cur.y + kDy[d];
+            const int nz = cur.z + kDz[d];
+            if(nx < 0 || ny < 0 || nz < 0 || nx >= worldLimit || ny >= WORLD_HEIGHT || nz >= worldLimit)
+                continue;
+            const int nl = GetLightLevelNoCheck(nx, ny, nz);
+            if(nl <= 0)
+                continue;
+            if(nl < (int)cur.level)
+            {
+                SetLightLevelNoCheck(nx, ny, nz, 0);
+                if(nl > 2 && count < kRemMax)
+                {
+                    sRemQ[tail].x = (short)nx;
+                    sRemQ[tail].y = (short)ny;
+                    sRemQ[tail].z = (short)nz;
+                    sRemQ[tail].level = (unsigned char)nl;
+                    tail++;
+                    if(tail >= kRemMax) tail = 0;
+                    count++;
                 }
+            }
+            else if(refloodCount < kRefloodMax)
+            {
+                sReflood[refloodCount].x = (short)nx;
+                sReflood[refloodCount].y = (short)ny;
+                sReflood[refloodCount].z = (short)nz;
+                sReflood[refloodCount].level = (unsigned char)nl;
+                refloodCount++;
             }
         }
     }
     MC_PERF_ADD(kLightRemoveCells, cells);
+
+    // Re-flood from surviving border cells so neighboring light sources refill smoothly.
+    for(int i = 0; i < refloodCount; i++)
+    {
+        const int rx = sReflood[i].x, ry = sReflood[i].y, rz = sReflood[i].z;
+        const int rl = (int)sReflood[i].level;
+        if(rl >= 3 && GetLightLevelNoCheck(rx, ry, rz) >= rl)
+        {
+            // Temporarily drop cell by 1 so LightFlood expands its neighbors at rl-1.
+            SetLightLevelNoCheck(rx, ry, rz, 0);
+            LightFlood(rx, ry, rz, rl);
+        }
+    }
 }
 
 // Light propagation, in light order.
@@ -8636,8 +11107,8 @@ static void LightFloodPush(short x, short y, short z, int level)
     if(sLightFrontierCount >= kLightFrontierSize)
     {
         sLightFrontierOverflow++;
-        return;
-    }
+                    return;
+                }
     LightFrontierNode& n = sLightFrontier[sLightFrontierTail];
     n.x = x;
     n.y = y;
@@ -8710,9 +11181,9 @@ void CraftWorld::LightFlood(int x,int y,int z,int lightLevel)
         if(level <= 2)
             continue;   // children would be level 1, which the old guard never wrote either
 
-        //go futher
+            //go futher
         if(BlockAllowLight(nx+1,ny,nz) == true)
-        {
+            {
             LightFloodPush(nx+1,ny,nz,level-1);
         }
         if(BlockAllowLight(nx-1,ny,nz) == true)
@@ -9728,90 +12199,204 @@ void CraftWorld::GetSpecialBlockVerts(int i,BaseBlock* blockType) // Строи�
     mTriangleBottomTop.clear();
 }
 
+// One repeat of clouds.png covers this many blocks. The old flat sheet used the same scales
+// (U = x/1920, V = z/480).
+// The deck sits at vanilla's cloud height, 65 above sea level (sea level here is about 63, and
+// Java puts its clouds at 128). It was at 140 before, which read as far too high for the size of
+// the slab. Four blocks thick: vanilla's clouds are a thin slab, and the eight used first read as
+// towers when you were looking up the walls of one.
+static const float kCloudPeriodX = 1920.0f;
+static const float kCloudPeriodZ = 480.0f;
+static const float kCloudThickness = 4.0f;
+static const float kCloudBaseY = 128.0f;
+static const float kCloudReach = 200.0f;
+
+static void CloudCorner(TexturesPSPVertex& dst, float u, float v, float x, float y, float z)
+{
+    dst.u = u;
+    dst.v = v;
+    dst.x = x;
+    dst.y = y;
+    dst.z = z;
+}
+
+static void CloudQuad(std::vector<TexturesPSPVertex>& dst,
+    float u0, float v0, float x0, float y0, float z0,
+    float u1, float v1, float x1, float y1, float z1,
+    float u2, float v2, float x2, float y2, float z2,
+    float u3, float v3, float x3, float y3, float z3)
+{
+    TexturesPSPVertex tri[6];
+    CloudCorner(tri[0], u0, v0, x0, y0, z0);
+    CloudCorner(tri[1], u1, v1, x1, y1, z1);
+    CloudCorner(tri[2], u2, v2, x2, y2, z2);
+    CloudCorner(tri[3], u2, v2, x2, y2, z2);
+    CloudCorner(tri[4], u3, v3, x3, y3, z3);
+    CloudCorner(tri[5], u0, v0, x0, y0, z0);
+    dst.insert(dst.end(), tri, tri + 6);
+}
+
+static int CloudFloorDiv(float x, float period)
+{
+    float q = x / period;
+    int i = (int)q;
+    if((float)i > q)
+        i -= 1;
+    return i;
+}
+
 void CraftWorld::GetCloudsVerts(BaseBlock *blockType)
 {
-    std::vector<Vector3*> mPosition;
-    std::vector<Vector2*> mtextures;
-    std::vector<Vector3*> mTriangle;
+    (void)blockType;
 
-    int iVertex = 0;
-    int points = 0;
+    // One texel of the pack's cloud picture is one column, so the walls land exactly on the
+    // painted edge. A coarser grid was tried and it dilated every cloud by a whole cell and
+    // merged neighbours, which is why the slab read as a shape the texture never had.
+    // Each column is a bottom, a top and a wall wherever the picture runs out. The top is not
+    // optional: the deck sits at y=128 and flight (and the older 140 height) puts the camera above
+    // it, where a crate with no lid is just a hole in the sky. Every wall is gated on the wrapped
+    // neighbour, so a body that continues across a repeat seam gets no wall there and adjacent
+    // tiles can never put two quads in the same plane.
+    // Bottom, top and wall segments are merged along a run, which is what keeps the mesh small.
+    TextureManager* tm = TextureManager::Instance();
+    const int tex = TextureHelper::Instance()->GetTexture(TextureHelper::clouds1);
+    Aurora::Graphics::Image* img = NULL;
+    if(tex >= 0 && tex < (int)tm->Images.size())
+        img = tm->Images[tex];
 
-    float x = 0;
-    float y = 0;
-    float z = 0;
-
-    iVertex = 0;
-    points = 0;
-
-    for(float l = 1; l <= 10; l += 1)
+    std::vector<TexturesPSPVertex> verts;
+    int cells = 0;
+    if(img != NULL && img->ImageData != NULL && img->ColorMode == GU_PSM_8888 && img->Width > 0 && img->Height > 0)
     {
-        for(float j = 1; j <= 10; j += 1)//0-|-
+        const int gw = img->Width;
+        const int gh = img->Height;
+        const float cellX = kCloudPeriodX / (float)gw;
+        const float cellZ = kCloudPeriodZ / (float)gh;
+        std::vector<unsigned char> solid((size_t)gw * (size_t)gh, 0);
+        for(int iz = 0; iz < gh; ++iz)
         {
-            mPosition.push_back(new Vector3(x+((l-1)*48),   y, z+((j-1)*48)));
-            mtextures.push_back(new Vector2(0+(l-1)/40, 0+(j-1)/10));
-            mPosition.push_back(new Vector3(x+(l*48), y, z+((j-1)*48)));
-            mtextures.push_back(new Vector2(l/40, 0+(j-1)/10));
-            mPosition.push_back(new Vector3(x+(l*48), y, z+(j*48)));
-            mtextures.push_back(new Vector2(l/40, j/10));
-            mPosition.push_back(new Vector3(x+((l-1)*48),   y, z+(j*48)));
-            mtextures.push_back(new Vector2(0+(l-1)/40, j/10));
+            for(int ix = 0; ix < gw; ++ix)
+            {
+                if(tm->getAlpha(ix, iz, tex) > 16)
+                    solid[(size_t)iz * (size_t)gw + (size_t)ix] = 1;
+            }
+        }
+        struct CloudSampler
+        {
+            const std::vector<unsigned char>& m;
+            int w, h;
+            bool operator()(int x, int y) const
+            {
+                return m[(size_t)((y + h) % h) * (size_t)w + (size_t)((x + w) % w)] != 0;
+            }
+        };
+        CloudSampler on = { solid, gw, gh };
 
-            mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
-            mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+        verts.reserve(32768);
+        for(int iz = 0; iz < gh; ++iz)
+        {
+            int ix = 0;
+            while(ix < gw)
+            {
+                if(on(ix, iz) == false)
+                {
+                    ++ix;
+                    continue;
+                }
+                const int runStart = ix;
+                while(ix < gw && on(ix, iz))
+                    ++ix;
+                const int runEnd = ix - 1;
+                ++cells;
 
-            iVertex += 4;
-            points += 6;
+                const float wx0 = runStart * cellX;
+                const float wx1 = (runEnd + 1) * cellX;
+                const float wz0 = iz * cellZ;
+                const float wz1 = (iz + 1) * cellZ;
+                const float u0 = wx0 / kCloudPeriodX;
+                const float u1 = wx1 / kCloudPeriodX;
+                const float v0 = wz0 / kCloudPeriodZ;
+                const float v1 = wz1 / kCloudPeriodZ;
+                // Walls are a single colour, so they sample the CENTRE of their texel. Sampling a
+                // texel boundary makes the bilinear filter mix in the neighbour, which on a cloud
+                // edge is transparent: the wall came out at half alpha and the surface behind it
+                // showed through, which read as the walls fighting each other.
+                const float uc0 = (runStart + 0.5f) / (float)gw;
+                const float uc1 = (runEnd + 0.5f) / (float)gw;
+                const float vc = (iz + 0.5f) / (float)gh;
+
+                // Bottom, outward normal -Y. Counter-clockwise seen from outside, which is the
+                // winding the chunk meshes use: the frame leaves the front face on CCW.
+                CloudQuad(verts, u0, v0, wx0, 0.0f, wz0, u1, v0, wx1, 0.0f, wz0,
+                          u1, v1, wx1, 0.0f, wz1, u0, v1, wx0, 0.0f, wz1);
+                // Top, outward normal +Y, wound the other way round the same rectangle.
+                CloudQuad(verts, u0, v1, wx0, kCloudThickness, wz1, u1, v1, wx1, kCloudThickness, wz1,
+                          u1, v0, wx1, kCloudThickness, wz0, u0, v0, wx0, kCloudThickness, wz0);
+                // West wall (outward -X) and east wall (outward +X), only where the picture
+                // actually ends. The neighbour test wraps, so a cloud that runs across a repeat
+                // seam gets no wall there -- emitting one on each side of the seam is what put two
+                // coplanar quads in the same place and made the sides fight.
+                if(on(runStart - 1, iz) == false)
+                    CloudQuad(verts, uc0, vc, wx0, 0.0f, wz0, uc0, vc, wx0, 0.0f, wz1,
+                              uc0, vc, wx0, kCloudThickness, wz1, uc0, vc, wx0, kCloudThickness, wz0);
+                if(on(runEnd + 1, iz) == false)
+                    CloudQuad(verts, uc1, vc, wx1, 0.0f, wz1, uc1, vc, wx1, 0.0f, wz0,
+                              uc1, vc, wx1, kCloudThickness, wz0, uc1, vc, wx1, kCloudThickness, wz1);
+
+                // North (outward -Z) and south (outward +Z), split into the segments of this run
+                // whose neighbour row is empty.
+                for(int side = 0; side < 2; ++side)
+                {
+                    const int nz = iz + (side == 0 ? -1 : 1);
+                    const float wz = (side == 0) ? wz0 : wz1;
+                    int sx = runStart;
+                    while(sx <= runEnd)
+                    {
+                        while(sx <= runEnd && on(sx, nz))
+                            ++sx;
+                        if(sx > runEnd)
+                            break;
+                        const int segStart = sx;
+                        while(sx <= runEnd && on(sx, nz) == false)
+                            ++sx;
+                        const int segEnd = sx - 1;
+                        const float ax = segStart * cellX;
+                        const float bx = (segEnd + 1) * cellX;
+                        const float ua = (segStart + 0.5f) / (float)gw;
+                        const float ub = (segEnd + 0.5f) / (float)gw;
+                        if(side == 0)
+                            CloudQuad(verts, ub, vc, bx, 0.0f, wz, ua, vc, ax, 0.0f, wz,
+                                      ua, vc, ax, kCloudThickness, wz, ub, vc, bx, kCloudThickness, wz);
+                        else
+                            CloudQuad(verts, ua, vc, ax, 0.0f, wz, ub, vc, bx, 0.0f, wz,
+                                      ub, vc, bx, kCloudThickness, wz, ua, vc, ax, kCloudThickness, wz);
+                    }
+                }
+            }
         }
     }
 
-    blockTypes[141].verticesBottomTop = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
-    blockTypes[141].pointsBottomTop = points;
-    //build verts
-    //vertices
-    int vert = 0;
-    unsigned int size =  mTriangle.size();
-    for(unsigned int j = 0; j < size; j++)
+    // The slab is far past 32767 vertices, so the count goes in cloudVertexCount; pointsBottomTop
+    // is a short and wrapped negative, which made the draw emit nothing at all.
+    cloudVertexCount = (int)verts.size();
+    blockTypes[141].pointsBottomTop = 0;
+    blockTypes[141].verticesBottomTop = NULL;
+    if(verts.empty() == false)
     {
-        blockTypes[141].verticesBottomTop[vert].u = mtextures[mTriangle[j]->x]->x;
-        blockTypes[141].verticesBottomTop[vert].v = mtextures[mTriangle[j]->x]->y;
-        blockTypes[141].verticesBottomTop[vert].x = mPosition[mTriangle[j]->x]->x;
-        blockTypes[141].verticesBottomTop[vert].y = mPosition[mTriangle[j]->x]->y;
-        blockTypes[141].verticesBottomTop[vert].z = mPosition[mTriangle[j]->x]->z;
-        vert++;
-
-        blockTypes[141].verticesBottomTop[vert].u = mtextures[mTriangle[j]->y]->x;
-        blockTypes[141].verticesBottomTop[vert].v = mtextures[mTriangle[j]->y]->y;
-        blockTypes[141].verticesBottomTop[vert].x = mPosition[mTriangle[j]->y]->x;
-        blockTypes[141].verticesBottomTop[vert].y = mPosition[mTriangle[j]->y]->y;
-        blockTypes[141].verticesBottomTop[vert].z = mPosition[mTriangle[j]->y]->z;
-        vert++;
-
-        blockTypes[141].verticesBottomTop[vert].u = mtextures[mTriangle[j]->z]->x;
-        blockTypes[141].verticesBottomTop[vert].v = mtextures[mTriangle[j]->z]->y;
-        blockTypes[141].verticesBottomTop[vert].x = mPosition[mTriangle[j]->z]->x;
-        blockTypes[141].verticesBottomTop[vert].y = mPosition[mTriangle[j]->z]->y;
-        blockTypes[141].verticesBottomTop[vert].z = mPosition[mTriangle[j]->z]->z;
-        vert++;
+        blockTypes[141].verticesBottomTop = (TexturesPSPVertex*)memalign(16, verts.size() * sizeof(TexturesPSPVertex));
+        if(blockTypes[141].verticesBottomTop == NULL)
+        {
+            cloudVertexCount = 0;
+        }
+        else
+        {
+            memcpy(blockTypes[141].verticesBottomTop, &verts[0], verts.size() * sizeof(TexturesPSPVertex));
+            sceKernelDcacheWritebackInvalidateRange(blockTypes[141].verticesBottomTop, verts.size() * sizeof(TexturesPSPVertex));
+        }
     }
-
-    //clear the cache or there will be some errors
-    sceKernelDcacheWritebackInvalidateRange(blockTypes[141].verticesBottomTop,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
-    //sceKernelDcacheWritebackInvalidateAll();
-
-    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
-    {
-        delete mPosition[aa];
-        delete mtextures[aa];
-    }
-        mPosition.clear();
-        mtextures.clear();
-
-    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
-    {
-        delete 	mTriangle[aa];
-    }
-    mTriangle.clear();
+    Aurora::Utils::Logger::Instance()->LogMessage("clouds: runs=%d verts=%d KB=%d thick=%d\n",
+        cells, cloudVertexCount,
+        (int)((verts.size() * sizeof(TexturesPSPVertex)) / 1024), (int)kCloudThickness);
 }
 
 void CraftWorld::GetNormalBlockVerts(int i,BaseBlock *blockType)
@@ -9985,15 +12570,8 @@ void CraftWorld::GetItemVerts(int i,BaseItem *itemType)
     std::vector<Vector2*> mtextures;
     std::vector<Vector3*> mTriangle;
 
-    std::vector<Vector3*> mPosition2;
-    std::vector<Vector2*> mtextures2;
-    std::vector<Vector3*> mTriangle2;
-
     int iVertex = 0;
     int points = 0;
-
-    int iVertex2 = 0;
-    int points2 = 0;
 
     float x = -0.5f;
     float y = -0.5f;
@@ -10143,191 +12721,95 @@ void CraftWorld::GetItemVerts(int i,BaseItem *itemType)
     mTriangle.clear();
 
     // add vertices
-    points = 0;
-    iVertex = 0;
-
-    points2 = 0;
-    iVertex2 = 0;
-
     int texture;
     itemTypes[i].terrainTexture == true ? texture = textureTerrainId : texture = textureItemsId;
 
-    if(TextureManager::Instance()->Images[texture]->Width == 256)
-    {
-        for(int i = 15; i >= 0; i--)
+    // A held sprite has two caps a texel apart and one wall on each
+    // exposed pixel edge. Sample the opaque texel centre for the wall.
+    const auto* atlas = TextureManager::Instance()->Images[texture];
+    bool mask[18][18] = {};
+    for(int row=0; row<16; ++row)
+        for(int col=0; col<16; ++col)
         {
-            for(int j = 15; j >= 0; j--)
+            const int sx = (2*(startPixelsX+col)+1)*atlas->Width/512;
+            const int sy = (2*(startPixelsY+row)+1)*atlas->Height/512;
+            mask[row+1][col+1] = TextureManager::Instance()->getAlpha(sx,sy,texture) != 0;
+        }
+
+    // Pick an opaque pixel nearest the intended grip. This matters for
+    // hollow sprites and for packs with handles on the other diagonal.
+    const int id = i + kItemIdBase;
+    const bool tool = HeldModel::tool(id);
+    const bool bow = IsBowItem(id);
+    const int gx = tool ? (mask[13][5] || mask[13][4] || mask[13][6] ? 4 : 11) : bow ? 5 : 8;
+    const int gy = tool ? 12 : bow ? 5 : 10;
+    int best = 999;
+    spriteGrip[i] = 0x88;
+    for(int row=0; row<16; ++row)
+        for(int col=0; col<16; ++col)
+        {
+            if(!mask[row+1][col+1]) continue;
+            const int dist = (col-gx)*(col-gx)+(row-gy)*(row-gy);
+            if(dist < best)
             {
-                int xx = startPixelsX+i;
-                int yy = startPixelsY+j;
-                if(TextureManager::Instance()->getAlpha(xx,yy,texture) == 255)
-                {
-
-                    if( (j == 255) || (j != 255 && TextureManager::Instance()->getAlpha(xx,yy+1,texture) == 0) )
-                    {
-                        mPosition.push_back(new Vector3(x+i*pixel,y+(j+1)*pixel,   z+pixel*17));
-                        mtextures.push_back(new Vector2(left+texturepixel*i, down+texturepixel*j));
-
-                        mPosition.push_back(new Vector3(x+(i+1)*pixel, y+(j+1)*pixel,   z+pixel*17));
-                        mtextures.push_back(new Vector2(left+texturepixel*(i+1), down+texturepixel*j));
-
-                        mPosition.push_back(new Vector3(x+(i+1)*pixel, y+(j+1)*pixel, z+pixel*16));
-                        mtextures.push_back(new Vector2(left+texturepixel*(i+1), down+texturepixel*(j+1)));
-
-                        mPosition.push_back(new Vector3(x+i*pixel, y+(j+1)*pixel, z+pixel*16));
-                        mtextures.push_back(new Vector2(left+texturepixel*i, down+texturepixel*(j+1)));
-
-                        mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
-                        mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
-
-                        iVertex += 4;
-                        points += 6;
-                    }
-
-                    if( (i == 255) || (i != 255 && TextureManager::Instance()->getAlpha(xx+1,yy,texture) == 0))
-                    {
-                        mPosition2.push_back(new Vector3(x+(i+1)*pixel,y+j*pixel,   z+pixel*17));
-                        mtextures2.push_back(new Vector2(left+texturepixel*(i+1), down+texturepixel*(j+1)));
-
-                        mPosition2.push_back(new Vector3(x+(i+1)*pixel, y+(j+1)*pixel,   z+pixel*17));
-                        mtextures2.push_back(new Vector2(left+texturepixel*(i+1), down+texturepixel*j));
-
-                        mPosition2.push_back(new Vector3(x+(i+1)*pixel, y+(j+1)*pixel, z+pixel*16));
-                        mtextures2.push_back(new Vector2(left+texturepixel*i, down+texturepixel*j));
-
-                        mPosition2.push_back(new Vector3(x+(i+1)*pixel, y+j*pixel, z+pixel*16));
-                        mtextures2.push_back(new Vector2(left+texturepixel*i, down+texturepixel*(j+1)));
-
-                        mTriangle2.push_back(new Vector3(iVertex2, iVertex2+1, iVertex2+2));
-                        mTriangle2.push_back(new Vector3(iVertex2+2, iVertex2+3, iVertex2));
-
-                        iVertex2 += 4;
-                        points2 += 6;
-                    }
-
-                    if( (j == 0) || (j != 0 && TextureManager::Instance()->getAlpha(xx,yy-1,texture) == 0) )
-                    {
-                        mPosition2.push_back(new Vector3(x+i*pixel,y+j*pixel,   z+pixel*17));
-                        mtextures2.push_back(new Vector2(left+texturepixel*i, down+texturepixel*j));
-
-                        mPosition2.push_back(new Vector3(x+(i+1)*pixel, y+j*pixel,   z+pixel*17));
-                        mtextures2.push_back(new Vector2(left+texturepixel*(i+1), down+texturepixel*j));
-
-                        mPosition2.push_back(new Vector3(x+(i+1)*pixel, y+j*pixel, z+pixel*16));
-                        mtextures2.push_back(new Vector2(left+texturepixel*(i+1), down+texturepixel*(j+1)));
-
-                        mPosition2.push_back(new Vector3(x+i*pixel, y+j*pixel, z+pixel*16));
-                        mtextures2.push_back(new Vector2(left+texturepixel*i, down+texturepixel*(j+1)));
-
-                        mTriangle2.push_back(new Vector3(iVertex2, iVertex2+1, iVertex2+2));
-                        mTriangle2.push_back(new Vector3(iVertex2+2, iVertex2+3, iVertex2));
-
-                        iVertex2 += 4;
-                        points2 += 6;
-                    }
-                }
+                best = dist;
+                spriteGrip[i] = (row<<4) | col;
             }
         }
-    }
 
-    itemTypes[i].addVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
-    itemTypes[i].addPoints = points;
-
-
-    //build verts for addVertices
-    //vertices
-    vert = 0;
-    size =  mTriangle.size();
-    for(unsigned int j = 0; j < size; j++)
+    BaseItem& mesh = itemTypes[i];
+    const int cx[5] = {0,1,1,0,0}, cy[5] = {0,0,1,1,0};
+    const int nx[4] = {0,1,0,-1}, ny[4] = {-1,0,1,0};
+    auto edges = [&](TexturesPSPVertex* out) {
+        int count = 0;
+        for(int row=0; row<16; ++row)
+            for(int col=0; col<16; ++col)
+            {
+                if(!mask[row+1][col+1]) continue;
+                for(int dir=0; dir<4; ++dir)
+                {
+                    if(mask[row+1+ny[dir]][col+1+nx[dir]]) continue;
+                    if(out)
+                    {
+                        const float u = left + (col+0.5f)*texturepixel;
+                        const float v = down + (row+0.5f)*texturepixel;
+                        const float ax = x+(col+cx[dir])*pixel, ay = y+(row+cy[dir])*pixel;
+                        const float bx = x+(col+cx[dir+1])*pixel, by = y+(row+cy[dir+1])*pixel;
+                        const TexturesPSPVertex wall[6] = {
+                            {u,v,ax,ay,0}, {u,v,bx,by,0}, {u,v,bx,by,pixel},
+                            {u,v,bx,by,pixel}, {u,v,ax,ay,pixel}, {u,v,ax,ay,0}
+                        };
+                        memcpy(out+count, wall, sizeof(wall));
+                    }
+                    count += 6;
+                }
+            }
+        return count;
+    };
+    const int count = edges(NULL);
+    const int bytes = count*sizeof(TexturesPSPVertex);
+    mesh.addVertices = count ? (TexturesPSPVertex*)memalign(16,bytes) : NULL;
+    mesh.addPoints = 0;
+    if(mesh.addVertices)
     {
-        itemTypes[i].addVertices[vert].u = mtextures[mTriangle[j]->x]->x;
-        itemTypes[i].addVertices[vert].v = mtextures[mTriangle[j]->x]->y;
-        itemTypes[i].addVertices[vert].x = mPosition[mTriangle[j]->x]->x;
-        itemTypes[i].addVertices[vert].y = mPosition[mTriangle[j]->x]->y;
-        itemTypes[i].addVertices[vert].z = mPosition[mTriangle[j]->x]->z;
-        vert++;
-
-        itemTypes[i].addVertices[vert].u = mtextures[mTriangle[j]->y]->x;
-        itemTypes[i].addVertices[vert].v = mtextures[mTriangle[j]->y]->y;
-        itemTypes[i].addVertices[vert].x = mPosition[mTriangle[j]->y]->x;
-        itemTypes[i].addVertices[vert].y = mPosition[mTriangle[j]->y]->y;
-        itemTypes[i].addVertices[vert].z = mPosition[mTriangle[j]->y]->z;
-        vert++;
-
-        itemTypes[i].addVertices[vert].u = mtextures[mTriangle[j]->z]->x;
-        itemTypes[i].addVertices[vert].v = mtextures[mTriangle[j]->z]->y;
-        itemTypes[i].addVertices[vert].x = mPosition[mTriangle[j]->z]->x;
-        itemTypes[i].addVertices[vert].y = mPosition[mTriangle[j]->z]->y;
-        itemTypes[i].addVertices[vert].z = mPosition[mTriangle[j]->z]->z;
-        vert++;
+        mesh.addPoints = edges(mesh.addVertices);
+        sceKernelDcacheWritebackInvalidateRange(mesh.addVertices,bytes);
     }
-
-    //clear the cache or there will be some errors
-    sceKernelDcacheWritebackInvalidateRange(itemTypes[i].addVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
-    //sceKernelDcacheWritebackInvalidateAll();
-
-    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    // Keep the original six HUD vertices untouched. The other cap faces
+    // out at z=0; its opposite uses the original winding at z=1/16.
+    mesh.add2Vertices = (TexturesPSPVertex*)memalign(16,12*sizeof(TexturesPSPVertex));
+    mesh.add2Points = 0;
+    if(mesh.add2Vertices)
     {
-        delete mPosition[aa];
-        delete mtextures[aa];
+        for(int j=0; j<6; ++j)
+        {
+            mesh.add2Vertices[j] = mesh.vertices[5-j];
+            mesh.add2Vertices[j+6] = mesh.vertices[j];
+            mesh.add2Vertices[j+6].z = pixel;
+        }
+        mesh.add2Points = 12;
+        sceKernelDcacheWritebackInvalidateRange(mesh.add2Vertices,12*sizeof(TexturesPSPVertex));
     }
-    mPosition.clear();
-    mtextures.clear();
-
-    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
-    {
-        delete mTriangle[aa];
-    }
-    mTriangle.clear();
-
-    itemTypes[i].add2Vertices = (TexturesPSPVertex*)memalign(16,( mTriangle2.size() * 3) * sizeof(TexturesPSPVertex));
-    itemTypes[i].add2Points = points2;
-
-    //build verts for add2Vertices
-    //vertices
-    vert = 0;
-    size =  mTriangle2.size();
-    for(unsigned int j = 0; j < size; j++)
-    {
-        itemTypes[i].add2Vertices[vert].u = mtextures2[mTriangle2[j]->x]->x;
-        itemTypes[i].add2Vertices[vert].v = mtextures2[mTriangle2[j]->x]->y;
-        itemTypes[i].add2Vertices[vert].x = mPosition2[mTriangle2[j]->x]->x;
-        itemTypes[i].add2Vertices[vert].y = mPosition2[mTriangle2[j]->x]->y;
-        itemTypes[i].add2Vertices[vert].z = mPosition2[mTriangle2[j]->x]->z;
-        vert++;
-
-        itemTypes[i].add2Vertices[vert].u = mtextures2[mTriangle2[j]->y]->x;
-        itemTypes[i].add2Vertices[vert].v = mtextures2[mTriangle2[j]->y]->y;
-        itemTypes[i].add2Vertices[vert].x = mPosition2[mTriangle2[j]->y]->x;
-        itemTypes[i].add2Vertices[vert].y = mPosition2[mTriangle2[j]->y]->y;
-        itemTypes[i].add2Vertices[vert].z = mPosition2[mTriangle2[j]->y]->z;
-        vert++;
-
-        itemTypes[i].add2Vertices[vert].u = mtextures2[mTriangle2[j]->z]->x;
-        itemTypes[i].add2Vertices[vert].v = mtextures2[mTriangle2[j]->z]->y;
-        itemTypes[i].add2Vertices[vert].x = mPosition2[mTriangle2[j]->z]->x;
-        itemTypes[i].add2Vertices[vert].y = mPosition2[mTriangle2[j]->z]->y;
-        itemTypes[i].add2Vertices[vert].z = mPosition2[mTriangle2[j]->z]->z;
-        vert++;
-    }
-
-    //clear the cache or there will be some errors
-    sceKernelDcacheWritebackInvalidateRange(itemTypes[i].add2Vertices,( mTriangle2.size() * 3) * sizeof(TexturesPSPVertex));
-    //sceKernelDcacheWritebackInvalidateAll();
-
-    for(unsigned int aa = 0; aa < mPosition2.size(); aa++)
-    {
-        delete mPosition2[aa];
-        delete mtextures2[aa];
-    }
-    mPosition2.clear();
-    mtextures2.clear();
-
-    for(unsigned int aa = 0; aa < mTriangle2.size(); aa++)
-    {
-        delete mTriangle2[aa];
-    }
-    mTriangle2.clear();
 }
 
 // The one place that owns the per-block mesh buffers. It exists because ownership inside BaseBlock was
@@ -10436,6 +12918,7 @@ void CraftWorld::buildblocksVerts()
     // without these lines each visit to a world leaks every block and item mesh. See FreeBlockTypeMeshes.
     FreeBlockTypeMeshes();
     FreeItemTypeMeshes();
+    spriteGrip.resize(itemTypes.size());
 
     for(unsigned int i = 0; i < itemTypes.size(); i++)
     {
@@ -10531,8 +13014,21 @@ static bool meshRebuildRetryDue()
 
 int CraftWorld::CreateFullMeshChunk(const int StartX, const int StartY, const int StartZ, bool buildNow)
 {
-    SimpleMeshChunk* OpaqueMeshChunk = new SimpleMeshChunk();
-    SimpleMeshChunk* TransparentMeshChunk = new SimpleMeshChunk();
+    // The RD3 fly probe sat at mallFreeKB=36 after the item mesh and then failed
+    // 56 KB column news. A section mesh on a heap that tight is what abort()s.
+    // HeapFreeKB still reads ~7 MB (virgin tail). The number that fails a
+    // 98 KB mesh is mallFree. 48 KB is "no hole at all"; nothrow then
+    // returns -1 instead of abort(). A facing surface hole must try.
+    if(MallFreeKB() < 48)
+        return -1;
+    SimpleMeshChunk* OpaqueMeshChunk = new (std::nothrow) SimpleMeshChunk();
+    SimpleMeshChunk* TransparentMeshChunk = new (std::nothrow) SimpleMeshChunk();
+    if(!OpaqueMeshChunk || !TransparentMeshChunk)
+    {
+        delete OpaqueMeshChunk;
+        delete TransparentMeshChunk;
+        return -1;
+    }
     // The two chunks are walked in one pass and both accumulate, so they must not share a build
     // scratch. Slot 0 is opaque, slot 1 transparent -- see SimpleMeshChunk::SetScratchSlot.
     TransparentMeshChunk->SetScratchSlot(1);
@@ -10593,19 +13089,21 @@ int CraftWorld::CreateFullMeshChunk(const int StartX, const int StartY, const in
     if(!inZone || !buildNow || meshJobKind != kMeshJobNone)
     {
         createdChunksCount++;
-        OpaqueMeshChunk->end();
+        // Never call end() on a fresh placeholder chunk: end() reads and clears
+        // the global shared sScratchVerts/sScratchTris buffers, which belong to
+        // any AdvanceMeshJob currently in flight! Calling end() while a job was
+        // running stole the live job's half-built vertices and left holes/x-ray.
         OpaqueMeshChunk->created = false;
-        TransparentMeshChunk->end();
         TransparentMeshChunk->created = false;
         // In the zone, this section is wanted now; it just cannot be walked here. `buildNow == false` means
         // the streaming path asked for a scheduled build rather than an inline one, and the other two cases
         // are a job already holding the caches. Out of the zone there is nothing to schedule -- that section
         // is built when it comes into range, exactly as it always was.
-        if(inZone)
+        if(inZone || OpaqueMeshChunk->surfaceBand)
             RequestMeshRebuild(kMeshJobFull, id, false);
-        // end() cleared needUpdate. Until the job actually writes faces this slot is a hole,
-        // and the picker must see it that way -- otherwise TryMeshOneSection keeps creating
-        // the next frontier section while this one sits at tris=0/0 needUpd=0.
+        // Until the job actually writes faces this slot is a hole, and the picker
+        // must see it that way -- otherwise TryMeshOneSection keeps creating the
+        // next frontier section while this one sits at tris=0/0 needUpd=0.
         OpaqueMeshChunk->needUpdate = true;
         TransparentMeshChunk->needUpdate = true;
         return id;
@@ -10620,37 +13118,58 @@ int CraftWorld::CreateFullMeshChunk(const int StartX, const int StartY, const in
         meshBuildsThisFrame++;
         createdChunksCount++;
         BeginMeshCaches(StartX, StartY, StartZ);
-        //light
-        for (int z = StartZ; z < CHUNK_SIZE + StartZ; ++z)
+        const int cs = CHUNK_SIZE;
+        const int cdx = meshLightDimX;
+        const int cdxy = meshLightDimX * meshLightDimY;
+        const bool cacheCovers = (meshLightDimX == cs + 2 && meshLightDimY == cs + 2 && meshLightDimZ == cs + 2);
+        // Per (x,z), top to bottom. Stop on the first fill block whose remaining
+        // cells are inert fill -- not the even section floor.
+        for (int z = StartZ; z < cs + StartZ; ++z)
         {
-            for (int y = StartY; y < CHUNK_SIZE + StartY; ++y)
+            for (int x = StartX; x < cs + StartX; ++x)
             {
-                for (int x = StartX; x < CHUNK_SIZE + StartX; ++x)
+                const int lx = x - meshLightOriginX;
+                const int lz = z - meshLightOriginZ;
+                for (int local = 0; local < cs; ++local)
                 {
-                    Block = GetBlockNoCheck(x,y,z);
-                    if(Block == 0) continue;
-
+                    const int y = StartY + (cs - 1 - local);
+                    if(y >= WORLD_HEIGHT)
+                        continue;
+                    const int ly = y - meshLightOriginY;
+                    const int bi = lx + cdx * ly + cdxy * lz;
+                    Block = cacheCovers ? meshBlocks[bi] : GetBlockNoCheck(x,y,z);
+                    const bool buried = cacheCovers && MeshFlagsHiddenInChunk(bi, x, y, z, StartX, StartZ);
+                    if(!buried && Block != 0 && Block < blockTypes.size())
+                    {
                     if(blockTypes[Block].transparent == true)
                     {
                         if(blockTypes[Block].blockModel == 0)
-                        {
                             GetNormalBlock(x,y,z,iTransparentVertex,TransparentMeshChunk,Block,true);
-                        }
                         else
-                        {
                             GetSpecialBlock(x,y,z,iTransparentVertex,TransparentMeshChunk,Block,true);
-                        }
                     }
                     else
                     {
                         if(blockTypes[Block].blockModel == 0)
-                        {
                             GetNormalBlock(x,y,z,iOpaqueVertex,OpaqueMeshChunk,Block,false);
-                        }
                         else
-                        {
                             GetSpecialBlock(x,y,z,iOpaqueVertex,OpaqueMeshChunk,Block,false);
                         }
+                    }
+                    if(cacheCovers && buried && BlockIsMeshFill(Block))
+                    {
+                        bool restFill = true;
+                        for(int yy = y - 1; yy >= StartY; --yy)
+                        {
+                            const int bi2 = lx + cdx * (yy - meshLightOriginY) + cdxy * lz;
+                            if(!BlockIsMeshFill(meshBlocks[bi2]))
+                            {
+                                restFill = false;
+                                break;
+                            }
+                        }
+                        if(restFill)
+                            break;
                     }
                 }
             }
@@ -10676,16 +13195,93 @@ int CraftWorld::CreateFullMeshChunk(const int StartX, const int StartY, const in
     return id;
 }
 
-void CraftWorld::RebuildFullMeshChunk(int id)
+void CraftWorld::FinishMeshJobNow()
+{
+    // One section is ~30 ms. Cap iterations so a broken job cannot spin forever.
+    for(int guard = 0; meshJobKind != kMeshJobNone && guard < 64; guard++)
+    {
+        if(AdvanceMeshJob(200000u))
+            break;
+    }
+    meshBuildsThisFrame = (meshJobKind != kMeshJobNone) ? 1 : 0;
+}
+
+void CraftWorld::AbortMeshJob()
+{
+    if(meshJobKind == kMeshJobNone)
+        return;
+
+    if(MeshIdValid(meshJobId) && meshJobCachesReady)
+    {
+        // beginRebuild already cleared the scratch and set created=false; the drawn buffers were never
+        // touched. Restore created so draw keeps the previous mesh until a fresh rebuild publishes.
+        const bool wantsOpaque = (meshJobKind != kMeshJobTransparent);
+        const bool wantsTransparent = (meshJobKind != kMeshJobOpaque);
+        if(wantsOpaque && mChunks[meshJobId])
+        {
+            mChunks[meshJobId]->beginRebuild();
+            mChunks[meshJobId]->created = true;
+        }
+        if(wantsTransparent && meshJobId < (int)mTransparentChunks.size() && mTransparentChunks[meshJobId])
+        {
+            mTransparentChunks[meshJobId]->beginRebuild();
+            mTransparentChunks[meshJobId]->created = true;
+        }
+    }
+    EndMeshCaches();
+    meshLightActive = false;
+    meshGridActive = false;
+    meshJobKind = kMeshJobNone;
+    meshJobId = -1;
+    meshJobCursor = 0;
+    meshJobFillCursor = 0;
+    meshJobCachesReady = false;
+    meshBuildsThisFrame = 0;
+}
+
+void CraftWorld::RebuildMeshChunkNow(int kind, int id, bool scanPlants)
 {
     if(!MeshIdValid(id))
         return;
 
-    RequestMeshRebuild(kMeshJobFull, id, true);
+    // Same-section mid-job still holds a pre-edit light cache -- abort it. Any other section finishes
+    // first so its caches are not left half-applied under this rebuild.
+    if(meshJobKind != kMeshJobNone)
+    {
+        if(meshJobId == id)
+            AbortMeshJob();
+        else
+            FinishMeshJobNow();
+    }
 
-    // The two-frame settle the full rebuild has always asked for. It belongs here rather than in
-    // RequestMeshRebuild because the redstone drain calls that directly and wants the opposite.
-    sSkipQueuedRebuilds = 2;
+    // Drop a deferred entry so the drain does not rebuild this section again a moment later.
+    for(unsigned int i = 0; i < toUpdate.size(); )
+    {
+        if(toUpdate[i] == id)
+            toUpdate.erase(toUpdate.begin() + i);
+        else
+            ++i;
+    }
+
+    sSkipQueuedRebuilds = 0;
+    RequestMeshRebuild(kind, id, scanPlants);
+    FinishMeshJobNow();
+}
+
+void CraftWorld::RebuildFullMeshChunk(int id)
+{
+    // Default path is sliced. Physics, gravel/sand fall, redstone, explosions, and the toUpdate drain
+    // all call this -- making it synchronous hung the PSP when a cascade stacked dozens of ~30 ms walks.
+    if(!MeshIdValid(id))
+        return;
+    RequestMeshRebuild(kMeshJobFull, id, true);
+    if(meshJobKind != kMeshJobNone && meshJobId == id)
+        sSkipQueuedRebuilds = 2;
+}
+
+void CraftWorld::RebuildFullMeshChunkNow(int id)
+{
+    RebuildMeshChunkNow(kMeshJobFull, id, true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -10732,6 +13328,12 @@ void CraftWorld::RequestMeshRebuild(int kind, int id, bool scanPlants)
     if(!MeshIdValid(id))
         return;
 
+    // Mark dirty before start-or-defer so the toUpdate drain and drawWorld nearest pick can prefer
+    // a player edit over hole-fill. end() clears needUpdate when the rebuild publishes.
+    mChunks[id]->needUpdate = true;
+    if(id < (int)mTransparentChunks.size() && mTransparentChunks[id])
+        mTransparentChunks[id]->needUpdate = true;
+
     if(meshJobKind != kMeshJobNone)
     {
         // One build at a time. Deferring is always safe because the toUpdate drain rebuilds both halves of
@@ -10742,6 +13344,9 @@ void CraftWorld::RequestMeshRebuild(int kind, int id, bool scanPlants)
         return;
     }
 
+    // A job already underway when an arm stops can contain the old pose.
+    for(unsigned int i = 0; i < mPistonStrokes.size(); ++i)
+        mPistonStrokes[i].jobCanPublish = mPistonStrokes[i].pendingParts && kind == kMeshJobFull;
     meshJobKind = kind;
     meshJobId = id;
     meshJobCursor = 0;
@@ -10858,10 +13463,10 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
     const int totalCells = cs * cs * cs;
 
     block_t Block;
-    // Every cell, top to bottom. A block is skipped only when it and all six neighbours are opaque
-    // full cubes. The neighbour above the grass sits in the 18^3 halo, so the surface is not treated
-    // as buried, and a cave stops the skip because the air next to the wall is not a wall. Nothing
-    // about this walk stops early and calls the section done.
+    // Every cell, top to bottom per (x,z). Hidden is in-chunk: a wall whose
+    // neighbours in THIS column are walls is skipped, even if the next chunk
+    // has not generated. After the first fill block (grass, dirt, stone)
+    // whose remaining cells are also inert fill, the column stops.
     const int cdx = meshLightDimX;
     const int cdxy = meshLightDimX * meshLightDimY;
     const bool cacheCovers = (meshLightDimX == cs + 2 && meshLightDimY == cs + 2 && meshLightDimZ == cs + 2);
@@ -10879,16 +13484,7 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
         const int bi = lx + cdx * ly + cdxy * lz;
         Block = cacheCovers ? meshBlocks[bi] : GetBlockNoCheck(x,y,z);
 
-        bool buried = false;
-        if(cacheCovers && (meshFlags[bi] & MeshFlagWall))
-        {
-            buried = (meshFlags[bi + 1] & MeshFlagWall)
-                  && (meshFlags[bi - 1] & MeshFlagWall)
-                  && (meshFlags[bi + cdx] & MeshFlagWall)
-                  && (meshFlags[bi - cdx] & MeshFlagWall)
-                  && (meshFlags[bi + cdxy] & MeshFlagWall)
-                  && (meshFlags[bi - cdxy] & MeshFlagWall);
-        }
+        const bool buried = cacheCovers && MeshFlagsHiddenInChunk(bi, x, y, z, StartX, StartZ);
 
         // Air is not a reason to skip the slice check below. It used to `continue` straight past it, so
         // a section that was mostly air -- which is most of the nether -- advanced thousands of cells
@@ -10897,20 +13493,20 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
         if(!buried && Block != 0 && Block < blockTypes.size())
         {
             if(meshJobScanPlants && OpaqueMeshChunk->periodicallyUpadted == false)
-            {
-                if((Block >= MelonPlant1::getID() && Block <= MelonPlant4::getID()) ||
-                   (Block >= WheatBlock1::getID() && Block <= WheatBlock4::getID()) ||
-                   (Block >= OakSapling::getID() && Block <= BirchSapling::getID()) ||
-                   (Block >= PotatoPlant1::getID() && Block <= PotatoPlant4::getID()) ||
-                   (Block >= CarrotPlant1::getID() && Block <= CarrotPlant4::getID()) ||
-                   (Block >= PumpkinPlant1::getID() && Block <= PumpkinPlant4::getID()))
                 {
+                    if((Block >= MelonPlant1::getID() && Block <= MelonPlant4::getID()) ||
+                       (Block >= WheatBlock1::getID() && Block <= WheatBlock4::getID()) ||
+                       (Block >= OakSapling::getID() && Block <= BirchSapling::getID()) ||
+                       (Block >= PotatoPlant1::getID() && Block <= PotatoPlant4::getID()) ||
+                       (Block >= CarrotPlant1::getID() && Block <= CarrotPlant4::getID()) ||
+                       (Block >= PumpkinPlant1::getID() && Block <= PumpkinPlant4::getID()))
+                    {
                     updatingChunks.push_back(meshJobId);
-                    OpaqueMeshChunk->periodicallyUpadted = true;
+                        OpaqueMeshChunk->periodicallyUpadted = true;
+                    }
                 }
-            }
 
-            if(blockTypes[Block].transparent == true)
+                if(blockTypes[Block].transparent == true)
             {
                 if(wantsTransparent)
                 {
@@ -10925,19 +13521,38 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
                 }
             }
             else if(wantsOpaque)
-            {
-                if(blockTypes[Block].blockModel == 0)
                 {
-                    GetNormalBlock(x,y,z,iOpaqueVertex,OpaqueMeshChunk,Block,false);
-                }
-                else
-                {
-                    GetSpecialBlock(x,y,z,iOpaqueVertex,OpaqueMeshChunk,Block,false);
+                    if(blockTypes[Block].blockModel == 0)
+                    {
+                        GetNormalBlock(x,y,z,iOpaqueVertex,OpaqueMeshChunk,Block,false);
+                    }
+                    else
+                    {
+                        GetSpecialBlock(x,y,z,iOpaqueVertex,OpaqueMeshChunk,Block,false);
                 }
             }
         }
 
         ++meshJobCursor;
+
+        // Stop this (x,z) at the first fill block whose remaining cells are also
+        // inert fill. That is the grass (or the cave floor), not the even section
+        // floor 16 blocks down. A cave or a piston below keeps the walk going.
+        if(cacheCovers && buried && BlockIsMeshFill(Block))
+        {
+            bool restFill = true;
+            for(int yy = y - 1; yy >= StartY; --yy)
+            {
+                const int bi2 = lx + cdx * (yy - meshLightOriginY) + cdxy * lz;
+                if(!BlockIsMeshFill(meshBlocks[bi2]))
+                {
+                    restFill = false;
+                    break;
+                }
+            }
+            if(restFill)
+                meshJobCursor = (col + 1) * cs;
+        }
 
         if(meshJobCursor >= totalCells)
             break;
@@ -10977,6 +13592,31 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
         Aurora::Utils::Logger::Instance()->LogMessage("mesh kept at %d,%d,%d (empty rebuild, faces stayed)\n", StartX, StartY, StartZ);
     EndMeshCaches();
     MC_PERF_INC(kMeshDone);
+    if(!mPistonStrokes.empty() && wantsOpaque && wantsTransparent &&
+       !OpaqueMeshChunk->outOfMemory && !TransparentMeshChunk->outOfMemory &&
+       !OpaqueMeshChunk->rejectedEmpty && !TransparentMeshChunk->rejectedEmpty)
+    {
+        for(unsigned int i = 0; i < mPistonStrokes.size(); )
+        {
+            PistonStroke& s = mPistonStrokes[i];
+            if(!s.jobCanPublish) { ++i; continue; }
+            for(int k = 0; k <= (int)s.moved; ++k)
+            {
+                if(!(s.pendingParts & (1u << k))) continue;
+                const int x = s.x + PistonDirX(s.facing) * k;
+                const int y = s.y + PistonDirY(s.facing) * k;
+                const int z = s.z + PistonDirZ(s.facing) * k;
+                if((unsigned)(x - StartX) < (unsigned)CHUNK_SIZE &&
+                   (unsigned)(y - StartY) < (unsigned)CHUNK_SIZE &&
+                   (unsigned)(z - StartZ) < (unsigned)CHUNK_SIZE)
+                    s.pendingParts &= ~(1u << k);
+            }
+            if(!s.pendingParts)
+                mPistonStrokes.erase(mPistonStrokes.begin() + i);
+            else
+                ++i;
+        }
+    }
 
     // The rebuild path is where the crash used to happen, because rebuilding is what drives the
     // scratch back up its growth ladder while the heap is full. A section the scratch could not fit
@@ -10985,6 +13625,8 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
     // only place that sets that up. The retry RATE is enforced in the drain, which will not start a
     // rebuild for an already-failed section until meshRebuildRetryDue allows one -- but it keeps the
     // request queued, so the section is waiting for room rather than lost. See meshRebuildRetryDue.
+    ChunkColumn* jobCol = FindColumn(ChunkFloorDiv(StartX, CHUNK_SIZE), ChunkFloorDiv(StartZ, CHUNK_SIZE));
+    const int jobCy = (CHUNK_SIZE > 0) ? (StartY / CHUNK_SIZE) : -1;
     if((wantsOpaque && OpaqueMeshChunk->outOfMemory) || (wantsTransparent && TransparentMeshChunk->outOfMemory))
     {
         Aurora::Utils::Logger::Instance()->LogMessage("mesh OOM at %d,%d,%d heapUsedKB=%d heapFreeKB=%d\n",
@@ -10993,18 +13635,27 @@ bool CraftWorld::AdvanceMeshJob(unsigned int budgetUs)
             OpaqueMeshChunk->needUpdate = true;
         if(wantsTransparent)
             TransparentMeshChunk->needUpdate = true;
+        if(jobCol && jobCy >= 0 && jobCy < 16)
+            jobCol->meshState[jobCy] = ChunkColumn::kSecMeshDirty;
     }
     else if((!wantsOpaque || OpaqueMeshChunk->trienglesCount == 0)
          && (!wantsTransparent || TransparentMeshChunk->trienglesCount == 0)
          && SectionHasExposedFaces(StartX, StartY, StartZ))
     {
-        // Finished, empty, and the world still has faces here. Leaving needUpdate false is the
-        // permanent hole the card logged (tris=0/0 needUpd=0). Ask again.
+        // Finished, empty, and the world still has faces here. Ask again.
         if(wantsOpaque)
             OpaqueMeshChunk->needUpdate = true;
         if(wantsTransparent)
             TransparentMeshChunk->needUpdate = true;
+        if(jobCol && jobCy >= 0 && jobCy < 16)
+            jobCol->meshState[jobCy] = ChunkColumn::kSecMeshDirty;
         meshPending = true;
+    }
+    else if(jobCol && jobCy >= 0 && jobCy < 16)
+    {
+        const bool stillDirty = (OpaqueMeshChunk && OpaqueMeshChunk->needUpdate)
+                             || (TransparentMeshChunk && TransparentMeshChunk->needUpdate);
+        jobCol->meshState[jobCy] = stillDirty ? ChunkColumn::kSecMeshDirty : ChunkColumn::kSecMeshClean;
     }
 
     meshJobKind = kMeshJobNone;
@@ -11049,36 +13700,73 @@ void CraftWorld::PerfProbeMeshCache(int id, int times)
 
 void CraftWorld::UpdateLightAreaIn(Vector3 pos)
 {
-    int x = pos.x;
-    int y = pos.y;
-    int z = pos.z;
+    int x = (int)pos.x;
+    int y = (int)pos.y;
+    int z = (int)pos.z;
 
-    int z_start, z_end, x_start, x_end, y_start, y_end;
-    z-9 >= 0 ? z_start = z-9 : z_start = 0;
-    z+9 < worldLimit ? z_end = z+9 : z_end = worldLimit-1;
-    x-9 >= 0 ? x_start = x-9 : x_start = 0;
-    x+9 < worldLimit ? x_end = x+9 : x_end = worldLimit-1;
-    y-9 >= 0 ? y_start = y-9 : y_start = 0;
-    y+9 < WORLD_HEIGHT ? y_end = y+9 : y_end = WORLD_HEIGHT-1;
+    int z_start = (z - 9 >= 0) ? (z - 9) : 0;
+    int z_end = (z + 9 < worldLimit) ? (z + 9) : (worldLimit - 1);
+    int x_start = (x - 9 >= 0) ? (x - 9) : 0;
+    int x_end = (x + 9 < worldLimit) ? (x + 9) : (worldLimit - 1);
+    int y_start = (y - 9 >= 0) ? (y - 9) : 0;
+    int y_end = (y + 9 < WORLD_HEIGHT) ? (y + 9) : (WORLD_HEIGHT - 1);
 
-    int lit[8][3];
+    int lit[16][3];
     int n = 0;
     MC_PERF_INC(kLightScans);
     MC_PERF_ADD(kLightScanCells, (unsigned int)(z_end - z_start + 1) * (unsigned int)(x_end - x_start + 1) * (unsigned int)(y_end - y_start + 1));
-    for(int zz = z_start; zz <= z_end; zz++)
+
+    // Zero-alloc section-skipping scan over the overlapping columns instead of 6,859 GetBlock() calls.
+    const int cx0 = ChunkFloorDiv(x_start, CHUNK_SIZE);
+    const int cx1 = ChunkFloorDiv(x_end, CHUNK_SIZE);
+    const int cz0 = ChunkFloorDiv(z_start, CHUNK_SIZE);
+    const int cz1 = ChunkFloorDiv(z_end, CHUNK_SIZE);
+    const int sy0 = y_start >> 4;
+    const int sy1 = y_end >> 4;
+
+    for(int cz = cz0; cz <= cz1 && n < 16; cz++)
     {
-        for(int xx = x_start; xx <= x_end; xx++)
+        for(int cx = cx0; cx <= cx1 && n < 16; cx++)
         {
-            for(int yy = y_start; yy <= y_end; yy++)
+            ChunkColumn* col = FindColumn(cx, cz);
+            if(!col)
+                continue;
+            const int baseX = cx * CHUNK_SIZE;
+            const int baseZ = cz * CHUNK_SIZE;
+            const int lx0 = (x_start > baseX) ? (x_start - baseX) : 0;
+            const int lx1 = (x_end < baseX + 15) ? (x_end - baseX) : 15;
+            const int lz0 = (z_start > baseZ) ? (z_start - baseZ) : 0;
+            const int lz1 = (z_end < baseZ + 15) ? (z_end - baseZ) : 15;
+            for(int sy = sy0; sy <= sy1 && n < 16; sy++)
             {
-                if(LightSourceBlock(GetBlock(xx,yy,zz)) == true)
+                if((unsigned)sy >= (unsigned)col->sectionCount)
+                    continue;
+                const ChunkSection* sec = col->sections[sy];
+                if(!sec)
+                    continue;
+                const int baseY = sy << 4;
+                const int ly0 = (y_start > baseY) ? (y_start - baseY) : 0;
+                const int ly1 = (y_end < baseY + 15) ? (y_end - baseY) : 15;
+                const block_t* bsec = sec->blocks;
+                for(int lz = lz0; lz <= lz1 && n < 16; lz++)
                 {
-                    if(n < 8)
+                    const int zOff = lz << 8;
+                    for(int ly = ly0; ly <= ly1 && n < 16; ly++)
                     {
-                        lit[n][0] = xx;
-                        lit[n][1] = yy;
-                        lit[n][2] = zz;
-                        n++;
+                        const int yzOff = zOff | (ly << 4);
+                        for(int lx = lx0; lx <= lx1; lx++)
+                        {
+                            const block_t blk = bsec[yzOff | lx];
+                            if(blk != 0 && LightSourceBlock(blk))
+                            {
+                                lit[n][0] = baseX + lx;
+                                lit[n][1] = baseY + ly;
+                                lit[n][2] = baseZ + lz;
+                                n++;
+                                if(n >= 16)
+                                    break;
+                            }
+                        }
                     }
                 }
             }
@@ -11110,6 +13798,13 @@ void CraftWorld::ProcessQueuedLightArea()
 
 void CraftWorld::AddChunkToUpdate(const int x, const int y, const int z)
 {
+    if(CHUNK_SIZE > 0)
+    {
+        int cy = y / CHUNK_SIZE;
+        if(cy < 0) cy = 0;
+        if(cy > 15) cy = 15;
+        MarkSectionDirty(ChunkFloorDiv(x, CHUNK_SIZE), cy, ChunkFloorDiv(z, CHUNK_SIZE));
+    }
     AddChunkToUpdate(getChunkId(Vector3((float)x, (float)y, (float)z)));
 }
 
@@ -11136,13 +13831,19 @@ void CraftWorld::AddChunkToUpdate(int id)
     //
     // The newest request is pushed after this, so it is never the one dropped -- the original
     // intent, that the block the player just touched survives, is preserved.
+    int n = (int)toUpdate.size();
+    for(int i = 0; i < n; i++)
+    {
+        if(toUpdate[i] == id)
+            return;
+    }
     static const int kUpdateQueueMax = 256;
-    if((int)toUpdate.size() > kUpdateQueueMax)
+    if((int)toUpdate.size() >= kUpdateQueueMax)
     {
         const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
         const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
         const int pcy = (int)playerPos.y / CHUNK_SIZE;
-        while((int)toUpdate.size() > kUpdateQueueMax)
+        while((int)toUpdate.size() >= kUpdateQueueMax)
         {
             int worst = -1;
             int worstScore = -1;
@@ -11173,12 +13874,6 @@ void CraftWorld::AddChunkToUpdate(int id)
         }
     }
 
-    int n = (int)toUpdate.size();
-    for(int i = 0; i < n; i++)
-    {
-        if(toUpdate[i] == id)
-            return;
-    }
     toUpdate.push_back(id);
     MC_PERF_INC(kToUpdatePushed);
     MC_PERF_SET(kToUpdateDepth, (unsigned int)toUpdate.size());
@@ -11318,172 +14013,37 @@ void CraftWorld::FlushRedstoneMeshes()
 
 void CraftWorld::rebuildNearestChunksForLight(int id,Vector3 pos)
 {
-    WakeBuriedAround((int)pos.x, (int)pos.y, (int)pos.z);
-    if(!MeshIdValid(id))
+    const int px = (int)pos.x;
+    const int py = (int)pos.y;
+    const int pz = (int)pos.z;
+    WakeBuriedAround(px, py, pz);
+    if(CHUNK_SIZE <= 0)
         return;
-    // The unused `bBox.onBorder` read that stood here is gone. It was not the border test this function
-    // decided with -- the margin comparisons on `posInChunk` below are -- and it was the same call that
-    // could not see the +X/+Y/+Z side, so leaving it in place was leaving a reader two answers to the
-    // same question with only one of them right. See SectionBorderOffset.
-    Vector3 temp = pos;
-    Vector3 posInChunk = pos-Vector3(mChunks[id]->chunkStartX,mChunks[id]->chunkStartY,mChunks[id]->chunkStartZ);
-
-    int chunkNumber = -1;
-    ///X
-    if(posInChunk.x < 10)
+    (void)id;
+    // LightFlood writes cells out to ~11. Vertex colour is baked per 16^3, so a
+    // neighbour whose first cells were updated stays dark until that mesh rebuilds.
+    // The old test was local coord < 10 / > 6: a source at local 0..6 still lights
+    // into the +axis neighbour (6+11 = 17) and that neighbour was never queued.
+    // That is the dark strip in a tunnel after placing lava.
+    const int radius = 15;
+    const int cx0 = ChunkFloorDiv(px - radius, CHUNK_SIZE);
+    const int cx1 = ChunkFloorDiv(px + radius, CHUNK_SIZE);
+    const int cz0 = ChunkFloorDiv(pz - radius, CHUNK_SIZE);
+    const int cz1 = ChunkFloorDiv(pz + radius, CHUNK_SIZE);
+    int cy0 = (py - radius) / CHUNK_SIZE;
+    int cy1 = (py + radius) / CHUNK_SIZE;
+    if(cy0 < 0) cy0 = 0;
+    if(cy1 > 15) cy1 = 15;
+    for(int cz = cz0; cz <= cz1; cz++)
     {
-        chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y,temp.z));
-        if(chunkNumber != -1)
+        for(int cy = cy0; cy <= cy1; cy++)
         {
-            AddChunkToUpdate(chunkNumber);
-        }
-
-        // diagonale
-        if(posInChunk.z < 10)
-        {
-            chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y,temp.z-CHUNK_SIZE/2));
-            if(chunkNumber != -1)
+            for(int cx = cx0; cx <= cx1; cx++)
             {
-                AddChunkToUpdate(chunkNumber);
+                const int nid = EnsureMeshAt(cx * CHUNK_SIZE, cy * CHUNK_SIZE, cz * CHUNK_SIZE);
+                if(MeshIdValid(nid))
+                    AddChunkToUpdate(nid);
             }
-
-            if(posInChunk.y < 10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y-CHUNK_SIZE/2,temp.z-CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-            if(posInChunk.y > CHUNK_SIZE-10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y+CHUNK_SIZE/2,temp.z-CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-        }
-        if(posInChunk.z > CHUNK_SIZE-10)
-        {
-            chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y,temp.z+CHUNK_SIZE/2));
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-
-            if(posInChunk.y < 10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y-CHUNK_SIZE/2,temp.z+CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-            if(posInChunk.y > CHUNK_SIZE-10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x-CHUNK_SIZE/2,temp.y+CHUNK_SIZE/2,temp.z+CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-        }
-    }
-    if(posInChunk.x > CHUNK_SIZE-10)
-    {
-        chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y,temp.z));
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-
-        // diagonale
-        if(posInChunk.z < 10)
-        {
-            chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y,temp.z-CHUNK_SIZE/2));
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-
-            if(posInChunk.y < 10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y-CHUNK_SIZE/2,temp.z-CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-            if(posInChunk.y > CHUNK_SIZE-10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y+CHUNK_SIZE/2,temp.z-CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-        }
-        if(posInChunk.z > CHUNK_SIZE-10)
-        {
-            chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y,temp.z+CHUNK_SIZE/2));
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-
-            if(posInChunk.y < 10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y-CHUNK_SIZE/2,temp.z+CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-            if(posInChunk.y > CHUNK_SIZE-10)
-            {
-                chunkNumber = getChunkId(Vector3(temp.x+CHUNK_SIZE/2,temp.y+CHUNK_SIZE/2,temp.z+CHUNK_SIZE/2));
-                if(chunkNumber != -1)
-                {
-                    AddChunkToUpdate(chunkNumber);
-                }
-            }
-        }
-    }
-
-    ///Y
-    if(posInChunk.y < 10)
-    {
-        chunkNumber = getChunkId(Vector3(temp.x,temp.y-CHUNK_SIZE/2,temp.z));
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-    }
-    if(posInChunk.y > CHUNK_SIZE-10)
-    {
-        chunkNumber = getChunkId(Vector3(temp.x,temp.y+CHUNK_SIZE/2,temp.z));
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-    }
-
-    ///Z
-    if(posInChunk.z < 10)
-    {
-        chunkNumber = getChunkId(Vector3(temp.x,temp.y,temp.z-CHUNK_SIZE/2));
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-    }
-    if(posInChunk.z > CHUNK_SIZE-10)
-    {
-        chunkNumber = getChunkId(Vector3(temp.x,temp.y,temp.z+CHUNK_SIZE/2));
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
         }
     }
 }
@@ -11639,10 +14199,19 @@ void CraftWorld::WakeBuriedSections(int minX, int minY, int minZ, int maxX, int 
                 continue;
             for(int cy = cy0; cy <= cy1; cy++)
             {
-                if(col->meshId[cy] == -2)
+                if(MeshIdValid(col->meshId[cy]))
                 {
-                    col->meshId[cy] = -1;
+                    mChunks[col->meshId[cy]]->needUpdate = true;
+                    if(col->meshId[cy] < (int)mTransparentChunks.size() && mTransparentChunks[col->meshId[cy]])
+                        mTransparentChunks[col->meshId[cy]]->needUpdate = true;
+                    col->meshState[cy] = ChunkColumn::kSecMeshDirty;
                     meshPending = true;
+                }
+                else
+                {
+                    col->meshState[cy] = ChunkColumn::kSecMeshUnbuilt;
+                    meshPending = true;
+                    EnsureMeshAt(cx * CHUNK_SIZE, cy * CHUNK_SIZE, cz * CHUNK_SIZE);
                 }
             }
         }
@@ -11661,92 +14230,80 @@ void CraftWorld::rebuildNearestChunks(int id,Vector3 pos)
     if(!MeshIdValid(id))
         return;
     Vector3 test = SectionBorderOffset(id, (int)pos.x, (int)pos.y, (int)pos.z);
-    Vector3 temp = pos;
-    int chunkNumber = -1;
+    if(test.x == 0 && test.y == 0 && test.z == 0)
+        return;
+
+    // Queue face-adjacent sections. Must not remesh synchronously here: redstone, TNT, and falling
+    // blocks call this, and a sync walk per neighbour is what froze the PSP after breaking gravel.
+    auto queueFace = [&](int cid)
+    {
+        if(cid < 0 || cid == id || !MeshIdValid(cid))
+            return;
+        mChunks[cid]->needUpdate = true;
+        if(cid < (int)mTransparentChunks.size() && mTransparentChunks[cid])
+            mTransparentChunks[cid]->needUpdate = true;
+        AddChunkToUpdate(cid);
+    };
+    if(test.x != 0)
+        queueFace(getChunkId(Vector3(pos.x + test.x, pos.y, pos.z)));
+        if(test.y != 0)
+        queueFace(getChunkId(Vector3(pos.x, pos.y + test.y, pos.z)));
+        if(test.z != 0)
+        queueFace(getChunkId(Vector3(pos.x, pos.y, pos.z + test.z)));
+}
+
+void CraftWorld::rebuildNearestChunksNow(int id, Vector3 pos)
+{
+    WakeBuriedAround((int)pos.x, (int)pos.y, (int)pos.z);
+    if(!MeshIdValid(id))
+        return;
+    Vector3 test = SectionBorderOffset(id, (int)pos.x, (int)pos.y, (int)pos.z);
+    if(test.x == 0 && test.y == 0 && test.z == 0)
+        return;
 
     if(test.x != 0)
     {
-        temp.x +=test.x;
-
-        chunkNumber = getChunkId(temp);
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-
-        if(test.y != 0)
-        {
-            temp.y +=test.y;
-            chunkNumber = getChunkId(temp);
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-        }
-
-        if(test.z != 0)
-        {
-            temp.z +=test.z;
-            chunkNumber = getChunkId(temp);
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-        }
+        const int cid = getChunkId(Vector3(pos.x + test.x, pos.y, pos.z));
+        if(cid != -1 && cid != id)
+            RebuildFullMeshChunkNow(cid);
     }
-
-
     if(test.y != 0)
     {
-        temp = pos;
-        temp.y +=test.y;
-
-        chunkNumber = getChunkId(temp);
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-
-        if(test.z != 0)
-        {
-            temp.z +=test.z;
-            chunkNumber = getChunkId(temp);
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-        }
+        const int cid = getChunkId(Vector3(pos.x, pos.y + test.y, pos.z));
+        if(cid != -1 && cid != id)
+            RebuildFullMeshChunkNow(cid);
     }
-
     if(test.z != 0)
     {
-        temp = pos;
-        temp.z +=test.z;
-
-        chunkNumber = getChunkId(temp);
-        if(chunkNumber != -1)
-        {
-            AddChunkToUpdate(chunkNumber);
-        }
-
-        if(test.x != 0)
-        {
-            temp.x +=test.x;
-
-            chunkNumber = getChunkId(temp);
-            if(chunkNumber != -1)
-            {
-                AddChunkToUpdate(chunkNumber);
-            }
-        }
+        const int cid = getChunkId(Vector3(pos.x, pos.y, pos.z + test.z));
+        if(cid != -1 && cid != id)
+            RebuildFullMeshChunkNow(cid);
     }
 }
 
 void CraftWorld::createWorldChunkss()
 {
     createdChunksCount = 0;
+    // Only the 3x3 around the player. Meshing the whole spawn ring (36 columns
+    // at the old pad) is what left 45 KB and then aborted on the next section.
+    // ColumnWantsMesh without a frustum is that same 3x3; the rest stay as
+    // blocks and the streamer / mesher fills what the camera faces.
+    // The column under the player first, then the rest: if the heap runs out part-way, the ground
+    // they stand on is the part that must exist.
+    const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE);
+    const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE);
     for(unsigned int i = 0; i < loadedColumns.size(); i++)
+    {
+        if(loadedColumns[i] && loadedColumns[i]->cx == pcx && loadedColumns[i]->cz == pcz)
         CreateMeshesForColumn(loadedColumns[i]);
+    }
+    for(unsigned int i = 0; i < loadedColumns.size(); i++)
+    {
+        if(loadedColumns[i] && !(loadedColumns[i]->cx == pcx && loadedColumns[i]->cz == pcz)
+            && ColumnWantsMesh(loadedColumns[i]->cx, loadedColumns[i]->cz))
+            CreateMeshesForColumn(loadedColumns[i]);
+    }
+    meshPending = true;
     FetchNearestChunks();
     int meshCount = 0;
     for(unsigned int i = 0; i < mChunks.size(); i++)
@@ -12815,24 +15372,48 @@ void CraftWorld::SetAllChunksToUpdate()
     }
 }
 
-int CraftWorld::getChunkId(Vector3 pos)
+int CraftWorld::EnsureMeshAt(int x, int y, int z)
 {
     if(CHUNK_SIZE <= 0)
         return -1;
-    int x = (int)pos.x;
-    int y = (int)pos.y;
-    int z = (int)pos.z;
     if(y < 0) y = 0;
     if(y >= WORLD_HEIGHT) y = WORLD_HEIGHT - 1;
-    int cx = ChunkFloorDiv(x, CHUNK_SIZE);
-    int cy = y / CHUNK_SIZE;
-    int cz = ChunkFloorDiv(z, CHUNK_SIZE);
+    const int cx = ChunkFloorDiv(x, CHUNK_SIZE);
+    const int cy = y / CHUNK_SIZE;
+    const int cz = ChunkFloorDiv(z, CHUNK_SIZE);
+    if(cy < 0 || cy >= 16)
+        return -1;
     ChunkColumn* col = FindColumn(cx, cz);
     if(!col)
         return -1;
+    if(MeshIdValid(col->meshId[cy]))
+        return col->meshId[cy];
+
+    const int startX = cx * CHUNK_SIZE;
+    const int startY = cy * CHUNK_SIZE;
+    const int startZ = cz * CHUNK_SIZE;
+    // Placeholder only: never walk the 4096 cells here. An in-flight AdvanceMeshJob owns
+    // the shared scratch buffers; RebuildFullMeshChunkNow is what actually builds.
+    col->meshId[cy] = CreateFullMeshChunk(startX, startY, startZ, false);
     if(!MeshIdValid(col->meshId[cy]))
         return -1;
+    col->meshState[cy] = ChunkColumn::kSecMeshDirty;
+    AddNearestMeshId(col->meshId[cy]);
+    meshPending = true;
+    // Neighbours were meshed against solid stone (or the rock seal) and have their
+    // shared faces culled. Dirty them so the tunnel wall on the other side of a
+    // section seam appears without another block update.
+    DirtyNeighborMeshes(cx, cz);
+    if(cy > 0)
+        MarkSectionDirty(cx, cy - 1, cz);
+    if(cy < 15)
+        MarkSectionDirty(cx, cy + 1, cz);
     return col->meshId[cy];
+}
+
+int CraftWorld::getChunkId(Vector3 pos)
+{
+    return EnsureMeshAt((int)pos.x, (int)pos.y, (int)pos.z);
 }
 
 bool CraftWorld::ChunksEqual(Vector3 pos1, Vector3 pos2)
@@ -12867,12 +15448,25 @@ void CraftWorld::drawHudCubes(int i)
     sceGuDisable(GU_DEPTH_TEST);
     DrawSetDepthMask(true);
 
-    MatrixScale(Vector3(18,18,18));
-    MatrixAngle(Vector3(150,44.6f,0));
-
-    DrawSetCulling(true);
-    drawCubes(i,1.0f);
     DrawSetCulling(false);
+    if(i == Lever::getID())
+    {
+        // The handle occupies just two columns of the terrain tile.
+        // Face the slot directly, at the same scale as inventory items.
+        MatrixScale(Vector3(32,32,32));
+        drawHeldSwitch(i,1.0f);
+    }
+    else
+    {
+        // Ortho screen Y points down. Pitch past 180 degrees to see
+        // the top while keeping the outside of each side facing us.
+        MatrixScale(Vector3(18,18,18));
+        MatrixAngle(Vector3(210,44.6f,0));
+        const int wasCulling = sceGuGetStatus(GU_CULL_FACE);
+        sceGuEnable(GU_CULL_FACE);
+        drawCubes(i,1.0f);
+        if(!wasCulling) sceGuDisable(GU_CULL_FACE);
+    }
 
     DrawSetDepthMask(false);
     sceGuEnable(GU_DEPTH_TEST);
@@ -12903,18 +15497,59 @@ void CraftWorld::drawHand()
     DrawPlaceTexture(false);
 }
 
-void CraftWorld::drawClouds()
+void CraftWorld::drawClouds(float camX, float camZ, float scrollU)
 {
+    if(blockTypes[141].verticesBottomTop == NULL || cloudVertexCount <= 0)
+        return;
+
+    // The mesh is one repeat of the picture, with UVs baked in. Placing that repeat so a world
+    // point lands on the same texel the flat sheet used keeps the drift, and the walls move with
+    // the picture instead of sticking to the camera.
+    const float baseX = -scrollU * kCloudPeriodX;
+    const float baseZ = -240.0f;
+    const int k0 = CloudFloorDiv(camX - kCloudReach - baseX, kCloudPeriodX);
+    const int k1 = CloudFloorDiv(camX + kCloudReach - baseX, kCloudPeriodX);
+    const int m0 = CloudFloorDiv(camZ - kCloudReach - baseZ, kCloudPeriodZ);
+    const int m1 = CloudFloorDiv(camZ + kCloudReach - baseZ, kCloudPeriodZ);
+
     DrawPlaceTexture(true);
     DrawSetBlend(true);
+    sceGuTexOffset(0.0f, 0.0f);
 
-    DrawSetCulling(true);
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, 600, 0, blockTypes[141].verticesBottomTop);
+    // Outward faces are counter-clockwise, which is the winding the chunk meshes use. Drawing the
+    // outward side only is what stops the far wall and the underside of every column blending on
+    // top of the near one: that double blend was the milky, uneven look.
     DrawSetCulling(false);
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, 600, 0, blockTypes[141].verticesBottomTop);
 
+    // The sky pass leaves depth writes off, so every face of the slab was composited over every
+    // other one in submission order -- a bottom behind a wall, and a cloud behind a cloud, all
+    // blended together. That is the fighting: not two surfaces at the same depth, but no surface
+    // occluding any other. Write depth for this pass only, and discard fully transparent texels
+    // first so the unpainted part of the sheet cannot punch a hole in the terrain behind it.
+    sceGuEnable(GU_ALPHA_TEST);
+    sceGuAlphaFunc(GU_GREATER, 0x40, 0xff);
+    sceGuDepthMask(1);
+
+    for(int m = m0; m <= m1; ++m)
+    {
+        for(int k = k0; k <= k1; ++k)
+        {
+            MatrixPush();
+            MatrixTranslation(Vector3(baseX + (float)k * kCloudPeriodX, kCloudBaseY, baseZ + (float)m * kCloudPeriodZ));
+            sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, cloudVertexCount, 0, blockTypes[141].verticesBottomTop);
+            MatrixPop();
+        }
+    }
+
+    DrawSetCulling(false);
     DrawSetBlend(false);
     DrawPlaceTexture(false);
+
+    // Back to how the rest of the sky pass and the frame expect the state: no depth writes, and
+    // the alpha threshold RenderManager sets at startup.
+    sceGuDepthMask(0);
+    sceGuDisable(GU_ALPHA_TEST);
+    sceGuAlphaFunc(GU_GREATER, 0.0f, 0xff);
 }
 
 void CraftWorld::drawItems(int i)
@@ -12953,54 +15588,74 @@ void CraftWorld::drawDropItems(int i)
     DrawPlaceTexture(false);
 }
 
-void CraftWorld::drawHandItems(int i, float light)
+// Switches have block IDs and no separate item atlas entry. Compose the
+// silhouette from the active terrain pack, one texel deep like GetItemVerts.
+void CraftWorld::drawHeldSwitch(int id, float light)
 {
+    TexturesPSPVertex* out = (TexturesPSPVertex*)sceGuGetMemory(36 * sizeof(TexturesPSPVertex));
+    if(!out) return;
+    int count = 0;
+    auto strip = [&](int tile, int x, int y, int w, int h, int u, int v) {
+        const BaseBlock& b = blockTypes[tile];
+        const float left = (x-8)/16.f, right = left+w/16.f;
+        const float top = (y-8)/16.f, bottom = top+h/16.f;
+        const float s = percent/16.f;
+        const float u0 = b.upPlane_x*percent + (u+0.05f)*s, u1 = u0+(w-0.1f)*s;
+        const float v0 = b.upPlane_y*percent + (v+0.05f)*s, v1 = v0+(h-0.1f)*s;
+        const TexturesPSPVertex p[8] = {
+            {u0,v0,left,top,0}, {u1,v0,right,top,0}, {u1,v1,right,bottom,0}, {u0,v1,left,bottom,0},
+            {u0,v0,left,top,0.0625f}, {u1,v0,right,top,0.0625f},
+            {u1,v1,right,bottom,0.0625f}, {u0,v1,left,bottom,0.0625f}
+        };
+        const int faces[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
+        const int order[6] = {0,1,2,2,3,0};
+        for(int f=0; f<6; ++f)
+            for(int k=0; k<6; ++k)
+                out[count++] = p[faces[f][order[k]]];
+    };
+    if(id == Lever::getID())
+        strip(id,7,6,2,10,7,6); // item sprite only; the mount belongs to the placed block
+    else strip(id,5,6,6,4,5,6);
+
     DrawPlaceTexture(true);
     DrawSetBlend(true);
-
-    sceGuColor(GU_COLOR(light*0.75,light*0.75,light*0.75,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].addPoints, 0, itemTypes[i-250].addVertices);
-
-    DrawSetCulling(true);
-    sceGuColor(GU_COLOR(light*0.75,light*0.75,light*0.75,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].add2Points, 0, itemTypes[i-250].add2Vertices);
-    sceGuColor(GU_COLOR(light,light,light,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].points, 0, itemTypes[i-250].vertices);
     DrawSetCulling(false);
-
+    sceGuColor(GU_COLOR(light,light,light,1));
+    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, count, 0, out);
     DrawSetBlend(false);
     DrawPlaceTexture(false);
 }
 
+void CraftWorld::drawHandItems(int i, float light)
+{
+    drawFull3DItem(i, light);
+}
+
 void CraftWorld::drawFull3DItem(int i, float light)
 {
+    if(i < kItemIdBase || i >= kItemIdBase + (int)itemTypes.size()) return;
+    const BaseItem& mesh = itemTypes[i-kItemIdBase];
     DrawPlaceTexture(true);
     DrawSetBlend(true);
-
-    DrawSetCulling(false);
-
-    sceGuColor(GU_COLOR(light*0.75,light*0.75,light*0.75,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].add2Points, 0, itemTypes[i-250].add2Vertices);
-
-    DrawSetCulling(true);
-    sceGuColor(GU_COLOR(light*0.75,light*0.75,light*0.75,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].addPoints, 0, itemTypes[i-250].addVertices);
-
+    DrawSetCulling(false); // GU_CCW, all faces wound outwards
+    if(mesh.addPoints)
+    {
+        sceGuColor(GU_COLOR(light*0.75f,light*0.75f,light*0.75f,1));
+        sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
+                        mesh.addPoints, 0, mesh.addVertices);
+    }
     sceGuColor(GU_COLOR(light,light,light,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].points, 0, itemTypes[i-250].vertices);
-    DrawSetCulling(false);
-    sceGuColor(GU_COLOR(light,light,light,1));
-    sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, itemTypes[i-250].points, 0, itemTypes[i-250].vertices);
-
-    // Leave the front face on CCW, which is the winding the GU init sets once at startup and which
-    // every other draw helper here ends on (drawHandItems, drawHudItems, drawClouds). `DrawSetCulling`
-    // is not a cull toggle -- it is `sceGuFrontFace`, so it survives the call and the frame: it was
-    // ending on `true` (CW), and the held item is drawn in the middle of the world pass, so everything
-    // after it in the frame came out with the wrong facing. Holding an item in third person inverted
-    // every mob mesh drawn later in the frame and culled every triangle strip -- which is the arrows
-    // in flight, and the hotbar. One `false` here, not a per-caller patch.
-    DrawSetCulling(false);
-
+    if(mesh.add2Points)
+        sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
+                        mesh.add2Points, 0, mesh.add2Vertices);
+    else
+    {
+        // Retain a two-sided sprite if there was no memory for the caps.
+        DrawSetCulling(true);
+        sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, mesh.points, 0, mesh.vertices);
+        DrawSetCulling(false);
+        sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, mesh.points, 0, mesh.vertices);
+    }
     DrawSetBlend(false);
     DrawPlaceTexture(false);
 }
@@ -13012,6 +15667,8 @@ void CraftWorld::drawBowInHand(int stage, float light)
     drawFull3DItem(BowHeldMeshId(stage), light);
 }
 
+// Armor is an open shell. Keep depth testing and alpha cutouts, draw
+// both sides and preserve the caller's culling state and winding.
 void CraftWorld::drawArmor(int i, float light)
 {
     if(i >= 328 && i <= 331) // leather
@@ -13064,6 +15721,8 @@ void CraftWorld::drawArmor(int i, float light)
     DrawSetBlend(true);
     sceGuEnable(GU_DEPTH_TEST);
     sceGuEnable(GU_ALPHA_TEST);
+    const int wasCulling = sceGuGetStatus(GU_CULL_FACE);
+    sceGuDisable(GU_CULL_FACE);
 
     sceGuColor(GU_COLOR(light,light,light,1));
     switch(itemTypes[i-250].itemType)
@@ -13086,6 +15745,7 @@ void CraftWorld::drawArmor(int i, float light)
     break;
     }
 
+    if(wasCulling) sceGuEnable(GU_CULL_FACE);
     sceGuDisable(GU_ALPHA_TEST);
     sceGuDisable(GU_DEPTH_TEST);
     DrawSetBlend(false);
@@ -13123,23 +15783,22 @@ void CraftWorld::drawShoulder(int chestplateId, float light)
     DrawSetBlend(true);
     sceGuEnable(GU_DEPTH_TEST);
     sceGuEnable(GU_ALPHA_TEST);
+    const int wasCulling = sceGuGetStatus(GU_CULL_FACE);
+    sceGuDisable(GU_CULL_FACE);
 
     sceGuColor(GU_COLOR(light,light,light,1));
     switch(itemTypes[chestplateId-250].itemType)
     {
     case 'C':
         points = 30;
-        DrawSetCulling(false);
-        sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, points, 0, shoulderVertices);
-        DrawSetCulling(true);
         sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, points, 0, shoulderVertices);
     break;
     }
 
+    if(wasCulling) sceGuEnable(GU_CULL_FACE);
     sceGuDisable(GU_ALPHA_TEST);
     sceGuDisable(GU_DEPTH_TEST);
     DrawSetBlend(false);
-    DrawSetCulling(true);
 }
 
 void CraftWorld::drawBelly(int leggingsId, float light)
@@ -13174,21 +15833,22 @@ void CraftWorld::drawBelly(int leggingsId, float light)
     DrawSetBlend(true);
     sceGuEnable(GU_DEPTH_TEST);
     sceGuEnable(GU_ALPHA_TEST);
+    const int wasCulling = sceGuGetStatus(GU_CULL_FACE);
+    sceGuDisable(GU_CULL_FACE);
 
     sceGuColor(GU_COLOR(light,light,light,1));
     switch(itemTypes[leggingsId-250].itemType)
     {
     case 'L':
         points = 24;
-        DrawSetCulling(true);
         sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, points, 0, bellyVertices);
     break;
     }
 
+    if(wasCulling) sceGuEnable(GU_CULL_FACE);
     sceGuDisable(GU_ALPHA_TEST);
     sceGuDisable(GU_DEPTH_TEST);
     DrawSetBlend(false);
-    DrawSetCulling(true);
 }
 
 void CraftWorld::AddNearestChunk(int id)
@@ -13257,7 +15917,7 @@ void CraftWorld::FetchNearestChunks()
     }
 }
 
-void CraftWorld::drawWorld(Frustum &camFrustum, bool camUpdate)
+void CraftWorld::drawWorld(Frustum &camFrustum, bool camUpdate, const Vector3& cameraEye)
 {
     //DrawSetCulling(true);
     drawnTriangles = 0;
@@ -13296,47 +15956,33 @@ void CraftWorld::drawWorld(Frustum &camFrustum, bool camUpdate)
     sceGuDisable(GU_BLEND);
     sceGuDisable(GU_ALPHA_TEST);
 
-    int lowestDistanse = 0x7fffffff;
-    int toUpdateId = -1;
-
     if(mNearestChunksIds.empty() == false)
     {
         for(unsigned int i2 = 0; i2 != mNearestChunksIds.size(); i2++)
         {
             int i = mNearestChunksIds[i2];
             if(!MeshIdValid(i))
+            {
+                // Dropped here so the two draw passes below never see it.
+                mNearestChunksIds[i2] = mNearestChunksIds.back();
+                mNearestChunksIds.pop_back();
+                i2--;
+                if(mNearestChunksIds.empty())
+                    break;
                 continue;
+            }
 
             mTransparentChunks[i]->inFrustum = false;
 
             if(MeshInPlayerZone(mChunks[i]))
             {
-                if(mChunks[i]->trienglesCount > 0 || mTransparentChunks[i]->trienglesCount > 0 || !mChunks[i]->created)
+                if(mChunks[i]->trienglesCount > 0 || mTransparentChunks[i]->trienglesCount > 0)
                 {
-                    // The frustum test is the one place the section's own box is not quite enough: a
-                    // piston's *base* draws its arm into the cell in front of it while a stroke runs (see
-                    // StartPistonStroke), so a piston standing on a section boundary would have that arm
-                    // culled with its own section while the cell the arm is in was still on screen. One
-                    // block of margin here and only here; the box itself stays exact, because it is what
-                    // the section build and wake tests measure a section's extent with, and a margin in
-                    // any of those would move cells between sections. Note this margin is for geometry
-                    // that *reaches* past its cell -- it is not a fix for a neighbour that was never
-                    // remeshed, which is what SectionBorderOffset is about.
                     const BoundingBox& fb = mChunks[i]->bBox;
                     if(camFrustum.BoxInFrustum(fb.min.x - 1.0f, fb.min.y - 1.0f, fb.min.z - 1.0f,
                                                fb.max.x + 1.0f, fb.max.y + 1.0f, fb.max.z + 1.0f) == Frustum::Intersects)
                     {
                         mTransparentChunks[i]->inFrustum = true;
-
-                        if((!mChunks[i]->created || mChunks[i]->needUpdate) && chunksCreatedInFrameCount == 0 && meshBuildsThisFrame == 0 && (physicsBoxesThisFrame == 0 || !mChunks[i]->created))
-                        {
-                            int distance = SectionMeshPriority(mChunks[i]->chunkStartX, mChunks[i]->chunkStartY, mChunks[i]->chunkStartZ);
-                            if(distance < lowestDistanse)
-                            {
-                                lowestDistanse = distance;
-                                toUpdateId = i;
-                            }
-                        }
                     }
                 }
             }
@@ -13355,11 +16001,8 @@ void CraftWorld::drawWorld(Frustum &camFrustum, bool camUpdate)
         }
     }
 
-    if(toUpdateId != -1)
-    {
-        chunksCreatedInFrameCount++;
-        RebuildFullMeshChunk(toUpdateId);
-    }
+    // ChunkPSPVertex packs UVs in 1/16384 units; scale by 2 so 16384/32768 * 2 = 1.0 exact.
+    sceGuTexScale(2.0f, 2.0f);
 
     if(mNearestChunksIds.empty() == false)
     {
@@ -13368,7 +16011,7 @@ void CraftWorld::drawWorld(Frustum &camFrustum, bool camUpdate)
             int i = mNearestChunksIds[i2];
             if(mTransparentChunks[i]->inFrustum == true && mChunks[i]->trienglesCount > 0)
             {
-                mChunks[i]->drawChunk();
+                mChunks[i]->drawChunk(camFrustum, cameraEye);
                 drawnTriangles += mChunks[i]->trienglesCount;
             }
         }
@@ -13390,12 +16033,14 @@ void CraftWorld::drawWorld(Frustum &camFrustum, bool camUpdate)
             {
                 if(mTransparentChunks[i]->inFrustum == true)
                 {
-                    mTransparentChunks[i]->drawChunk();
+                    mTransparentChunks[i]->drawChunk(camFrustum, cameraEye);
                     drawnTriangles += mTransparentChunks[i]->trienglesCount;
                 }
             }
         }
     }
+
+    sceGuTexScale(1.0f, 1.0f);
 
     sceGuDisable(GU_BLEND);
     sceGuDisable(GU_ALPHA_TEST);
@@ -13410,25 +16055,28 @@ void CraftWorld::UpdatePlayerZoneBB(Vector3 playerPosition)
 {
     playerPos = playerPosition;
     int hv = EffectiveViewDistance();
-    int vv = mainOptions.verticalViewDistance;
+    // Always keep full vertical height in the zone so flying high in Creative
+    // never clips terrain below (Vertical Render setting removed).
+    int vv = 6;
+    const int maxV = MaxViewDistance();
     if(hv < 1) hv = 1;
-    if(vv < 1) vv = 1;
+    if(hv > maxV) hv = maxV;
     int cs = CHUNK_SIZE > 0 ? CHUNK_SIZE : 16;
     playerZoneSize = Vector3((float)(cs * hv), (float)(cs * vv), (float)(cs * hv));
     playerZoneBB = BoundingBox(Vector3(playerPosition.x - playerZoneSize.x,playerPosition.y - playerZoneSize.y,playerPosition.z - playerZoneSize.z),Vector3(playerPosition.x + playerZoneSize.x,playerPosition.y + playerZoneSize.y,playerPosition.z + playerZoneSize.z));
+    UnmeshHiddenColumns();
     if(CHUNK_SIZE > 0)
     {
         int pcx = ChunkFloorDiv((int)playerPosition.x, CHUNK_SIZE);
         int pcz = ChunkFloorDiv((int)playerPosition.z, CHUNK_SIZE);
         int pcy = (int)playerPosition.y / CHUNK_SIZE;
-        // The zone box is chunk aligned on every axis, so sections only enter it when the
-        // player crosses a section boundary; vertical crossings (digging down, falling,
-        // pillaring) must refetch too or sections below/above never get drawn again.
-        if(pcx != meshWatchCx || pcz != meshWatchCz || pcy != meshWatchCy)
+        static int sLastZoneHv = -1;
+        if(pcx != meshWatchCx || pcz != meshWatchCz || pcy != meshWatchCy || hv != sLastZoneHv)
         {
             meshWatchCx = pcx;
             meshWatchCz = pcz;
             meshWatchCy = pcy;
+            sLastZoneHv = hv;
             meshPending = true;
             FetchNearestChunks();
         }
@@ -13492,19 +16140,8 @@ void CraftWorld::UpdateClockTexture()
     if(lastClockFrame != clockFrame)
     {
         lastClockFrame = clockFrame;
-        int frameSize = TextureManager::Instance()->getWidth(textureItemsId)/16;
-
-        TextureManager* tm = TextureManager::Instance();
-        for(int i = 0; i < frameSize; i++)
-        {
-            for(int j = 0; j < frameSize; j++)
-            {
-                tm->setPixelRaw(frameSize*6+i, frameSize*4+j,
-                                tm->getPixelRaw(i, lastClockFrame*frameSize+j, textureClockId),
-                                textureItemsId);
-            }
-        }
-        tm->FlushTexelRegion(frameSize*6, frameSize*4, frameSize*7-1, frameSize*5-1, textureItemsId);
+        int frames=StripFrames(TextureManager::Instance(),textureClockId);
+        CopyPackFrame(textureItemsId,6,4,textureClockId,lastClockFrame*frames/30,-1);
     }
 }
 
@@ -13540,19 +16177,8 @@ void CraftWorld::ApplyTextureAnimation()
     {
         lastCompassFrame = (int)compassFrame;
 
-        int frameSize = TextureManager::Instance()->getWidth(textureItemsId)/16;
-
-        TextureManager* tm = TextureManager::Instance();
-        for(int i = 0; i < frameSize; i++)
-        {
-            for(int j = 0; j < frameSize; j++)
-            {
-                tm->setPixelRaw(frameSize*6+i, frameSize*3+j,
-                                tm->getPixelRaw(i, lastCompassFrame*frameSize+j, textureCompassId),
-                                textureItemsId);
-            }
-        }
-        tm->FlushTexelRegion(frameSize*6, frameSize*3, frameSize*7-1, frameSize*4-1, textureItemsId);
+        int frames=StripFrames(TextureManager::Instance(),textureCompassId);
+        CopyPackFrame(textureItemsId,6,3,textureCompassId,lastCompassFrame*frames/16,-1);
     }
     MC_PERF_PHASE_END(kPhAnim);
 }
@@ -13565,120 +16191,55 @@ void CraftWorld::UpdateWorldAnimation(float dt)
 
         if(animationTimer >= animationTimerEnd) // every 0.075 secs
         {
-            int waterFrameSize = TextureManager::Instance()->getWidth(textureWaterAnimationId);
-            if(waterFrameSize > 16)
-                return;
-
-            animationTimer = 0.0f; // zeroize timer
-            animationWaterFrame += 1; // go to the next water frame
-            if(animationWaterFrame >= TextureManager::Instance()->getHeight(textureWaterAnimationId)/TextureManager::Instance()->getWidth(textureWaterAnimationId)) // if all frames passed
-            {
-                animationWaterFrame = 0; // zeroize frames
+            animationTimer=0;
+            TextureManager* tm=TextureManager::Instance();
+            animationWaterFrame=(animationWaterFrame+1)%StripFrames(tm,textureWaterAnimationId);
+            animationFireFrame=(animationFireFrame+1)%StripFrames(tm,textureFireAnimationId);
+            animationPortalFrame=(animationPortalFrame+1)%StripFrames(tm,texturePortalAnimationId);
+            int lavaFrames=StripFrames(tm,textureLavaAnimationId);
+            if(lavaFrames<2)animationLavaFrame=0;
+            else{
+                if(animationLavaFrame>=lavaFrames-1)animationLavaStep=false;
+                if(animationLavaFrame<=0)animationLavaStep=true;
+                animationLavaFrame+=animationLavaStep?1:-1;
             }
-
-            if(animationLavaFrame >= TextureManager::Instance()->getHeight(textureLavaAnimationId)/TextureManager::Instance()->getWidth(textureLavaAnimationId)-1)
-            {
-                animationLavaStep = false;
-            }
-            if(animationLavaFrame == 0)
-            {
-                animationLavaStep = true;
-            }
-
-            if(animationLavaStep == true)
-            {
-                animationLavaFrame += 1;
-            }
-            else
-            {
-                animationLavaFrame -= 1;
-            }
-
-			animationFireFrame += 1; // go to the next water frame
-			if (animationFireFrame >= TextureManager::Instance()->getHeight(textureFireAnimationId) / TextureManager::Instance()->getWidth(textureFireAnimationId)) // if all frames passed
-			{
-				animationFireFrame = 0; // zeroize frames
-			}
-
-			// The portal loop, 0..31. Guarded on a usable width because unlike water and lava this
-			// strip is a newer file: a texture pack that predates it has no portal.png, and dividing
-			// by a zero width would take the whole animation tick down with it.
-			const int portalTexW = TextureManager::Instance()->getWidth(texturePortalAnimationId);
-			if(portalTexW > 0)
-			{
-				animationPortalFrame += 1;
-				if(animationPortalFrame >= TextureManager::Instance()->getHeight(texturePortalAnimationId) / portalTexW)
-				{
-					animationPortalFrame = 0;
-				}
-			}
-			else
-			{
-				animationPortalFrame = 0;
-			}
-
-            // Copy the current water/lava/fire frame into the terrain atlas (tiles 14,15 /
-            // 15,15 / 13,15) as whole 32-bit texels. Water and lava force their alpha.
-            TextureManager* tm = TextureManager::Instance();
-            const int fs = waterFrameSize;
-            // When mip texturing is off, the half-size atlas is never bound, so copying into it and
-            // flushing its dcache range is pure waste -- on the one path that runs ~13 times a second.
-            const bool updateMips = (mainOptions.mipMapTexturing == true);
-            const int waterRow = animationWaterFrame * fs;
-            const int lavaRow = animationLavaFrame * fs;
-            const int fireRow = animationFireFrame * fs;
-            for(int i = 0; i < fs; i++)
-            {
-                for(int j = 0; j < fs; j++)
-                {
-                    unsigned int water = (tm->getPixelRaw(i, waterRow + j, textureWaterAnimationId) & 0x00FFFFFFu) | (184u << 24);
-                    unsigned int lava = (tm->getPixelRaw(i, lavaRow + j, textureLavaAnimationId) & 0x00FFFFFFu) | (255u << 24);
-                    unsigned int fire = tm->getPixelRaw(i, fireRow + j, textureFireAnimationId);
-
-                    tm->setPixelRaw(fs*14+i, fs*15+j, water, textureTerrainId);
-                    tm->setPixelRaw(fs*15+i, fs*15+j, lava, textureTerrainId);
-                    tm->setPixelRaw(fs*13+i, fs*15+j, fire, textureTerrainId);
-
-                    // half-size mip atlas: same tiles at 8px
-                    if(updateMips && i < 8 && j < 8)
-                    {
-                        tm->setPixelRaw(8*14+i, 8*15+j, water, textureTerrainMipsId);
-                        tm->setPixelRaw(8*15+i, 8*15+j, lava, textureTerrainMipsId);
-                        tm->setPixelRaw(8*13+i, 8*15+j, fire, textureTerrainMipsId);
-                    }
-                }
-            }
-			tm->FlushTexelRegion(fs*13, fs*15, fs*16-1, fs*16-1, textureTerrainId);
-            if(updateMips)
-                tm->FlushTexelRegion(8*13, 8*15, 8*16-1, 8*16-1, textureTerrainMipsId);
-
-            // The portal, at tile (15,8) -- the one tile every shipped pack leaves empty, which is why
-            // it was chosen. Its alpha is kept as authored: the vanilla swirl is translucent, and
-            // forcing it opaque would turn the portal into a solid purple wall.
-            if(portalTexW > 0)
-            {
-                const int portalRow = animationPortalFrame * fs;
-                for(int i = 0; i < fs; i++)
-                {
-                    for(int j = 0; j < fs; j++)
-                    {
-                        unsigned int portal = tm->getPixelRaw(i, portalRow + j, texturePortalAnimationId);
-                        tm->setPixelRaw(fs*15+i, fs*8+j, portal, textureTerrainId);
-                        if(updateMips && i < 8 && j < 8)
-                            tm->setPixelRaw(8*15+i, 8*8+j, portal, textureTerrainMipsId);
-                    }
-                }
-                tm->FlushTexelRegion(fs*15, fs*8, fs*16-1, fs*9-1, textureTerrainId);
-                if(updateMips)
-                    tm->FlushTexelRegion(8*15, 8*8, 8*16-1, 8*9-1, textureTerrainMipsId);
-            }
+            CopyTerrainFrames(*this,mainOptions.mipMapTexturing);
         }
     }
 }
 
+// Natural placement only. Keep eggs, breeding, spawners, saved mobs and
+// scripted encounters independent of the distance from the current player.
+bool CraftWorld::NaturalSpawnRange(int x, int z)
+{
+    const int radius = mainOptions.horizontalViewDistance <= 1 ? 16 : 24;
+    const float dx = x + .5f - playerPos.x;
+    const float dz = z + .5f - playerPos.z;
+    return dx*dx + dz*dz >= radius*radius && ColumnLoadedAt(x,z);
+}
+
 void CraftWorld::SpawnMobs(float dt)
 {
+    TickCages(dt);
+    if(dimension==1){ UpdateNetherSpawns(dt); return; }
     MaintainPassiveHerd(dt);
+    // Keep the regular night encounters within reach. The extra, distant
+    // spawns below still use the ring beyond the mob draw distance.
+    auto surfaceSpot = [&](int& x,int& y,int& z) -> bool {
+        const int radius = mainOptions.horizontalViewDistance <= 1 ? 22 : 34;
+        for(int attempt=0; attempt<12; ++attempt)
+        {
+            const int dx = rand()%(2*radius+1) - radius;
+            const int dz = rand()%(2*radius+1) - radius;
+            if(dx*dx+dz*dz > radius*radius) continue;
+            x = (int)playerPos.x + dx;
+            z = (int)playerPos.z + dz;
+            if(!NaturalSpawnRange(x,z)) continue;
+            y = groundHeightWater(x,z);
+            if(MobSpawnSpotOk(x,y,z,true)) return true;
+        }
+        return false;
+    };
     spawnZombiesTimer += dt;
     if(spawnZombiesTimer > 15.0f)
     {
@@ -13687,22 +16248,16 @@ void CraftWorld::SpawnMobs(float dt)
         {
             if(rand() % 50 <= 26+(24*mZombies.empty()) && mZombies.size() < 4 && CanSpawnHostile())
             {
-                float spawnX = 0;
-                float spawnY = 0;
-                float spawnZ = 0;
-
-                rand() % 2 == 0 ? spawnX = playerPos.x-8-rand() % 18 : spawnX = playerPos.x+8+rand() % 18;
-                rand() % 2 == 0 ? spawnZ = playerPos.z-8-rand() % 18 : spawnZ = playerPos.z+8+rand() % 18;
-
-                spawnY = groundHeightWater(spawnX,spawnZ);
-
-                if(BlockFinalLight(spawnX,spawnY,spawnZ) < 0.25f) // spawn only at black areas
+                int x,y,z;
+                if(surfaceSpot(x,y,z))
                 {
-                    if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
+                    SpawnZombie(x+.5f,y+1.8f,z+.5f);
+                    wasSpawned = true;
+                    if(CanSpawnHostile() && mZombies.size() < 4 && NaturalSpawnRange(x+2,z+2))
                     {
-                        SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                        SpawnZombie(spawnX+2.5f,groundHeightWater(spawnX+2.0f,spawnZ+2.0f)+1.8f,spawnZ+2.5f);
-                        wasSpawned = true;
+                        int adjacent = groundHeightWater(x+2,z+2);
+                        if(MobSpawnSpotOk(x+2,adjacent,z+2,true))
+                            SpawnZombie(x+2.5f,adjacent+1.8f,z+2.5f);
                     }
                 }
             }
@@ -13724,6 +16279,7 @@ void CraftWorld::SpawnMobs(float dt)
                     for(spawnX = playerPos.x-26; spawnX <= playerPos.x-16; spawnX++)
                     {
                         spawnZ = playerPos.z-1+rand()%3;
+                        if(!NaturalSpawnRange((int)spawnX,(int)spawnZ)) continue;
                         spawnY = groundHeightFromBottom(spawnX,playerPos.y-5,spawnZ);
                         if(spawnY != -1)
                         {
@@ -13734,10 +16290,7 @@ void CraftWorld::SpawnMobs(float dt)
                                     if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
                                     {
                                         SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        if(rand() % 5 == 0)
-                                        {
-                                            SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        }
+
                                         wasSpawned = true;
                                         break;
                                     }
@@ -13753,6 +16306,7 @@ void CraftWorld::SpawnMobs(float dt)
                     for(spawnX = playerPos.x+16; spawnX <= playerPos.x+26; spawnX++)
                     {
                         spawnZ = playerPos.z-1+rand()%3;
+                        if(!NaturalSpawnRange((int)spawnX,(int)spawnZ)) continue;
                         spawnY = groundHeightFromBottom(spawnX,playerPos.y-5,spawnZ);
                         if(spawnY != -1)
                         {
@@ -13763,10 +16317,7 @@ void CraftWorld::SpawnMobs(float dt)
                                     if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
                                     {
                                         SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        if(rand() % 5 == 0)
-                                        {
-                                            SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        }
+
                                         wasSpawned = true;
                                         break;
                                     }
@@ -13778,10 +16329,11 @@ void CraftWorld::SpawnMobs(float dt)
 
                 if(side == 2)
                 {
-                    spawnX = playerPos.z;
+                    spawnX = playerPos.x;
                     for(spawnZ = playerPos.z+16; spawnZ <= playerPos.z+26; spawnZ++)
                     {
                         spawnX = playerPos.x-1+rand()%3;
+                        if(!NaturalSpawnRange((int)spawnX,(int)spawnZ)) continue;
                         spawnY = groundHeightFromBottom(spawnX,playerPos.y-5,spawnZ);
                         if(spawnY != -1)
                         {
@@ -13792,10 +16344,7 @@ void CraftWorld::SpawnMobs(float dt)
                                     if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
                                     {
                                         SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        if(rand() % 5 == 0)
-                                        {
-                                            SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        }
+
                                         wasSpawned = true;
                                         break;
                                     }
@@ -13807,10 +16356,11 @@ void CraftWorld::SpawnMobs(float dt)
 
                 if(side == 3)
                 {
-                    spawnX = playerPos.z;
+                    spawnX = playerPos.x;
                     for(spawnZ = playerPos.z-26; spawnZ <= playerPos.z-16; spawnZ++)
                     {
                         spawnX = playerPos.x-1+rand()%3;
+                        if(!NaturalSpawnRange((int)spawnX,(int)spawnZ)) continue;
                         spawnY = groundHeightFromBottom(spawnX,playerPos.y-5,spawnZ);
                         if(spawnY != -1)
                         {
@@ -13821,10 +16371,7 @@ void CraftWorld::SpawnMobs(float dt)
                                     if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
                                     {
                                         SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        if(rand() % 5 == 0)
-                                        {
-                                            SpawnZombie(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                                        }
+
                                         wasSpawned = true;
                                         break;
                                     }
@@ -13852,32 +16399,15 @@ void CraftWorld::SpawnMobs(float dt)
         {
             if(rand() % 50 <= 27-mCreepers.size()*1.5f && mCreepers.size() < 4 && CanSpawnHostile())
             {
-                float spawnX = 0;
-                float spawnY = 0;
-                float spawnZ = 0;
-
-                if(rand() % 4 != 0)
+                int x,y,z;
+                if(surfaceSpot(x,y,z))
                 {
-                    rand() % 2 == 0 ? spawnX = playerPos.x-20-rand() % 14 : spawnX = playerPos.x+20+rand() % 14;
-                    rand() % 2 == 0 ? spawnZ = playerPos.z-20-rand() % 14 : spawnZ = playerPos.z+20+rand() % 14;
-                }
-                else
-                {
-                    rand() % 2 == 0 ? spawnX = playerPos.x-8-rand() % 16 : spawnX = playerPos.x+8+rand() % 16;
-                    rand() % 2 == 0 ? spawnZ = playerPos.z-8-rand() % 16 : spawnZ = playerPos.z+8+rand() % 16;
-                }
-
-                spawnY = groundHeightWater(spawnX,spawnZ);
-
-                if(BlockFinalLight(spawnX,spawnY,spawnZ) < 0.25f) // spawn only at black areas
-                {
-                    if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
+                    SpawnCreeper(x+.5f,y+1.8f,z+.5f);
+                    if(rand()%4 == 0 && CanSpawnHostile() && mCreepers.size() < 4 && NaturalSpawnRange(x+2,z+2))
                     {
-                        SpawnCreeper(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                        if(rand() % 4 == 0)
-                        {
-                            SpawnCreeper(spawnX+2.5f,groundHeightWater(spawnX+2.0f,spawnZ+2.0f)+1.8f,spawnZ+2.5f);
-                        }
+                        int adjacent = groundHeightWater(x+2,z+2);
+                        if(MobSpawnSpotOk(x+2,adjacent,z+2,true))
+                            SpawnCreeper(x+2.5f,adjacent+1.8f,z+2.5f);
                     }
                 }
             }
@@ -13904,32 +16434,15 @@ void CraftWorld::SpawnMobs(float dt)
         {
             if(rand() % 50 <= 30-mSpiders.size()*1.5f && mSpiders.size() < 5 && CanSpawnHostile())
             {
-                float spawnX = 0;
-                float spawnY = 0;
-                float spawnZ = 0;
-
-                if(rand() % 4 != 0)
+                int x,y,z;
+                if(surfaceSpot(x,y,z))
                 {
-                    rand() % 2 == 0 ? spawnX = playerPos.x-20-rand() % 14 : spawnX = playerPos.x+20+rand() % 14;
-                    rand() % 2 == 0 ? spawnZ = playerPos.z-20-rand() % 14 : spawnZ = playerPos.z+20+rand() % 14;
-                }
-                else
-                {
-                    rand() % 2 == 0 ? spawnX = playerPos.x-8-rand() % 16 : spawnX = playerPos.x+8+rand() % 16;
-                    rand() % 2 == 0 ? spawnZ = playerPos.z-8-rand() % 16 : spawnZ = playerPos.z+8+rand() % 16;
-                }
-
-                spawnY = groundHeightWater(spawnX,spawnZ);
-
-                if(BlockFinalLight(spawnX,spawnY,spawnZ) < 0.25f) // spawn only at black areas
-                {
-                    if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
+                    SpawnSpider(x+.5f,y+1.6f,z+.5f);
+                    if(rand()%3 == 0 && CanSpawnHostile() && mSpiders.size() < 5 && NaturalSpawnRange(x+2,z+2))
                     {
-                        SpawnSpider(spawnX+0.5f,spawnY+1.6f,spawnZ+0.5f);
-                        if(rand() % 3 == 0)
-                        {
-                            SpawnSpider(spawnX+2.5f,groundHeightWater(spawnX+2.0f,spawnZ+2.0f)+1.6f,spawnZ+2.5f);
-                        }
+                        int adjacent = groundHeightWater(x+2,z+2);
+                        if(MobSpawnSpotOk(x+2,adjacent,z+2,true))
+                            SpawnSpider(x+2.5f,adjacent+1.6f,z+2.5f);
                     }
                 }
             }
@@ -13953,29 +16466,10 @@ void CraftWorld::SpawnMobs(float dt)
         {
             if(rand() % 50 <= 24-mSkeletons.size()*2 && mSkeletons.size() < 4 && CanSpawnHostile())
             {
-                float spawnX = 0;
-                float spawnY = 0;
-                float spawnZ = 0;
-
-                if(rand() % 4 != 0)
+                int x,y,z;
+                if(surfaceSpot(x,y,z))
                 {
-                    rand() % 2 == 0 ? spawnX = playerPos.x-20-rand() % 14 : spawnX = playerPos.x+20+rand() % 14;
-                    rand() % 2 == 0 ? spawnZ = playerPos.z-20-rand() % 14 : spawnZ = playerPos.z+20+rand() % 14;
-                }
-                else
-                {
-                    rand() % 2 == 0 ? spawnX = playerPos.x-8-rand() % 16 : spawnX = playerPos.x+8+rand() % 16;
-                    rand() % 2 == 0 ? spawnZ = playerPos.z-8-rand() % 16 : spawnZ = playerPos.z+8+rand() % 16;
-                }
-
-                spawnY = groundHeightWater(spawnX,spawnZ);
-
-                if(BlockFinalLight(spawnX,spawnY,spawnZ) < 0.25f) // spawn only at black areas
-                {
-                    if(spawnY != -1 && spawnY < WORLD_HEIGHT && spawnX < worldLimit && spawnZ < worldLimit && spawnY > 0 && spawnX > 0 && spawnZ > 0)
-                    {
-                        SpawnSkeleton(spawnX+0.5f,spawnY+1.8f,spawnZ+0.5f);
-                    }
+                    SpawnSkeleton(x+.5f,y+1.8f,z+.5f);
                 }
             }
         }
@@ -14003,7 +16497,7 @@ void CraftWorld::SpawnMobs(float dt)
                     else    SpawnCow(spawnX+0.5f,spawnY+2.0f,spawnZ+0.5f);
                     // second one next to it only if that spot is also clear
                     int x2 = spawnX + 2, z2 = spawnZ + 2;
-                    int y2 = ColumnLoadedAt(x2, z2) ? groundHeightWater(x2, z2) : -1;
+                    int y2 = NaturalSpawnRange(x2, z2) ? groundHeightWater(x2, z2) : -1;
                     if(y2 > 0 && MobSpawnSpotOk(x2, y2, z2, false))
                     {
                         if(pig) SpawnPig(x2+0.5f,y2+2.0f,z2+0.5f);
@@ -14027,7 +16521,7 @@ void CraftWorld::SpawnMobs(float dt)
                 {
                     SpawnSheep(spawnX+0.5f,spawnY+2.0f,spawnZ+0.5f);
                     int x2 = spawnX + 2, z2 = spawnZ + 2;
-                    int y2 = ColumnLoadedAt(x2, z2) ? groundHeightWater(x2, z2) : -1;
+                    int y2 = NaturalSpawnRange(x2, z2) ? groundHeightWater(x2, z2) : -1;
                     if(y2 > 0 && MobSpawnSpotOk(x2, y2, z2, false))
                         SpawnSheep(x2+0.5f,y2+2.0f,z2+0.5f);
                 }
@@ -14049,7 +16543,7 @@ void CraftWorld::SpawnMobs(float dt)
                 {
                     SpawnChicken(spawnX+0.5f,spawnY+2.0f,spawnZ+0.5f);
                     int x2 = spawnX + 1, z2 = spawnZ + 1;
-                    int y2 = ColumnLoadedAt(x2, z2) ? groundHeightWater(x2, z2) : -1;
+                    int y2 = NaturalSpawnRange(x2, z2) ? groundHeightWater(x2, z2) : -1;
                     if(y2 > 0 && MobSpawnSpotOk(x2, y2, z2, false))
                         SpawnChicken(x2+0.5f,y2+2.0f,z2+0.5f);
                 }
@@ -14131,6 +16625,7 @@ bool CraftWorld::FindMobSpawnSpot(int& outX, int& outY, int& outZ, bool needDark
             continue;
         int x = (int)playerPos.x + dx;
         int z = (int)playerPos.z + dz;
+        if(!NaturalSpawnRange(x,z)) continue;
         if(CHUNK_SIZE <= 0)
             return false;
         ChunkColumn* col = FindColumn(ChunkFloorDiv(x, CHUNK_SIZE), ChunkFloorDiv(z, CHUNK_SIZE));
@@ -14139,10 +16634,24 @@ bool CraftWorld::FindMobSpawnSpot(int& outX, int& outY, int& outZ, bool needDark
         int y = groundHeightWater(x, z);
         if(y <= 0)
             continue;
-        if(!MobSpawnSpotOk(x, y, z, needDark))
+        // The first solid from the sky can be a roof or canopy. Walk down to
+        // real ground so a mob is not dropped from 30 blocks up.
+        int stand = -1;
+        int lo = y - 20;
+        if(lo < 2)
+            lo = 2;
+        for(int ty = y; ty >= lo; ty--)
+        {
+            if(MobSpawnSpotOk(x, ty, z, needDark))
+            {
+                stand = ty;
+                break;
+            }
+        }
+        if(stand < 0)
             continue;
         outX = x;
-        outY = y;
+        outY = stand;
         outZ = z;
         return true;
     }
@@ -14169,8 +16678,23 @@ void CraftWorld::SpawnStartAnimals(int cowPairs, int sheepPairs)
                 int x = genMinX + 20 + rand() % spanX;
                 int z = genMinZ + 20 + rand() % spanZ;
                 int y = groundHeightWater(x, z);
-                if(y <= 0 || !MobSpawnSpotOk(x, y, z, false))
+                if(y <= 0)
                     continue;
+                int stand = -1;
+                int lo = y - 20;
+                if(lo < 2)
+                    lo = 2;
+                for(int ty = y; ty >= lo; ty--)
+                {
+                    if(MobSpawnSpotOk(x, ty, z, false))
+                    {
+                        stand = ty;
+                        break;
+                    }
+                }
+                if(stand < 0)
+                    continue;
+                y = stand;
                 if(kind == 0)      SpawnCow(x + 0.5f, y + 2.0f, z + 0.5f);
                 else if(kind == 1) SpawnSheep(x + 0.5f, y + 2.0f, z + 0.5f);
                 else if(kind == 2) SpawnPig(x + 0.5f, y + 2.0f, z + 0.5f);
@@ -14196,60 +16720,25 @@ void CraftWorld::UpdateWorldProcesses(float dt)
     const unsigned int processStartUs = sceKernelGetSystemTimeLow();
     streamOpsThisFrame = 0;
     streamTickTimer += dt;
+    // Stream + mesh share ~7 ms. 12 ms generate plus 8 ms mesh on the same
+    // frame is why new ground lagged the player until it appeared.
+    const unsigned int kProcessBudgetUs = 7000u;
     if(streamTickTimer >= gStreamNextDelay)
     {
         streamTickTimer = 0.0f;
-        UpdateStreaming();
+        UpdateStreaming(kProcessBudgetUs);
     }
-    // How long this frame may spend building geometry.
-    //
-    // 4 ms when the frame is already streaming, or the previous one was heavy: that is the hitch, and
-    // mesh time must not be piled on it. 8 ms when the frame is quiet and the heap is not the thing
-    // running out. The sections are ones that were going to be built anyway -- this only spends idle
-    // time on the nearest visible one, so new ground draws in over fewer frames without a larger worst
-    // frame. Below ~1.5 MB free the nether stays on the slow rate; allocating meshes any faster there
-    // is how it runs out of memory.
-    const bool quietMeshFrame = (streamOpsThisFrame == 0)
-        && (lastProcessUs <= 14000u)
-        && (HeapFreeKB() > 1536);
-    const unsigned int meshBudgetUs = quietMeshFrame ? 8000u : 4000u;
-    const unsigned int meshBudgetStart = sceKernelGetSystemTimeLow();
+    unsigned int afterStreamUs = sceKernelGetSystemTimeLow();
+    const unsigned int streamUsed = afterStreamUs - processStartUs;
+    // Keep small mesh slices moving while streaming. If a load or generation
+    // step already took most of a frame, defer the mesh instead of adding 4.5 ms.
+    const unsigned int combinedUs = 9500u;
+    unsigned int meshBudgetUs = streamUsed < combinedUs ? combinedUs - streamUsed : 0u;
+    if(meshBudgetUs > 6500u)
+        meshBudgetUs = 6500u;
 
-    // The section rebuild in flight gets this frame's slice before anything else can ask for one, and
-    // `meshBuildsThisFrame` stays set for as long as it runs so every drain below keeps its hands off
-    // the caches the job is walking against. See RequestMeshRebuild.
-    if(meshJobKind != kMeshJobNone)
-    {
-        MC_PERF_PHASE_BEGIN(kPhMeshJob);
-        bool jobDone = AdvanceMeshJob(meshBudgetUs);
-        MC_PERF_PHASE_END(kPhMeshJob);
-        // A finished job releases the frame's rebuild claim here, not at the end of drawWorld. Otherwise
-        // the scan below -- what gives a freshly loaded column its first mesh -- waits out the rest of
-        // this frame, which is the gap that leaves new ground untextured after the column has arrived.
-        meshBuildsThisFrame = jobDone ? 0 : 1;
-    }
     meshIdleTimer += dt;
-    // The zone scan is the safety net for sections that never got geometry. Streaming no longer spends
-    // the whole frame, so the scan does not have to wait 0.08 s between sections: one section is still
-    // all it enqueues, and that section is a sliced job.
-    if(meshPending && meshBuildsThisFrame == 0)
-    {
-        meshIdleTimer = 0.0f;
-        MC_PERF_PHASE_BEGIN(kPhMeshTick);
-        TryMeshOneSection();
-        MC_PERF_PHASE_END(kPhMeshTick);
-
-        // The scan only queues the job. If this frame has not already spent its mesh budget, walk the
-        // first slice now so the new section does not sit invisible for an extra frame.
-        unsigned int meshUsed = (unsigned int)((int)sceKernelGetSystemTimeLow() - (int)meshBudgetStart);
-        if(meshJobKind != kMeshJobNone && meshUsed + 2000u < meshBudgetUs)
-        {
-            MC_PERF_PHASE_BEGIN(kPhMeshJob);
-            bool jobDone = AdvanceMeshJob(meshBudgetUs - meshUsed);
-            MC_PERF_PHASE_END(kPhMeshJob);
-            meshBuildsThisFrame = jobDone ? 0 : 1;
-        }
-    }
+    StepMeshScheduler(meshBudgetUs);
     if(meshBuildsThisFrame == 0 && physicsBoxesThisFrame == 0 && streamOpsThisFrame == 0)
     {
         MC_PERF_PHASE_BEGIN(kPhUnmeshed);
@@ -14293,7 +16782,10 @@ void CraftWorld::UpdateWorldProcesses(float dt)
             {
                 unsigned int afterHash = HashSectionBlocks(mChunks[growId]->chunkStartX, mChunks[growId]->chunkStartY, mChunks[growId]->chunkStartZ);
                 if(beforeHash != afterHash)
+                {
                     mChunks[growId]->needUpdate = true;
+                    meshPending = true;
+                }
             }
 
             updatingChunksPosition += 1;
@@ -14305,23 +16797,8 @@ void CraftWorld::UpdateWorldProcesses(float dt)
         }
     }
 
-    updateFastChunkTimer += dt;
-    if(updateFastChunkTimer >= 0.05f)
-    {
-        updateFastChunkTimer -= 0.05f;
-
-        if(toFastUpdate.empty() == false)
-        {
-            if(sSkipQueuedRebuilds <= 0 && meshBuildsThisFrame == 0 && physicsBoxesThisFrame == 0)
-            {
-                unsigned int o = 0;
-                MC_PERF_INC(kFastDrained);
-                RebuildFullMeshChunk(toFastUpdate[o]);
-                toFastUpdate.erase(toFastUpdate.begin());
-            }
-        }
-    }
-
+    if(sSkipQueuedRebuilds <= 0 && meshBuildsThisFrame == 0 && physicsBoxesThisFrame < 2)
+        DrainPendingPhysics();
     if(sSkipQueuedRebuilds <= 0 && meshBuildsThisFrame == 0 && physicsBoxesThisFrame == 0)
         ProcessQueuedLightArea();
 
@@ -14332,82 +16809,8 @@ void CraftWorld::UpdateWorldProcesses(float dt)
         fetchNearestChunksTimer = 0.0f;
     }
 
-    // The queued rebuilds drain every frame now, paced by the job rather than by a clock.
-    //
-    // This used to wait 0.21 s between drains (0.18 at view 4), which is a throttle from when a rebuild
-    // was a synchronous ~30 ms walk that had to be kept off the frame. A rebuild is a job spread over
-    // frames now (see RequestMeshRebuild), so the frame is already bounded by the job's own 4 ms slice
-    // and `meshBuildsThisFrame` is what refuses a second one. All the timer did was idle through the
-    // frames between one job finishing and the next one starting.
-    //
-    // The cost of that idle time is visible from the player's seat, because this drain is one of the two
-    // paths a freshly streamed section takes to get geometry (the other is the nearest-visible pick in
-    // drawWorld, gated on the same counter). Measured with the nether probe at `mesh/s full=5`: one
-    // section every 0.21 s, so a column that has just loaded -- two or three sections -- stands there
-    // untextured for half a second and a row of them for two and a half. Breaking a block dirties its
-    // section directly and jumps that queue, which is why touching the world made the rest appear.
-    //
-    // Draining per frame spends the same slice per frame it always did; it simply stops idling through
-    // two thirds of them. Throughput rises to whatever the job length allows, at no extra per-frame cost.
     MC_PERF_PHASE_END(kPhSim);
     chunksCreatedInFrameCount = 0;
-
-    if(toUpdate.empty() == false)
-    {
-        if(sSkipQueuedRebuilds <= 0 && meshBuildsThisFrame == 0 && physicsBoxesThisFrame == 0)
-        {
-            MC_PERF_PHASE_BEGIN(kPhMeshDrain);
-            // Prefer an empty mesh (a hole) nearest the player. FIFO took whatever was queued
-            // first -- often a new frontier section -- and the hole the player was crossing
-            // waited. A failed section is skipped rather than removed until meshRebuildRetryDue.
-            int pick = -1;
-            int bestDrain = 0x7fffffff;
-            bool haveHole = false;
-            for(unsigned int i = 0; i < toUpdate.size(); i++)
-            {
-                const int cand = toUpdate[i];
-                if(!MeshIdValid(cand))
-                {
-                    pick = (int)i;      // the section is gone; drop the entry
-                    break;
-                }
-                const bool failedBefore = mChunks[cand]->outOfMemory || mTransparentChunks[cand]->outOfMemory;
-                if(failedBefore && !meshRebuildRetryDue())
-                    continue;
-                SimpleMeshChunk* o = mChunks[cand];
-                SimpleMeshChunk* t = cand < (int)mTransparentChunks.size() ? mTransparentChunks[cand] : 0;
-                const int tris = (o ? o->trienglesCount : 0) + (t ? t->trienglesCount : 0);
-                const bool hole = (tris == 0);
-                ChunkColumn* dcol = o ? FindColumn(ChunkFloorDiv(o->chunkStartX, CHUNK_SIZE),
-                                                   ChunkFloorDiv(o->chunkStartZ, CHUNK_SIZE)) : 0;
-                int score = o ? SectionMeshPriority(o->chunkStartX, o->chunkStartY, o->chunkStartZ, dcol)
-                              : 0x7fffffff;
-                if(!hole)
-                    score += 1000000;
-                if(hole)
-                {
-                    if(!haveHole || score < bestDrain)
-                    {
-                        haveHole = true;
-                        bestDrain = score;
-                        pick = (int)i;
-                    }
-                }
-                else if(!haveHole && score < bestDrain)
-                {
-                    bestDrain = score;
-                    pick = (int)i;
-                }
-            }
-            if(pick >= 0)
-            {
-                MC_PERF_INC(kToUpdateDrained);
-                RebuildFullMeshChunk(toUpdate[pick]);
-                toUpdate.erase(toUpdate.begin() + pick);
-            }
-        }
-        MC_PERF_PHASE_END(kPhMeshDrain);
-    }
 
     // Last of the rebuilders, so world loading and lighting keep their claim on the frame's one-chunk
     // budget and a running redstone clock waits for a frame they left free. See QueueRedstoneMesh.
@@ -14418,7 +16821,7 @@ void CraftWorld::UpdateWorldProcesses(float dt)
     // than the queue will take. See StartPistonStroke.
     MC_PERF_PHASE_BEGIN(kPhMeshDrain);
     UpdatePistonStrokes(dt);
-    if(sSkipQueuedRebuilds <= 0 && meshBuildsThisFrame == 0 && physicsBoxesThisFrame == 0)
+    if(sSkipQueuedRebuilds <= 0 && meshBuildsThisFrame == 0)
         FlushRedstoneMeshes();
     MC_PERF_PHASE_END(kPhMeshDrain);
 
@@ -14432,7 +16835,7 @@ void CraftWorld::UpdateWorldProcesses(float dt)
     MC_PERF_PROCESS_END();
     MC_PERF_FRAME(dt,
                   (int)(mZombies.size() + mCows.size() + mCreepers.size() + mPigs.size() + mSheeps.size()
-                        + mChickens.size() + mSpiders.size() + mSkeletons.size()),
+                        + mChickens.size() + mSpiders.size() + mSkeletons.size() + mVillagers.size()),
                   (int)mDrops.size(), (int)mTNTs.size(), (int)mArrows.size(), Particle::ActiveCount());
 }
 
@@ -14492,51 +16895,85 @@ int CraftWorld::GetItemTypesCount()
 int CraftWorld::groundHeight(const int x, const int z)
 {
     if (x < 0 || z < 0 || x >= worldLimit || z >= worldLimit) return -1;
-
-    for (int y = WORLD_HEIGHT - 1; y >= 0; --y)
+    ChunkColumn* col = ColumnForBlock(x, z);
+    if (!col) return -1;
+    const int lx = x - col->cx * col->chunkSize;
+    const int lz = z - col->cz * col->chunkSize;
+    const int xzOff = lx | (lz << 8);
+    const int h = col->height;
+    for (int sy = col->sectionCount - 1; sy >= 0; --sy)
     {
-        block_t Block = GetBlock(x, y, z);
-        if (Block != 0 && Block != 4)
+        const ChunkSection* sec = col->sections[sy];
+        if (!sec) continue;
+        const int baseY = sy << 4;
+        int topLy = (h - 1) - baseY;
+        if (topLy > 15) topLy = 15;
+        for (int ly = topLy; ly >= 0; --ly)
         {
-            return y;
+            block_t Block = sec->blocks[xzOff | (ly << 4)];
+            if (Block != 0 && Block != 4)
+                return baseY + ly;
         }
     }
-
     return -1;
+}
+
+float CraftWorld::SkyOpenness(float x, float y, float z)
+{
+    const int ground = groundHeight((int)floorf(x), (int)floorf(z));
+    // No column yet, or standing on the surface: the sky is the sky.
+    if(ground < 0 || y >= (float)ground)
+        return 1.0f;
+    float depth = (float)ground - y;
+    float open = 1.0f - depth / 16.0f;
+    if(open < 0.0f)
+        open = 0.0f;
+    return open * open;
 }
 
 int CraftWorld::groundHeight(const int x, const int y, const int z)
 {
     if (x < 0 || z < 0 || x >= worldLimit || z >= worldLimit) return -1;
-
-    for (int yy = y; yy >= 0; --yy)
+    ChunkColumn* col = ColumnForBlock(x, z);
+    if (!col) return -1;
+    const int lx = x - col->cx * col->chunkSize;
+    const int lz = z - col->cz * col->chunkSize;
+    const int xzOff = lx | (lz << 8);
+    int startY = y;
+    if (startY >= col->height) startY = col->height - 1;
+    if (startY < 0) return -1;
+    const block_t water = WaterBlock::getID();
+    for (int sy = startY >> 4; sy >= 0; --sy)
     {
-        block_t Block = GetBlock(x, yy, z);
-        if (Block != 0 && Block != WaterBlock::getID())
+        const ChunkSection* sec = col->sections[sy];
+        if (!sec) continue;
+        const int baseY = sy << 4;
+        int topLy = startY - baseY;
+        if (topLy > 15) topLy = 15;
+        for (int ly = topLy; ly >= 0; --ly)
         {
-            return yy;
+            block_t Block = sec->blocks[xzOff | (ly << 4)];
+            if (Block != 0 && Block != water)
+                return baseY + ly;
         }
     }
-
     return -1;
 }
 
 int CraftWorld::groundHeightFromBottom(const int x, const int y, const int z)
 {
     if (x < 0 || z < 0 || x >= worldLimit || z >= worldLimit) return -1;
-
+    ChunkColumn* col = ColumnForBlock(x, z);
+    if (!col) return -1;
+    const int lx = x - col->cx * col->chunkSize;
+    const int lz = z - col->cz * col->chunkSize;
 
     for (int yy = y; yy < 56; yy++)
     {
         if(yy < 3)
-        {
             yy = 3;
-        }
-        block_t Block = GetBlock(x, yy, z);
-        if (Block == 0)
-        {
+        if (col->GetBlock(lx, yy, lz) == 0)
             return yy;
-        }
     }
 
     return -1;
@@ -14545,34 +16982,51 @@ int CraftWorld::groundHeightFromBottom(const int x, const int y, const int z)
 int CraftWorld::groundHeightExcept(const int x, const int z, int bl)
 {
     if (x < 0 || z < 0 || x >= worldLimit || z >= worldLimit) return -1;
-
-
-    for (int y = WORLD_HEIGHT - 1; y >= 0; --y)
+    ChunkColumn* col = ColumnForBlock(x, z);
+    if (!col) return -1;
+    const int lx = x - col->cx * col->chunkSize;
+    const int lz = z - col->cz * col->chunkSize;
+    const int xzOff = lx | (lz << 8);
+    const int h = col->height;
+    for (int sy = col->sectionCount - 1; sy >= 0; --sy)
     {
-        block_t Block = GetBlock(x, y, z);
-        if(Block == bl)
+        const ChunkSection* sec = col->sections[sy];
+        if (!sec) continue;
+        const int baseY = sy << 4;
+        int topLy = (h - 1) - baseY;
+        if (topLy > 15) topLy = 15;
+        for (int ly = topLy; ly >= 0; --ly)
         {
-            continue;
+            block_t Block = sec->blocks[xzOff | (ly << 4)];
+            if (Block == bl) continue;
+            if (Block != 0) return baseY + ly;
         }
-        if (Block != 0) return (y);
     }
-
     return -1;
 }
 
 int CraftWorld::groundHeightWater(const int x, const int z)
 {
     if (x < 0 || z < 0 || x >= worldLimit || z >= worldLimit) return -1;
-
-    for (int y = WORLD_HEIGHT - 1; y >= 0; --y)
+    ChunkColumn* col = ColumnForBlock(x, z);
+    if (!col) return -1;
+    const int lx = x - col->cx * col->chunkSize;
+    const int lz = z - col->cz * col->chunkSize;
+    const int xzOff = lx | (lz << 8);
+    const int h = col->height;
+    for (int sy = col->sectionCount - 1; sy >= 0; --sy)
     {
-        block_t Block = GetBlock(x, y, z);
-        if (Block != 0)
+        const ChunkSection* sec = col->sections[sy];
+        if (!sec) continue;
+        const int baseY = sy << 4;
+        int topLy = (h - 1) - baseY;
+        if (topLy > 15) topLy = 15;
+        for (int ly = topLy; ly >= 0; --ly)
         {
-            return y;
+            block_t Block = sec->blocks[xzOff | (ly << 4)];
+            if (Block != 0) return baseY + ly;
         }
     }
-
     return -1;
 }
 
@@ -14608,10 +17062,12 @@ bool CraftWorld::SolidAtPoint(Vector3 pos)
         // Collision never generates terrain any more: a mob wandering in unloaded
         // land used to force a synchronous column generate every frame (and kept far
         // columns alive, eating RAM). Missing column = solid, so nothing falls through.
+        // A surfaceReady column is drawn and walkable while its caves wait; treating it
+        // as solid until `generated` was an invisible wall along its whole border.
         int cx = ChunkFloorDiv(x, CHUNK_SIZE);
         int cz = ChunkFloorDiv(z, CHUNK_SIZE);
         ChunkColumn* col = FindColumn(cx, cz);
-        if(!col || !col->generated)
+        if(!col || (!col->generated && !col->surfaceReady))
             return true;
     }
 
@@ -14633,78 +17089,8 @@ bool CraftWorld::SolidAtPoint(Vector3 pos)
             return false;
         }
     }
-    if(blockTypes[posBlockID].blockModel == 9)
-    {
-        if(relative_x < 0.5f)
-        {
-            return true;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-        }
-    }
-    if(blockTypes[posBlockID].blockModel == 8)
-    {
-        if(relative_x >= 0.5f)
-        {
-            return true;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-        }
-    }
-    if(blockTypes[posBlockID].blockModel == 7)
-    {
-        if(relative_z < 0.5f)
-        {
-            return true;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-        }
-    }
-    if(blockTypes[posBlockID].blockModel == 6)
-    {
-        if(relative_z >= 0.5f)
-        {
-            return true;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-        }
-    }
+    if(blockTypes[posBlockID].blockModel >= 6 && blockTypes[posBlockID].blockModel <= 9)
+        return StairContainsPoint(x, y, z, relative_x, relative_y, relative_z);
     return true;
 }
 
@@ -14825,36 +17211,20 @@ bool CraftWorld::HighStairAtPoint(Vector3 pos)
     int posBlockID = GetBlock(x,y,z);
     bool stairsFound = false;
 
-    if(blockTypes[posBlockID].blockModel == 9)
+    int stairModel = blockTypes[posBlockID].blockModel;
+    if(stairModel >= 6 && stairModel <= 9)
     {
         stairsFound = true;
-        if(relativePlayer_x < 0.5f)
+        if(StairIsTop(x, y, z))
         {
+            // A hanging stair is a full half at the top of the cell, so every quarter has a high part.
             highPoint = true;
         }
-    }
-    if(blockTypes[posBlockID].blockModel == 8)
-    {
-        stairsFound = true;
-        if(relativePlayer_x >= 0.5f)
+        else
         {
-            highPoint = true;
-        }
-    }
-    if(blockTypes[posBlockID].blockModel == 7)
-    {
-        stairsFound = true;
-        if(relativePlayer_z < 0.5f)
-        {
-            highPoint = true;
-        }
-    }
-    if(blockTypes[posBlockID].blockModel == 6)
-    {
-        stairsFound = true;
-        if(relativePlayer_z >= 0.5f)
-        {
-            highPoint = true;
+            int qx = relativePlayer_x >= 0.5f ? 1 : 0;
+            int qz = relativePlayer_z >= 0.5f ? 1 : 0;
+            highPoint = (StairTopMask(x, y, z) & (1 << (qz * 2 + qx))) != 0;
         }
     }
 
@@ -15101,39 +17471,18 @@ bool CraftWorld::PlayerCollisionWithLadder(Vector3 pos)
     float y = pos.y;
     float z = pos.z;
 
-    float pixel = 10.0f/16.0f;
-
-    if (x < 0 || y < 0 || z < 0  || x >= worldLimit-1 || y >= WORLD_HEIGHT-1 || z >= worldLimit-1) return false;
-
-    if(GetBlock(x,y,z) == Ladder1::getID())
+    // Java isOnLadder: any ladder in the body column. Eyes, mid, and feet all
+    // count so looking over a roof at the top rung does not drop you.
+    const float ys[4] = { y, y - 0.7f, y - 1.55f, y - 1.85f };
+    for(int i = 0; i < 4; i++)
     {
-        if(BlockSolid(x-pixel,y,z) || BlockSolid(x-pixel,y-0.7f,z) || BlockSolid(x-pixel,y-1.55f,z))
-        {
+        float ly = ys[i];
+        if(x < 0 || ly < 0 || z < 0 || x >= worldLimit - 1 || ly >= WORLD_HEIGHT - 1 || z >= worldLimit - 1)
+            continue;
+        block_t b = GetBlock(x, ly, z);
+        if(b >= Ladder1::getID() && b <= Ladder4::getID())
             return true;
         }
-    }
-    if(GetBlock(x,y,z) == Ladder2::getID())
-    {
-        if(BlockSolid(x+pixel,y,z) || BlockSolid(x+pixel,y-0.7f,z) || BlockSolid(x+pixel,y-1.55f,z))
-        {
-            return true;
-        }
-    }
-    if(GetBlock(x,y,z) == Ladder3::getID())
-    {
-        if(BlockSolid(x,y,z-pixel) || BlockSolid(x,y-0.7f,z-pixel) || BlockSolid(x,y-1.55f,z-pixel))
-        {
-            return true;
-        }
-    }
-    if(GetBlock(x,y,z) == Ladder4::getID())
-    {
-        if(BlockSolid(x,y,z+pixel) || BlockSolid(x,y-0.7f,z+pixel) || BlockSolid(x,y-1.55f,z+pixel))
-        {
-            return true;
-        }
-    }
-
     return false;
 }
 
@@ -15163,77 +17512,11 @@ block_t CraftWorld::BlockAtPoint(Vector3 pos)
         }
     }
 
-    if(blockTypes[block].blockModel == 9)
+    if(blockTypes[block].blockModel >= 6 && blockTypes[block].blockModel <= 9)
     {
-        if(relative_x < 0.5f)
-        {
+        if(StairContainsPoint(x, y, z, relative_x, relative_y, relative_z))
             return block;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return block;
-            }
-            else
-            {
                 return 0;
-            }
-        }
-    }
-    if(blockTypes[block].blockModel == 8)
-    {
-        if(relative_x >= 0.5f)
-        {
-            return block;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return block;
-            }
-            else
-            {
-                return 0;
-            }
-        }
-    }
-    if(blockTypes[block].blockModel == 7)
-    {
-        if(relative_z < 0.5f)
-        {
-            return block;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return block;
-            }
-            else
-            {
-                return 0;
-            }
-        }
-    }
-    if(blockTypes[block].blockModel == 6)
-    {
-        if(relative_z >= 0.5f)
-        {
-            return block;
-        }
-        else
-        {
-            if(relative_y < 0.5f)
-            {
-                return block;
-            }
-            else
-            {
-                return 0;
-            }
-        }
     }
 
     return block;
@@ -15256,12 +17539,17 @@ float CraftWorld::LengthDirZ(float horAngle, float verAngle)
 
 float CraftWorld::Distance3d(float x1, float y1, float z1, float x2, float y2, float z2)
 {
-    return sqrt(pow((x1-x2),2)+pow((y1-y2),2)+pow((z1-z2),2));
+    const float dx = x1 - x2;
+    const float dy = y1 - y2;
+    const float dz = z1 - z2;
+    return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
 float CraftWorld::Distance2d(float x1, float y1, float x2, float y2)
 {
-    return sqrt(pow((x1-x2),2)+pow((y1-y2),2));
+    const float dx = x1 - x2;
+    const float dy = y1 - y2;
+    return sqrtf(dx * dx + dy * dy);
 }
 
 unsigned int CraftWorld::FastDistance2d(unsigned int dx, unsigned int dy)
@@ -15793,12 +18081,18 @@ bool CraftWorld::HaveItemInBarSlots(int id)
 
 bool CraftWorld::HasItemInInventory(int id)
 {
+    return CountItemInInventory(id) > 0;
+}
+
+int CraftWorld::CountItemInInventory(int id)
+{
+    int n = 0;
     for(int j = 0; j < 36; j++)
     {
-        if(invId[j] == id)
-            return true;
+        if(invId[j] == id && invAm[j] > 0)
+            n += invAm[j];
     }
-    return false;
+    return n;
 }
 
 // Spends one of `id` out of whichever slot holds it (hotbar first, because that is the order the
@@ -15825,6 +18119,20 @@ bool CraftWorld::ConsumeOneItemFromInventory(int id)
         }
     }
     return false;
+}
+
+bool CraftWorld::ConsumeItemsFromInventory(int id, int count)
+{
+    if(count <= 0)
+        return true;
+    if(CountItemInInventory(id) < count)
+        return false;
+    for(int i = 0; i < count; i++)
+    {
+        if(ConsumeOneItemFromInventory(id) == false)
+            return false;
+    }
+    return true;
 }
 
 // Flatten a name to its comparable form: separators dropped, letters folded to lower case.
@@ -15867,7 +18175,11 @@ int CraftWorld::InventoryRoomFor(int id)
     for(int j = 0; j < 36; j++)
     {
         if(invId[j] == id && invSt[j] == 1)
+        {
+            // A creative stack holds 999; it has no room left, not negative room.
+            if(invAm[j] < 64)
             cap += 64 - invAm[j];
+        }
         else if(invId[j] == -1)
             cap += stacks ? 64 : 1;
     }
@@ -15911,6 +18223,54 @@ int CraftWorld::GiveItemToPlayer(int id, int amount)
         given += chunk;
     }
     return given;
+}
+
+int CraftWorld::GiveAnyToPlayer(int id, int amount)
+{
+    if(id <= 0 || amount < 1)
+        return 0;
+
+    // Creative stacks are infinite (999, shown as one stack): an id already held needs nothing more,
+    // and a new one gets a whole infinite stack the way the creative inventory hands it out.
+    if(gameModeWorld == 1)
+    {
+        for(int j = 0; j < 36; j++)
+        {
+            if(invId[j] == id)
+                return amount;
+        }
+        const bool tool = (id >= 250 && DurabilityPointsItem(id) != -1);
+        for(int pass = 0; pass < 2; pass++)
+        {
+            const int from = (pass == 0) ? 27 : 0;
+            const int to   = (pass == 0) ? 35 : 26;
+            for(int j = from; j <= to; j++)
+            {
+                if(invId[j] != -1)
+                    continue;
+                invId[j] = id;
+                invAm[j] = tool ? FreshItemAmount(id) : 999;
+                invSt[j] = tool ? false : true;
+                return amount;
+            }
+        }
+        return 0;
+    }
+
+    if(id >= 250)
+    {
+        if(id >= 250 + (int)itemTypes.size())
+            return 0;
+        if(itemTypes[id - 250].stackable == false)
+            return GiveItemToPlayer(id, amount);
+    }
+
+    int room = InventoryRoomFor(id);
+    if(amount > room)
+        amount = room;
+    for(int i = 0; i < amount; i++)
+        PutInInventory(id, 1, true);
+    return amount;
 }
 
 void CraftWorld::PutInInventory(int id, int num, bool st)

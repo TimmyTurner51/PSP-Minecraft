@@ -1,5 +1,7 @@
 #include <Aurora/Graphics/RenderManager.h>
 #include <math.h>
+#include <pspge.h>
+#include <psputils.h>
 
 // Fine-grained boot tracing; see Scripts/InitTrace.h for why the init path is instrumented this way.
 #include "InitTrace.h"
@@ -167,6 +169,7 @@ namespace Aurora
 			framePending = false;
 			frameSubmitTime = 0;
 			frameRetiredHook = 0;
+			drawBufferIs0 = true; // sceGuDrawBuffer(BP32_0) below
 			sceGuShadeModel(GU_SMOOTH);
 			MC_Trace("rm: Init complete");
 		}
@@ -310,6 +313,7 @@ namespace Aurora
 					frameRetiredHook();
 				sceDisplayWaitVblankStart();
 				sceGuSwapBuffers();
+				drawBufferIs0 = !drawBufferIs0;
 				lastGeWaitUs = (unsigned int)(gpu_time - (int)frameSubmitTime);
 				return;
 			}
@@ -322,6 +326,7 @@ namespace Aurora
 				frameRetiredHook();
 			sceDisplayWaitVblankStart();
 			sceGuSwapBuffers();
+			drawBufferIs0 = !drawBufferIs0;
 
 			g_frame_count ++ ;
 
@@ -451,7 +456,15 @@ namespace Aurora
 				up.z = up.z * rollC + cy * rollS;
 			}
 
-			sceGumLookAt(&pos, &eye, &up);
+			// Rotate the axis of a mild stretch in view space. Keep the aim ray fixed.
+            if(mCam->portalStrength > 0.0f)
+            {
+                sceGumRotateZ(mCam->portalPhase);
+                ScePspFVector3 scale = {1.0f - 0.105f * mCam->portalStrength, 1.0f, 1.0f};
+                sceGumScale(&scale);
+                sceGumRotateZ(-mCam->portalPhase);
+            }
+            sceGumLookAt(&pos, &eye, &up);
 			if(flushMatrix)
 			{
 				sceGumUpdateMatrix();
@@ -511,6 +524,7 @@ namespace Aurora
 		{
 			sceDisplayWaitVblankStart();
 			sceGuSwapBuffers();
+			drawBufferIs0 = !drawBufferIs0;
 		}
 
 		void RenderManager::UseVerticalSync(bool Enabled)
@@ -664,6 +678,63 @@ namespace Aurora
 			cleanColor = color;
 		}
 
+		bool RenderManager::ReadThumbnail(unsigned short* dst, int w, int h)
+		{
+			if(dst == 0 || w <= 0 || h <= 0 || w > 480 || h > 272)
+				return false;
+			if(!framePending)
+				return false;
+
+			// EndFrame has submitted the world. Wait for the GE to finish it, then copy that
+			// draw buffer. Leave framePending set so the next Start still swaps it on screen.
+			sceGuSync(0, 0);
+
+			// The GE copies in 8-pixel blocks. A one-pixel-tall copy comes back as a
+			// smear of two frames, which is what the world picture was showing.
+			// Eight rows is 16KB, so this still fits when a save has the heap full.
+			const int bandRows = 8;
+			u32* band = (u32*)memalign(16, BUF_WIDTH * bandRows * PIXEL_SIZE);
+			if(band == 0)
+				return false;
+
+			void* rel = drawBufferIs0 ? SCEGU_VRAM_BP32_0 : SCEGU_VRAM_BP32_1;
+			u8* vramBase = (u8*)sceGeEdramGetAddr();
+			void* src = vramBase + (u32)rel;
+			int loadedY = -1;
+
+			for(int y = 0; y < h; y++)
+			{
+				const int sy = y * SCR_HEIGHT / h;
+				const int bandY = sy - (sy % bandRows);
+				if(bandY != loadedY)
+				{
+					int rows = bandRows;
+					if(bandY + rows > SCR_HEIGHT)
+						rows = SCR_HEIGHT - bandY;
+					sceGuStart(GU_DIRECT, list);
+					sceGuCopyImage(GU_PSM_8888, 0, bandY, SCR_WIDTH, rows, BUF_WIDTH, src,
+					               0, 0, BUF_WIDTH, band);
+					sceGuFinish();
+					sceGuSync(0, 0);
+					sceKernelDcacheInvalidateRange(band, BUF_WIDTH * rows * PIXEL_SIZE);
+					loadedY = bandY;
+				}
+
+				const u32* row = band + (sy - bandY) * BUF_WIDTH;
+				unsigned short* out = dst + y * w;
+				for(int x = 0; x < w; x++)
+				{
+					const u32 p = row[x * SCR_WIDTH / w];
+					const unsigned int r = p & 0xff;
+					const unsigned int g = (p >> 8) & 0xff;
+					const unsigned int b = (p >> 16) & 0xff;
+					out[x] = (unsigned short)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+				}
+			}
+			free(band);
+			return true;
+		}
+
 		void RenderManager::TakeNextScreenshot()
 		{
 			char name[20];
@@ -675,81 +746,88 @@ namespace Aurora
 
 		void RenderManager::TakeScreenshot(const char* filename)
 		{
-			u32* vram32;
-			u16* vram16;
-			int bufferwidth;
-			int pixelformat;
-			int unknown = 0;
+			// PPSSPP hardware rendering draws to a host FBO; sceDisplayGetFrameBuf often still
+			// returns the emulated VRAM that was last CPU-touched (here: the Mojang splash). Copy
+			// through the GE from the *draw* buffer instead so the real frame is read back, then
+			// present. Same path works on a real PSP.
 			int i, x, y;
 			png_structp png_ptr;
 			png_infop info_ptr;
 			FILE* fp;
 			u8* line;
 
-			// The frame being captured may still be in flight.
-			FinishPendingFrame();
+			if(framePending)
+			{
+				sceGuSync(0, 0);
+				if(frameRetiredHook != 0)
+					frameRetiredHook();
+				framePending = false;
+			}
+
+			void* rel = drawBufferIs0 ? SCEGU_VRAM_BP32_0 : SCEGU_VRAM_BP32_1;
+			u8* vramBase = (u8*)sceGeEdramGetAddr();
+			void* src = vramBase + (u32)rel;
+
+			u32* dest = (u32*)memalign(16, BUF_WIDTH * SCR_HEIGHT * PIXEL_SIZE);
+			if(dest == NULL)
+				return;
+
+			sceGuStart(GU_DIRECT, list);
+			sceGuCopyImage(GU_PSM_8888, 0, 0, SCR_WIDTH, SCR_HEIGHT, BUF_WIDTH, src,
+			               0, 0, BUF_WIDTH, dest);
+			sceGuFinish();
+			sceGuSync(0, 0);
+			sceKernelDcacheInvalidateRange(dest, BUF_WIDTH * SCR_HEIGHT * PIXEL_SIZE);
 
 			fp = fopen(filename, "wb");
-			if (!fp) return;
-			png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-			if (!png_ptr) return;
-			info_ptr = png_create_info_struct(png_ptr);
-			if (!info_ptr)
+			if(!fp)
 			{
-					png_destroy_write_struct(&png_ptr, (png_infopp)NULL);
-					fclose(fp);
-					return;
+				free(dest);
+				sceDisplayWaitVblankStart();
+				sceGuSwapBuffers();
+				drawBufferIs0 = !drawBufferIs0;
+				return;
+			}
+			png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+			if(!png_ptr)
+			{
+				fclose(fp);
+				free(dest);
+				return;
+			}
+			info_ptr = png_create_info_struct(png_ptr);
+			if(!info_ptr)
+			{
+				png_destroy_write_struct(&png_ptr, (png_infopp)NULL);
+				fclose(fp);
+				free(dest);
+				return;
 			}
 			png_init_io(png_ptr, fp);
-			png_set_IHDR(png_ptr, info_ptr, 480, 272,8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+			png_set_IHDR(png_ptr, info_ptr, SCR_WIDTH, SCR_HEIGHT, 8, PNG_COLOR_TYPE_RGB,
+			             PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 			png_write_info(png_ptr, info_ptr);
-			line = (u8*) malloc(480 * 3);
-			sceDisplayWaitVblankStart();  // if framebuf was set with PSP_DISPLAY_SETBUF_NEXTFRAME, wait until it is changed
-			sceDisplayGetFrameBuf((void**)&vram32, &bufferwidth, &pixelformat, unknown);
-			vram16 = (u16*) vram32;
-			for (y = 0; y < 272; y++)
+			line = (u8*)malloc(SCR_WIDTH * 3);
+			for(y = 0; y < SCR_HEIGHT; y++)
 			{
-					for (i = 0, x = 0; x < 480; x++)
-					{
-							u32 color = 0;
-							u8 r = 0, g = 0, b = 0;
-							switch (pixelformat)
-							{
-									case PSP_DISPLAY_PIXEL_FORMAT_565:
-											color = vram16[x + y * bufferwidth];
-											r = (color & 0x1f) << 3;
-											g = ((color >> 5) & 0x3f) << 2 ;
-											b = ((color >> 11) & 0x1f) << 3 ;
-											break;
-									case PSP_DISPLAY_PIXEL_FORMAT_5551:
-											color = vram16[x + y * bufferwidth];
-											r = (color & 0x1f) << 3;
-											g = ((color >> 5) & 0x1f) << 3 ;
-											b = ((color >> 10) & 0x1f) << 3 ;
-											break;
-									case PSP_DISPLAY_PIXEL_FORMAT_4444:
-											color = vram16[x + y * bufferwidth];
-											r = (color & 0xf) << 4;
-											g = ((color >> 4) & 0xf) << 4 ;
-											b = ((color >> 8) & 0xf) << 4 ;
-											break;
-									case PSP_DISPLAY_PIXEL_FORMAT_8888:
-											color = vram32[x + y * bufferwidth];
-											r = color & 0xff;
-											g = (color >> 8) & 0xff;
-											b = (color >> 16) & 0xff;
-											break;
-							}
-							line[i++] = r;
-							line[i++] = g;
-							line[i++] = b;
-					}
-					png_write_row(png_ptr, line);
+				for(i = 0, x = 0; x < SCR_WIDTH; x++)
+				{
+					u32 color = dest[x + y * BUF_WIDTH];
+					line[i++] = (u8)(color & 0xff);
+					line[i++] = (u8)((color >> 8) & 0xff);
+					line[i++] = (u8)((color >> 16) & 0xff);
+				}
+				png_write_row(png_ptr, line);
 			}
 			free(line);
 			png_write_end(png_ptr, info_ptr);
 			png_destroy_write_struct(&png_ptr, (png_infopp)NULL);
 			fclose(fp);
+			free(dest);
+
+			sceDisplayWaitVblankStart();
+			sceGuSwapBuffers();
+			drawBufferIs0 = !drawBufferIs0;
 		}
 
 		RenderManager RenderManager::m_RenderManager;

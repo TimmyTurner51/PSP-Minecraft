@@ -64,6 +64,7 @@ namespace Aurora
 
 			damage = 0.0f;
 			fromMob = false;
+			shooterNumber = -1;
 
 			stuck = false;
 			pickupDelay = 0.0f;

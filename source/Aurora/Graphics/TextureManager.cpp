@@ -1,6 +1,9 @@
 #include <Aurora/Graphics/TextureManager.h>
 #include <Aurora/Graphics/vram.h>
+#include <Aurora/Graphics/RenderManager.h>
+#include <pspge.h>
 #include <Aurora/Utils/Logger.h>
+#include <string.h>
 
 // longjmp, for the libpng error handler below. png.h brings this in under PNG_SETJMP_SUPPORTED, but
 // this file now depends on it directly rather than incidentally.
@@ -88,6 +91,29 @@ static void PngWarningHandler(png_structp png_ptr, png_const_charp message)
 #endif
 }
 
+// A hand-painted cloud sheet is stored at a low, even alpha -- Minecraft's own clouds.png is
+// 96/255 over its whole shape, in a light blue-grey -- so on screen it reads as haze rather than
+// as clouds. Lift it toward white and near-opaque as it loads. Every pack's own file goes through
+// this, and a pack that already ships solid white clouds is unchanged because the values clamp.
+static unsigned int CloudSheetBrighten(unsigned int c)
+{
+	unsigned int a = (c >> 24) & 0xFF;
+	if(a == 0)
+		return c;
+	unsigned int r = c & 0xFF;
+	unsigned int g = (c >> 8) & 0xFF;
+	unsigned int b = (c >> 16) & 0xFF;
+	a = (a * 5) >> 1;   // 96 -> 240
+	if(a > 255) a = 255;
+	r = (r * 5) >> 2;
+	if(r > 255) r = 255;
+	g = (g * 5) >> 2;
+	if(g > 255) g = 255;
+	b = (b * 5) >> 2;
+	if(b > 255) b = 255;
+	return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
 namespace Aurora
 {
 	namespace Graphics
@@ -132,8 +158,7 @@ namespace Aurora
 			return -1;
 		}
 
-        int TextureManager::GetConstTextureNumber(std::string name)
-		{
+        int TextureManager::GetConstTextureNumber(std::string name)		{
 			for (unsigned int i=0;i < ConstNames.size();i++)
 			{
 				if (strcmp(name.c_str(),ConstNames[i].c_str())==0)
@@ -144,14 +169,65 @@ namespace Aurora
 			return -1;
 		}
 
+		int TextureManager::CountLoadedEndingWith(const std::string& suffix)
+		{
+			int n = 0;
+			for (unsigned int i = 0; i < Names.size(); i++)
+			{
+				const std::string& name = Names[i];
+				if (name.size() >= suffix.size() &&
+				    name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+					n++;
+			}
+			return n;
+		}
+
+		std::string TextureManager::NameAt(int number)
+		{
+			if (number < 0 || number >= (int)Names.size())
+				return std::string("<out of range>");
+			return Names[number];
+		}
+
+		void TextureManager::DumpNames(const char* tag)
+		{
+			Utils::Logger::Instance()->LogMessage("texlist begin %s: %d name(s), version %d\n",
+				tag, (int)Names.size(), namesVersion);
+			for (unsigned int i = 0; i < Names.size(); i++)
+			{
+				// The pack folder is stripped so a boot dump and a post-switch dump line up for
+				// diffing; a pack switch changes the prefix on every line and would hide the
+				// one thing being compared, which is the ORDER.
+				std::string shown = Names[i];
+				const std::string marker = "/Textures/";
+				const size_t at = shown.find(marker);
+				if (at != std::string::npos)
+				{
+					const size_t slash = shown.find('/', at + marker.size());
+					if (slash != std::string::npos)
+						shown = shown.substr(slash + 1);
+				}
+				Utils::Logger::Instance()->LogMessage("texlist %d %s\n", (int)i, shown.c_str());
+			}
+			Utils::Logger::Instance()->LogMessage("texlist end %s\n", tag);
+		}
+
 		void TextureManager::RemoveTexture(int number)
 		{
 			//name
 			if(number >= 0 && number < (int)Images.size())
             {
+                // Erasing an entry slides every later number down by one, so anything holding a
+                // number -- a Sprite, a cached lookup -- starts naming its neighbour. Worth a log
+                // line every time it happens, because the visible result is correct-looking art in
+                // the wrong place rather than an error.
+                Utils::Logger::Instance()->LogMessage(
+                    "texture list: erase %d (%s), %d -> %d name(s)\n",
+                    number, Names[number].c_str(), (int)Names.size(), (int)Names.size() - 1);
                 Names.erase(Names.begin() + number);
+                namesVersion++;
                 //image (Image has no destructor of its own; free the pixels here)
-                if(Images[number]->ImageData != NULL)
+                if(Images[number]->ImageData != NULL && !Images[number]->vRam)
                     free(Images[number]->ImageData);
                 delete Images[number];
                 Images.erase(Images.begin() + number);
@@ -174,6 +250,10 @@ namespace Aurora
                 }
                 ConstNames.clear();
                 ConstImages.clear();
+                // Same reason as RemoveTextures: these pixels are gone, so a bind that believes a
+                // const texture is current must not be trusted.
+                currentTexture = -1;
+                boundTexels = NULL;
             }
 		}
 
@@ -185,7 +265,7 @@ namespace Aurora
 			if(image == NULL || image->ImageData == NULL)
 				return;
 
-			free(image->ImageData);
+			if(!image->vRam)free(image->ImageData);
 			image->ImageData = NULL;
 
 			// The bound-texture cache names a texture by NUMBER, and this one no longer points at
@@ -227,7 +307,7 @@ namespace Aurora
 			Image* old = Images[number];
 			if(old != NULL)
 			{
-				if(old->ImageData != NULL)
+				if(old->ImageData != NULL && !old->vRam)
 					free(old->ImageData);
 				delete old;                    // Image has no destructor, so the pixels are freed above
 			}
@@ -267,13 +347,69 @@ namespace Aurora
 			}
 			Utils::Logger::Instance()->LogMessage("textures %s: %d image(s), %d at 2 bytes/texel, %d at 4, %d released, %d KB resident\n",
 				tag, (int)Images.size(), sixteen, thirtyTwo, released, (int)(bytes / 1024));
+
+			// The summary is the only line the other call sites need. The per-file list is the
+			// in-world measurement: same byte rule as above, largest first, nothing restyled.
+			if(tag == NULL || strcmp(tag, "while a world runs") != 0)
+				return;
+
+			struct TexRow
+			{
+				int index;
+				int bytes;
+				int bpp;
+			};
+			std::vector<TexRow> rows;
+			int count = (int)Images.size();
+			if((int)Names.size() < count)
+				count = (int)Names.size();
+			for(int i = 0; i < count; i++)
+			{
+				Image* image = Images[i];
+				if(image == NULL || image->ImageData == NULL)
+				{
+					Utils::Logger::Instance()->LogMessage("texture size    0 KB released %s\n",
+						Names[i].c_str());
+					continue;
+				}
+				int bpp = (image->ColorMode == GU_PSM_4444 || image->ColorMode == GU_PSM_5650 || image->ColorMode == GU_PSM_5551) ? 2 : 4;
+				TexRow row;
+				row.index = i;
+				row.bpp = bpp;
+				row.bytes = image->power2Width * image->power2Height * bpp;
+				rows.push_back(row);
+			}
+			for(size_t i = 1; i < rows.size(); i++)
+			{
+				TexRow key = rows[i];
+				size_t j = i;
+				while(j > 0 && rows[j - 1].bytes < key.bytes)
+				{
+					rows[j] = rows[j - 1];
+					j--;
+				}
+				rows[j] = key;
+			}
+			for(size_t i = 0; i < rows.size(); i++)
+			{
+				Image* image = Images[rows[i].index];
+				const char* mode = "8888";
+				if(image->ColorMode == GU_PSM_5551) mode = "5551";
+				else if(image->ColorMode == GU_PSM_5650) mode = "5650";
+				else if(image->ColorMode == GU_PSM_4444) mode = "4444";
+				else if(image->ColorMode == GU_PSM_T8) mode = "T8";
+				else if(image->ColorMode == GU_PSM_T4) mode = "T4";
+				Utils::Logger::Instance()->LogMessage("texture size %4d KB %4dx%-4d %s %s\n",
+					rows[i].bytes / 1024, image->power2Width, image->power2Height, mode,
+					Names[rows[i].index].c_str());
+			}
 		}
 
 		void TextureManager::RemoveTextures()
 		{
 			for(int i = 0; i < Images.size(); i++)
             {
-                if(Images[i]->ImageData != NULL)
+                if(Images[i]->ImageData != NULL && !Images[i]->vRam)
                 {
                     free(Images[i]->ImageData);
                 }
@@ -282,6 +418,14 @@ namespace Aurora
             }
             Names.clear();
             Images.clear();
+            namesVersion++;
+
+            // Every pixel these numbers pointed at has just been freed. Leave the GE believing a
+            // texture is still bound and the next draw of that number skips the upload and samples
+            // freed memory -- after a pack switch that memory is the pack's own textures, so the
+            // menu drew the player's skin where the logo belongs.
+            currentTexture = -1;
+            boundTexels = NULL;
 		}
 
 		// Images[number] with a bounds check. The only way a number can fall outside the list is a
@@ -308,12 +452,27 @@ namespace Aurora
 		void TextureManager::SetTexture(int number,int minFilter,int maxFilter)
 		{
 			FlushDirtyTexels();
-			if(currentTexture != number)
-			{
-				Image *image = SafeImage(Images, number);
-				if(image == NULL)
-					return;
+			// Stars/weather leave TexScale/Offset on the GE. A later bind of the same
+			// number used to skip the setup, so the title dirt/panorama kept the leftover
+			// transform and looked zoomed after leaving a world.
+			sceGuTexScale(1.0f, 1.0f);
+			sceGuTexOffset(0.0f, 0.0f);
 
+			// "Same number" is not the same as "same pixels". The number is an index, and the pixels
+			// behind it can be freed and reallocated under that index -- a texture-pack switch frees
+			// every ImageData in RemoveTextures and the loader immediately reuses those blocks. When
+			// only the number was compared, the GE kept sampling the OLD address, which by then held
+			// a different texture: the menu logo drew the player's skin and every nine-patch button
+			// drew whatever had landed in its sheet's hole. Comparing the pointer as well makes a
+			// stale bind impossible, whatever moved the pixels.
+			Image *image = SafeImage(Images, number);
+			if(image == NULL)
+				return;
+
+			if(currentTexture == number && boundTexels == image->ImageData)
+				return;
+
+			{
 				sceGuTexMode(image->ColorMode,0,0,1);
 				sceGuTexFunc(GU_TFX_REPLACE,GU_TCC_RGBA);
 				sceGuTexFilter(minFilter,maxFilter);
@@ -323,6 +482,7 @@ namespace Aurora
 				//sceGuTexImage(0,image->Width,image->Height,image->Width,image->ImageData);
 
 				currentTexture = number;
+				boundTexels = image->ImageData;
 			}
 		}
 
@@ -473,8 +633,32 @@ namespace Aurora
 				MC_TMP("LoadTexture: LoadPng returned", image);
 				if (image != NULL)
 				{
-					Names.push_back(fileName);
-					Images.push_back(image);
+					// Reserve the last 512 KiB of EDRAM for the single immutable sky
+                    // sheet. RenderManager uses two 32-bit colour pages and one
+                    // 16-bit depth page below this. Never alias a second image.
+                    const unsigned starOffset=1536*1024;
+                    const unsigned buffersEnd=SCEGU_VRAM_TOP+2*SCEGU_VRAM_BUFSIZE32+SCEGU_VRAM_BUFSIZE;
+                    const char* suffix="/environment/stars.png";
+                    if(fileName.size()>=strlen(suffix) &&
+                       fileName.compare(fileName.size()-strlen(suffix),strlen(suffix),suffix)==0 &&
+                       image->ColorMode==GU_PSM_5551 && image->power2Width==512 && image->power2Height==512 &&
+                       !image->vRam && buffersEnd<=starOffset && sceGeEdramGetSize()>=starOffset+512*1024){
+                        unsigned short* page=(unsigned short*)((unsigned char*)sceGeEdramGetAddr()+starOffset);
+                        bool available=true;
+                        for(auto other:Images)if(other && other->ImageData==page)available=false;
+                        if(available){
+                            memcpy(page,image->ImageData,512*1024);
+                            sceKernelDcacheWritebackInvalidateRange(page,512*1024);
+                            free(image->ImageData);
+                            image->ImageData=page;
+                            image->vRam=1;
+                            texelsDirty=true;
+                            Utils::Logger::Instance()->LogMessage("sky texture in EDRAM (512 KB)\n");
+                        }
+                    }
+                    Names.push_back(fileName);
+                    Images.push_back(image);
+					namesVersion++;
 					Utils::Logger::Instance()->LogMessage("Loaded texture: %s\n",fileName.c_str());
 				}else
 					Utils::Logger::Instance()->LogMessage("Can't open file %s\n",fileName.c_str());
@@ -513,6 +697,7 @@ namespace Aurora
 				{
 					Names.push_back(fileName);
 					Images.push_back(image);
+					namesVersion++;
 					Utils::Logger::Instance()->LogMessage("Loaded texture: %s \n",fileName.c_str());
 				}else
 					Utils::Logger::Instance()->LogMessage("Can't open file %s \n",fileName.c_str());
@@ -578,7 +763,14 @@ namespace Aurora
 		    Image* testImage = SafeImage(Images, number);
 		    if(testImage == NULL)
 		        return 0;
-		    int idx = SwizzledTexelIndex16(testImage, x, y);
+		    if(testImage->ColorMode==GU_PSM_5650){
+                // 16-byte x 8-row swizzle blocks, eight 16-bit pixels per row.
+                int block=(y>>3)*(testImage->power2Width>>3)+(x>>3);
+                unsigned c=testImage->ImageData[block*64+(y&7)*8+(x&7)];
+                unsigned r=c&31,g=(c>>5)&63,b=c>>11;
+                return 0xff000000u | ((r<<3)|(r>>2)) | (((g<<2)|(g>>4))<<8) | (((b<<3)|(b>>2))<<16);
+            }
+            int idx = SwizzledTexelIndex16(testImage, x, y);
 		    return (unsigned int)testImage->ImageData[idx] | ((unsigned int)testImage->ImageData[idx+1] << 16);
 		}
 
@@ -634,6 +826,22 @@ namespace Aurora
             return testImage->Height;
 		}
 
+		bool TextureManager::getPlacement(int number, float* x, float* y, float* w, float* h)
+		{
+		    Image* sheet = SafeImage(Images, number);
+		    if(sheet == NULL || sheet->ImageData == NULL)
+		        return false;
+		    if(sheet->placed == 0)
+		        return false;
+		    if(x != NULL) *x = (float)sheet->placeX;
+		    if(y != NULL) *y = (float)sheet->placeY;
+		    // Width/Height are the CROPPED extents, which is exactly the rectangle to draw: the
+		    // loader moved the source columns up to placeX and the rows down to placeY.
+		    if(w != NULL) *w = (float)sheet->Width;
+		    if(h != NULL) *h = (float)sheet->Height;
+		    return true;
+		}
+
 		Image* TextureManager::LoadPng(std::string fileName)
 		{
 			return LoadPng(fileName.c_str(),GU_PSM_8888,1,0);
@@ -654,7 +862,11 @@ namespace Aurora
 		Image* TextureManager::LoadPng(const char* filename,int ColorMode,int Swizzle,int Vram,int cropClassicSkin)
 		{
 			unsigned short *Buffer;
-			//unsigned short *swizzled_pixels = NULL;
+			unsigned short *strip;
+			Image *Image1;
+			int placeX = 0;
+			int placeY = 0;
+			int placed = 0;
 
 			int OutBytesPerPixel;
 			int Power2Width = 0;
@@ -675,6 +887,8 @@ namespace Aurora
 			// NULL until they are allocated, so the error path below can free them unconditionally.
 			line = NULL;
 			Buffer = NULL;
+			strip = NULL;
+			Image1 = NULL;
 
 			if(ColorMode == GU_PSM_4444 || ColorMode == GU_PSM_5650 || ColorMode == GU_PSM_5551)
 				OutBytesPerPixel = 2;
@@ -725,6 +939,14 @@ namespace Aurora
 					free(line);
 				if (Buffer != NULL)
 					free(Buffer);
+				if (strip != NULL)
+					free(strip);
+				if (Image1 != NULL)
+				{
+					if (Image1->ImageData != NULL && Image1->vRam == 0)
+						free(Image1->ImageData);
+					delete Image1;
+				}
 				png_destroy_read_struct(&png_ptr, &info_ptr, png_infopp_NULL);
 				fclose(fp);
 				return NULL;
@@ -774,122 +996,269 @@ namespace Aurora
 			Power2Height = PowerOfTwo(height);
 			MC_TMI("LoadPng: Power2Width", Power2Width);
 			MC_TMI("LoadPng: Power2Height", Power2Height);
-			//Buffer = (unsigned short*)memalign(16,Power2Width*Power2Height*OutBytesPerPixel);
-			//Buffer = (unsigned short*)malloc(sizeof(unsigned short) * (Power2Width*Power2Height*OutBytesPerPixel));
-			Buffer = (unsigned short*)malloc(Power2Width*Power2Height*OutBytesPerPixel);
-			MC_TMP("LoadPng: texel buffer", Buffer);
-			MC_TMI("LoadPng: texel bytes", Power2Width*Power2Height*OutBytesPerPixel);
-			// The pixel loop below writes into this through Buffer32/Buffer with no further guard, so a
-			// failed allocation here faults the console at address 4 rather than reporting anything.
-			// Peak resident cost is line + Buffer + the image data below, i.e. about twice the texture
-			// -- which is why this is reachable in the nether and nowhere else.
-			if (Buffer == NULL)
-			{
-				MC_TM("LoadPng: texel buffer allocation failed, abandoning this file");
-				free(line);
-				png_destroy_read_struct(&png_ptr, &info_ptr, png_infopp_NULL);
-				fclose(fp);
-				return NULL;
-			}
 
-			MC_TM("LoadPng: png_read_row loop enter");
-			for (y = 0; y < height; y++)
-			{
-				png_read_row(png_ptr, (unsigned char*) line, NULL);
+			// Overlay compositing for a 64x64 skin reads the bottom half while writing the top, so
+			// that path still needs the whole linear sheet. GE swizzle also works in 16x8 blocks, so
+			// anything smaller than that stays on the full-buffer path too (those sheets are tiny).
+			// Everything else decodes an 8-row strip and swizzles it into the final image, which is
+			// the difference between one 512 KB hole after leaving a world and two of them at once
+			// (the old peak that left the panorama released).
+			const bool cropSkin = (cropClassicSkin && width == 64 && height == 64 && OutBytesPerPixel == 4);
+			// The experience bar is a full-screen sheet whose paint is a few rows. Decode it whole
+			// so those rows can be kept and the rest dropped. Each pack's own file, wherever the
+			// paint sits.
+			const bool xpBarSheet = (filename != NULL && strstr(filename, "hud/xpbar.png") != NULL);
+			const bool cloudSheet = (filename != NULL && strstr(filename, "environment/clouds.png") != NULL);
+			bool needFullLinear = cropSkin || Power2Height < 8 || (Power2Width * OutBytesPerPixel) < 16;
+			if(xpBarSheet)
+				needFullLinear = true;
 
-				for (x = 0; x < width; x++)
+			if (needFullLinear)
+			{
+				Buffer = (unsigned short*)malloc((size_t)Power2Width * Power2Height * OutBytesPerPixel);
+				MC_TMP("LoadPng: texel buffer", Buffer);
+				if (Buffer == NULL)
 				{
-					unsigned int *Buffer32 = (unsigned int*)Buffer;
-					unsigned int color32 = line[x];
-					unsigned short color16;
+					MC_TM("LoadPng: texel buffer allocation failed, abandoning this file");
+					free(line);
+					png_destroy_read_struct(&png_ptr, &info_ptr, png_infopp_NULL);
+					fclose(fp);
+					return NULL;
+				}
 
-					if(ColorMode == GU_PSM_5551)
+				MC_TM("LoadPng: png_read_row loop enter");
+				for (y = 0; y < height; y++)
+				{
+					png_read_row(png_ptr, (unsigned char*) line, NULL);
+					unsigned int *Buffer32 = (unsigned int*)Buffer;
+					for (x = 0; x < width; x++)
 					{
-						color16 = Color8888To5551(color32);
-						Buffer[y*Power2Width+x] = color16;
-					}
-					else if(ColorMode == GU_PSM_4444)
-					{
-						color16 = Color8888To4444(color32);
-						Buffer[y*Power2Width+x] = color16;
-					}
-					else if(ColorMode == GU_PSM_5650)
-					{
-						color16 = Color8888To5650(color32);
-						Buffer[y*Power2Width+x] = color16;
-					}
-					else
-					{
-						Buffer32[y*Power2Width+x] = color32;
+						unsigned int color32 = line[x];
+						if(cloudSheet)
+							color32 = CloudSheetBrighten(color32);
+						if(ColorMode == GU_PSM_5551)
+							Buffer[y*Power2Width+x] = Color8888To5551(color32);
+						else if(ColorMode == GU_PSM_4444)
+							Buffer[y*Power2Width+x] = Color8888To4444(color32);
+						else if(ColorMode == GU_PSM_5650)
+							Buffer[y*Power2Width+x] = Color8888To5650(color32);
+						else
+							Buffer32[y*Power2Width+x] = color32;
 					}
 				}
-			}
+				MC_TM("LoadPng: png_read_row loop done");
 
-			MC_TM("LoadPng: png_read_row loop done");
-
-			free(line);
-			line = NULL;	// so a libpng failure after this point cannot free it twice
-			MC_TM("LoadPng: row line buffer freed");
-
-			// A 64x64 skin keeps the body on the top 32 rows and the jacket, hat and sleeves on the
-			// bottom, plus a second copy of the head in the hat slot. This model samples only the
-			// top half, so a skin whose base layer is empty (the visible pixels are all on the
-			// overlay) would draw as nothing. Lay the overlay onto the base while the pixels are
-			// still in rows, then keep that top half.
-			if (cropClassicSkin && width == 64 && height == 64 && OutBytesPerPixel == 4)
-			{
-				unsigned char* skin = (unsigned char*)Buffer;
-				int skinStride = Power2Width * 4;
-				const int layer[4][6] = {
-					{32, 0,  0,  0,  32, 16},
-					{0,  32, 0,  16, 16, 16},
-					{16, 32, 16, 16, 24, 16},
-					{40, 32, 40, 16, 16, 16}
-				};
-				for (int layerIndex = 0; layerIndex < 4; layerIndex++)
+				// Keep the painted rectangle of the experience bar. A sheet that is mostly painted
+				// (a pack that fills the screen) is left as it is.
+				if(xpBarSheet && ColorMode == GU_PSM_5551 && Buffer != NULL)
 				{
-					int sx = layer[layerIndex][0];
-					int sy = layer[layerIndex][1];
-					int dx = layer[layerIndex][2];
-					int dy = layer[layerIndex][3];
-					int lw = layer[layerIndex][4];
-					int lh = layer[layerIndex][5];
-					for (int row = 0; row < lh; row++)
+					int minX = (int)width, minY = (int)height, maxX = -1, maxY = -1;
+					for(unsigned int sy = 0; sy < height; sy++)
 					{
-						unsigned char* src = skin + (sy + row) * skinStride + sx * 4;
-						unsigned char* dst = skin + (dy + row) * skinStride + dx * 4;
-						for (int col = 0; col < lw; col++)
+						unsigned short* row = Buffer + sy * Power2Width;
+						for(unsigned int sx = 0; sx < width; sx++)
 						{
-							int sourceAlpha = src[3];
-							if (sourceAlpha != 0)
+							if((row[sx] & 0x8000) == 0)
+								continue;
+							if((int)sx < minX) minX = (int)sx;
+							if((int)sy < minY) minY = (int)sy;
+							if((int)sx > maxX) maxX = (int)sx;
+							if((int)sy > maxY) maxY = (int)sy;
+						}
+					}
+					if(maxX >= minX && maxY >= minY)
+					{
+						const int cw = maxX - minX + 1;
+						const int ch = maxY - minY + 1;
+						if((long)cw * ch * 2 < (long)width * height)
+						{
+							const int p2w = PowerOfTwo(cw);
+							const int p2h = PowerOfTwo(ch < 8 ? 8 : ch);
+							unsigned short* small = (unsigned short*)malloc((size_t)p2w * p2h * 2);
+							if(small != NULL)
 							{
-								if (sourceAlpha == 255 || dst[3] == 0)
+								memset(small, 0, (size_t)p2w * p2h * 2);
+								for(int row = 0; row < ch; row++)
 								{
-									dst[0] = src[0];
-									dst[1] = src[1];
-									dst[2] = src[2];
-									dst[3] = src[3];
+									unsigned short* src = Buffer + (minY + row) * Power2Width + minX;
+									unsigned short* dst = small + row * p2w;
+									for(int col = 0; col < cw; col++)
+										dst[col] = src[col];
 								}
-								else
-								{
-									int destAlpha = dst[3];
-									int inverse = 255 - sourceAlpha;
-									int outAlpha = sourceAlpha + destAlpha * inverse / 255;
-									if (outAlpha < 1)
-										outAlpha = 1;
-									dst[0] = (unsigned char)((src[0] * sourceAlpha + dst[0] * destAlpha * inverse / 255) / outAlpha);
-									dst[1] = (unsigned char)((src[1] * sourceAlpha + dst[1] * destAlpha * inverse / 255) / outAlpha);
-									dst[2] = (unsigned char)((src[2] * sourceAlpha + dst[2] * destAlpha * inverse / 255) / outAlpha);
-									dst[3] = (unsigned char)outAlpha;
-								}
+								free(Buffer);
+								Buffer = small;
+								width = (png_uint_32)cw;
+								height = (png_uint_32)ch;
+								Power2Width = p2w;
+								Power2Height = p2h;
+								placeX = minX;
+								placeY = minY;
+								placed = 1;
 							}
-							src += 4;
-							dst += 4;
 						}
 					}
 				}
-				height = 32;
-				Power2Height = 32;
+
+				free(line);
+				line = NULL;
+				MC_TM("LoadPng: row line buffer freed");
+
+				if (cropSkin)
+				{
+					unsigned char* skin = (unsigned char*)Buffer;
+					int skinStride = Power2Width * 4;
+					const int layer[4][6] = {
+						{32, 0,  0,  0,  32, 16},
+						{0,  32, 0,  16, 16, 16},
+						{16, 32, 16, 16, 24, 16},
+						{40, 32, 40, 16, 16, 16}
+					};
+					for (int layerIndex = 0; layerIndex < 4; layerIndex++)
+					{
+						int sx = layer[layerIndex][0];
+						int sy = layer[layerIndex][1];
+						int dx = layer[layerIndex][2];
+						int dy = layer[layerIndex][3];
+						int lw = layer[layerIndex][4];
+						int lh = layer[layerIndex][5];
+						for (int row = 0; row < lh; row++)
+						{
+							unsigned char* src = skin + (sy + row) * skinStride + sx * 4;
+							unsigned char* dst = skin + (dy + row) * skinStride + dx * 4;
+							for (int col = 0; col < lw; col++)
+							{
+								int sourceAlpha = src[3];
+								if (sourceAlpha != 0)
+								{
+									if (sourceAlpha == 255 || dst[3] == 0)
+									{
+										dst[0] = src[0];
+										dst[1] = src[1];
+										dst[2] = src[2];
+										dst[3] = src[3];
+									}
+									else
+									{
+										int destAlpha = dst[3];
+										int inverse = 255 - sourceAlpha;
+										int outAlpha = sourceAlpha + destAlpha * inverse / 255;
+										if (outAlpha < 1)
+											outAlpha = 1;
+										dst[0] = (unsigned char)((src[0] * sourceAlpha + dst[0] * destAlpha * inverse / 255) / outAlpha);
+										dst[1] = (unsigned char)((src[1] * sourceAlpha + dst[1] * destAlpha * inverse / 255) / outAlpha);
+										dst[2] = (unsigned char)((src[2] * sourceAlpha + dst[2] * destAlpha * inverse / 255) / outAlpha);
+										dst[3] = (unsigned char)outAlpha;
+									}
+								}
+								src += 4;
+								dst += 4;
+							}
+						}
+					}
+					height = 32;
+					Power2Height = 32;
+				}
+			}
+			else
+			{
+				// Final image first, so the surviving allocation takes the largest free hole. The
+				// strip is eight GE swizzle rows: 512 * 8 * 2 bytes for the 5551 panorama, not another
+				// 512 KB linear copy.
+				Image1 = new Image();
+				MC_TMP("LoadPng: new Image", Image1);
+				if (Image1 == NULL)
+				{
+					MC_TM("LoadPng: Image allocation failed, abandoning this file");
+					free(line);
+					png_destroy_read_struct(&png_ptr, &info_ptr, png_infopp_NULL);
+					fclose(fp);
+					return NULL;
+				}
+				Image1->Width = width;
+				Image1->Height = height;
+				Image1->power2Width = Power2Width;
+				Image1->power2Height = Power2Height;
+				Image1->placed = placed;
+				Image1->placeX = placeX;
+				Image1->placeY = placeY;
+				Image1->vRam = Vram;
+				Image1->ColorMode = ColorMode;
+				Image1->Swizzle = Swizzle;
+				Image1->ImageData = NULL;
+
+				MC_TM("LoadPng: allocating the image data");
+				if (Vram == 1)
+					Image1->ImageData = (unsigned short*)getStaticVramTexture(Power2Width,Power2Height,ColorMode);
+				else
+					Image1->ImageData = (unsigned short*)malloc((size_t)Power2Height * Power2Width * OutBytesPerPixel);
+				MC_TMP("LoadPng: image data", Image1->ImageData);
+				if (Image1->ImageData == NULL)
+				{
+					MC_TM("LoadPng: image data allocation FAILED, releasing and returning NULL");
+					delete Image1;
+					Image1 = NULL;
+					free(line);
+					png_destroy_read_struct(&png_ptr, &info_ptr, png_infopp_NULL);
+					fclose(fp);
+					return NULL;
+				}
+
+				const unsigned int stripRows = 8;
+				const size_t stripBytes = (size_t)Power2Width * stripRows * OutBytesPerPixel;
+				strip = (unsigned short*)malloc(stripBytes);
+				MC_TMP("LoadPng: strip buffer", strip);
+				if (strip == NULL)
+				{
+					MC_TM("LoadPng: strip allocation failed, abandoning this file");
+					if (Image1->vRam == 0)
+						free(Image1->ImageData);
+					delete Image1;
+					Image1 = NULL;
+					free(line);
+					png_destroy_read_struct(&png_ptr, &info_ptr, png_infopp_NULL);
+					fclose(fp);
+					return NULL;
+				}
+
+				MC_TM("LoadPng: png_read_row strip loop enter");
+				unsigned char* dest = (unsigned char*)Image1->ImageData;
+				for (unsigned int stripY = 0; stripY < (unsigned int)Power2Height; stripY += stripRows)
+				{
+					memset(strip, 0, stripBytes);
+					for (unsigned int row = 0; row < stripRows; row++)
+					{
+						unsigned int yy = stripY + row;
+						if (yy >= height)
+							continue;
+						png_read_row(png_ptr, (unsigned char*) line, NULL);
+						unsigned int *strip32 = (unsigned int*)strip;
+						for (x = 0; x < width; x++)
+						{
+							unsigned int color32 = line[x];
+							if(cloudSheet)
+								color32 = CloudSheetBrighten(color32);
+							if(ColorMode == GU_PSM_5551)
+								strip[row*Power2Width+x] = Color8888To5551(color32);
+							else if(ColorMode == GU_PSM_4444)
+								strip[row*Power2Width+x] = Color8888To4444(color32);
+							else if(ColorMode == GU_PSM_5650)
+								strip[row*Power2Width+x] = Color8888To5650(color32);
+							else
+								strip32[row*Power2Width+x] = color32;
+						}
+					}
+					if (Swizzle)
+						swizzle_fast(dest, (const u8*)strip, Power2Width * OutBytesPerPixel, stripRows);
+					else
+						memcpy(dest, strip, stripBytes);
+					dest += stripBytes;
+				}
+				MC_TM("LoadPng: png_read_row strip loop done");
+
+				free(strip);
+				strip = NULL;
+				free(line);
+				line = NULL;
 			}
 
 			png_read_end(png_ptr, info_ptr);
@@ -901,63 +1270,54 @@ namespace Aurora
 			fclose(fp);
 			MC_TM("LoadPng: fclose done");
 
-			Image *Image1 = new Image();
-			MC_TMP("LoadPng: new Image", Image1);
-			// Same reasoning as the texel buffer: the field writes immediately below would store into a
-			// low address if this came back null.
-			if (Image1 == NULL)
+			if (needFullLinear)
 			{
-				MC_TM("LoadPng: Image allocation failed, abandoning this file");
-				free(Buffer);
-				return NULL;
-			}
+				Image1 = new Image();
+				MC_TMP("LoadPng: new Image", Image1);
+				if (Image1 == NULL)
+				{
+					MC_TM("LoadPng: Image allocation failed, abandoning this file");
+					free(Buffer);
+					return NULL;
+				}
 
-			Image1->Width = width;
-			Image1->Height = height;
-			Image1->power2Width = Power2Width;
-			Image1->power2Height = Power2Height;
-			Image1->vRam = Vram;
-			Image1->ColorMode = ColorMode;
-			Image1->Swizzle = Swizzle;
+				Image1->Width = width;
+				Image1->Height = height;
+				Image1->power2Width = Power2Width;
+				Image1->power2Height = Power2Height;
+				Image1->placed = placed;
+				Image1->placeX = placeX;
+				Image1->placeY = placeY;
+				Image1->vRam = Vram;
+				Image1->ColorMode = ColorMode;
+				Image1->Swizzle = Swizzle;
 
-			MC_TM("LoadPng: allocating the image data");
-			if (Vram == 1)
-			{
-				Image1->ImageData = (unsigned short*)getStaticVramTexture(Power2Width,Power2Height,ColorMode);
+				MC_TM("LoadPng: allocating the image data");
+				if (Vram == 1)
+					Image1->ImageData = (unsigned short*)getStaticVramTexture(Power2Width,Power2Height,ColorMode);
+				else
+					Image1->ImageData = (unsigned short*)malloc((size_t)Image1->power2Height * Image1->power2Width * OutBytesPerPixel);
+				MC_TMP("LoadPng: image data", Image1->ImageData);
+				if (Image1->ImageData == NULL)
+				{
+					MC_TM("LoadPng: image data allocation FAILED, releasing and returning NULL");
+					free(Buffer);
+					Buffer = NULL;
+					delete Image1;
+					return NULL;
+				}
 
-			}else
-			{
-				Image1->ImageData = (unsigned short*)malloc(Image1->power2Height*Image1->power2Width*OutBytesPerPixel);
-			}
-			MC_TMP("LoadPng: image data", Image1->ImageData);
+				MC_TM("LoadPng: swizzle enter");
+				if (Swizzle)
+					swizzle_fast((u8*)Image1->ImageData,(const u8*)Buffer,Image1->power2Width*OutBytesPerPixel,Image1->power2Height);
+				else
+					memcpy(Image1->ImageData, Buffer, (size_t)Image1->power2Height * Image1->power2Width * OutBytesPerPixel);
+				MC_TM("LoadPng: swizzle done");
 
-			// THE GUARD THAT WAS MISSING, and the fault it caused. swizzle_fast is the very next
-			// statement and it writes 128-byte blocks straight through this pointer; with a null
-			// destination the first store is 4(v1) and the console dies on an unhandled "Write Word
-			// at 00000004". Measured under the nether probe: the 512x512 title background reloading
-			// into a heap with about 2 MB free, where line + Buffer + this buffer peak at roughly
-			// twice the texture size. Returning NULL leaves the caller's texture released, which
-			// SafeImage already renders as nothing -- the same outcome as an asset that is not on
-			// the card, and a great deal better than a power-off.
-			if (Image1->ImageData == NULL)
-			{
-				MC_TM("LoadPng: image data allocation FAILED, releasing and returning NULL");
 				free(Buffer);
 				Buffer = NULL;
-				delete Image1;
-				return NULL;
+				MC_TM("LoadPng: texel buffer freed");
 			}
-
-			MC_TM("LoadPng: swizzle enter");
-			if (Swizzle)
-				swizzle_fast((u8*)Image1->ImageData,(const u8*)Buffer,Image1->power2Width*OutBytesPerPixel,Image1->power2Height);
-			else
-				memcpy(Image1->ImageData, Buffer, Image1->power2Height * Image1->power2Width * OutBytesPerPixel);
-			MC_TM("LoadPng: swizzle done");
-
-			free(Buffer);
-			Buffer = NULL;	// as above: the cache flush below is not the last libpng-adjacent step
-			MC_TM("LoadPng: texel buffer freed");
 
 			//clear the cache or there will be some errors
 			sceKernelDcacheWritebackInvalidateAll();

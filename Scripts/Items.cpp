@@ -632,7 +632,7 @@ MooshroomItem1::MooshroomItem1():BaseItem()
 
 	plane = 12;
 
-	name = "Mushroom";
+	name = "Red Mushroom";
 	terrainTexture = true;
 }
 
@@ -645,7 +645,7 @@ MooshroomItem2::MooshroomItem2():BaseItem()
 
 	plane = 13;
 
-	name = "Mushroom";
+	name = "Brown Mushroom";
 	terrainTexture = true;
 }
 
@@ -1037,13 +1037,6 @@ const float kHeldBowAimTilt = -kBowSpriteArrowAngle;                        // =
 // is rHandAngle = 1.5*PI turned by the artwork's angle. Solve 1.375PI + tilt = 1.5PI - art:
 const float kHeldBowSkeletonTilt = (1.5f * PI - 1.375f * PI) - kBowSpriteArrowAngle;  // = -PI/8, -22.5 deg
 
-// First person. No arm is drawn here -- the sprite is a flat quad held across the screen -- so
-// "parallel to the arm" is taken as the same thing it means in the other two hands, where the arm is
-// level at rest: the artwork's arrow ends up in the aim's own horizontal plane, so the bow points
-// where the shot goes instead of below it. StatePlay's chain is RotX(-0.33) RotY(-1.47 + PI) followed
-// by this RotZ, which is a three-dimensional chain and has no closed form as tidy as the two above, so
-// it is solved numerically by the script named above. The value it prints, for animDest 0:
-const float kHeldBowFirstPersonTilt = -0.46847f;                            // -26.85 degrees
 
 int BowHeldMeshId(int stage)
 {
@@ -1480,7 +1473,7 @@ GlassPanelItem::GlassPanelItem():BaseItem()
 
 	terrainTexture = true;
 
-	name = "Glass Panel";
+	name = "Glass Pane";
 }
 
 item_t GlassPanelItem::getID(){ return 349;}
@@ -1596,7 +1589,7 @@ PaintningItem::PaintningItem():BaseItem()
 	textureRow = 14;
 	plane = 10;
 
-	name = "Paintning";
+	name = "Painting";
 }
 
 item_t PaintningItem::getID(){ return 360;}
@@ -1774,7 +1767,7 @@ MagnetaDye::MagnetaDye():BaseItem()
 	plane = 15;
 	itemType = 'Y';
 
-	name = "Magneta Dye";
+	name = "Magenta Dye";
 }
 
 item_t MagnetaDye::getID(){ return 376;}
@@ -2202,3 +2195,35 @@ VillagerSpawnEgg::VillagerSpawnEgg():BaseItem()
     name = "Spawn Villager";
 }
 item_t VillagerSpawnEgg::getID(){ return 425;}
+
+Emerald::Emerald():BaseItem()
+{
+    // Vanilla 1.7 items.png cell (10, 11) from the top-left. textureRow counts up from the
+    // bottom of the 256px atlas, so row 11 from the top is textureRow 4.
+    textureRow = 4;
+    plane = 10;
+    name = "Emerald";
+}
+item_t Emerald::getID(){ return 426;}
+
+NetherQuartz::NetherQuartz():BaseItem()
+{
+    // items.png cell (4, 10) from the top-left, empty in every pack. textureRow counts up
+    // from the bottom, so row 10 from the top is textureRow 5. tools/make-quartz.py paints it.
+    textureRow = 5;
+    plane = 4;
+    name = "Nether Quartz";
+}
+item_t NetherQuartz::getID(){ return 427;}
+
+BlazeRod::BlazeRod():BaseItem(){ textureRow=5;plane=0;name="Blaze Rod"; }
+item_t BlazeRod::getID(){ return 428; }
+
+GhastTear::GhastTear():BaseItem(){ textureRow=5;plane=1;name="Ghast Tear"; }
+item_t GhastTear::getID(){ return 429; }
+
+MagmaCream::MagmaCream():BaseItem(){ textureRow=5;plane=2;name="Magma Cream"; }
+item_t MagmaCream::getID(){ return 430; }
+
+GoldNugget::GoldNugget():BaseItem(){ textureRow=5;plane=3;name="Gold Nugget"; }
+item_t GoldNugget::getID(){ return 431; }

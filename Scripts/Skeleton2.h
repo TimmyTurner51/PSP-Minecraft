@@ -28,6 +28,10 @@ public:
     void TakeDamage(float damage, float power, float dt);
     void TakeDamageFromPointExplosion(float damage, float power, float dt, Vector3 point);
 
+    // Another skeleton's arrow just landed. The victim shoots that skeleton until one of them
+    // dies or they get too far apart. The shooter does not turn until a shot comes back.
+    void Retaliate(int shooterNumber);
+
     // --- Debug stick -----------------------------------------------------------
     // The bow leads the list because it is what this mob is being tested for; the generic set
     // follows in the base's order, so DebugAction delegates anything past index 0 back down.
@@ -75,10 +79,19 @@ private:
     float shootRecoil;    // 1 at the moment of release, decaying to 0
     bool shootDrawing;    // true between the AI's call and the arrow leaving
 
-    // Whether the draw in progress came from the ranged AI rather than from the debug stick's button.
-    // Only an AI draw leaves with the elevation to the player solved for it; an unaided draw flies
-    // level along whatever the skeleton was already facing. See ShootArrow.
+    // Only an AI draw leaves with elevation solved for it. A duel draw aims at the other skeleton;
+    // a player draw aims at the player. An unaided draw flies level along the facing.
     bool shootAimed;
+    bool shootAtRival;
+
+    // The skeleton whose arrow last hit this one, or -1. Looked up in the world's skeleton list
+    // by mob number, because a saved pointer would dangle when that skeleton is removed.
+    int duelNumber;
+
+    // The other skeleton, or NULL if the number is clear, dead, or farther than the leash.
+    Skeleton* DuelRival();
+    // Bow AI aimed at the rival instead of the player. Same ranges as the player fight.
+    void DuelThink(float dt, Skeleton* rival, bool* callShoot);
 
     // Looses one Arrow2 from the eye, into world->mArrows so the player's bow and the skeleton share
     // one list and one block-collision test. Called at the end of the draw, from Update.

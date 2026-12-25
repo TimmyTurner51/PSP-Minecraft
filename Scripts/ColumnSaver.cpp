@@ -1,5 +1,8 @@
 #include "ColumnSaver.h"
 #include "ChunkColumn.h"
+#include "LaunchDir.h"
+
+#include <Aurora/Utils/Logger.h>
 
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
@@ -31,6 +34,18 @@ namespace
     Job gJobs[kSlots];
     unsigned int gSeq = 0;
 
+    // One load in flight. The main thread allocated `col`; the worker only fills its arrays.
+    struct LoadJob
+    {
+        volatile int state;
+        ChunkColumn* col;
+        char path[kPathLen];
+        int seed;
+        int stamp;
+        bool ok;
+    };
+    LoadJob gLoad;
+
     SceUID gThread = -1;
     SceUID gWorkSema = -1;
     volatile bool gStop = false;
@@ -40,6 +55,7 @@ namespace
     // Where the last failed write stopped (see FailStage) and the sce/zlib code it got.
     volatile int gLastFailStage = 0;
     volatile int gLastFailCode = 0;
+    char gLastFailPath[kPathLen];
     enum FailStage { kFailNone = 0, kFailDeflateInit, kFailOpen, kFailDeflate, kFailWrite, kFailFinish, kFailChdir };
 
     // The main thread's folder, copied before the worker starts. sceIo keeps a working directory
@@ -120,45 +136,75 @@ namespace
         {
             gLastFailStage = kFailOpen;
             gLastFailCode = fd;
+            strncpy(gLastFailPath, job.path, kPathLen - 1);
+            gLastFailPath[kPathLen - 1] = 0;
             deflateEnd(&zs);
             return false;
         }
 
-        // Exactly what SaveColumnFile writes with gzwrite: seven native ints, then the two arrays.
-        int header[7];
-        header[0] = 0x3243484C; // LHC2
+        // Exactly what SaveColumnFile writes with gzwrite: eight native ints, then the two arrays.
+        int header[8];
+        header[0] = 0x3343484C; // LHC3
         header[1] = job.seed;
         header[2] = job.stamp;
         header[3] = col->cx;
         header[4] = col->cz;
         header[5] = col->chunkSize;
         header[6] = col->height;
-        const int vol = col->Volume();
+        // A column is only ever queued for saving once it is generated, so an unstamped version
+        // means this build generated it and the stamp was missed -- not that it is old terrain.
+        // Writing 1 here used to label the spawn 3x3 as pre-rework, and every neighbour then
+        // eased its heights toward "old" terrain that was in fact brand new.
+        header[7] = col->fileGenVersion > 0 ? col->fileGenVersion : kTerrainGenVersion;
 
-        const unsigned char* parts[3];
-        unsigned int lens[3];
-        parts[0] = (const unsigned char*)header;      lens[0] = sizeof(header);
-        parts[1] = (const unsigned char*)col->blocks;  lens[1] = sizeof(block_t) * (unsigned int)vol;
-        parts[2] = (const unsigned char*)col->settings; lens[2] = sizeof(block_settings_t) * (unsigned int)vol;
-
-        zs.next_out = gOut;
-        zs.avail_out = kOutBytes;
-        bool ok = true;
-        for(int p = 0; p < 3 && ok; p++)
+        static const block_t kZeroBlocks[256] = {0};
+        static const block_settings_t kZeroSettings[256] = {0};
+        auto deflateChunk = [&](const unsigned char* data, unsigned int len) -> bool
         {
-            zs.next_in = (Bytef*)parts[p];
-            zs.avail_in = lens[p];
-            while(zs.avail_in > 0 && ok)
+            zs.next_in = (Bytef*)data;
+            zs.avail_in = len;
+            while(zs.avail_in > 0)
             {
                 int r = deflate(&zs, Z_NO_FLUSH);
                 if(r != Z_OK && r != Z_BUF_ERROR)
                 {
                     gLastFailStage = kFailDeflate;
                     gLastFailCode = r;
-                    ok = false;
+                    return false;
                 }
-                else if(zs.avail_out == 0)
-                    ok = FlushOut(zs, fd);
+                if(zs.avail_out == 0 && !FlushOut(zs, fd))
+                    return false;
+            }
+            return true;
+        };
+
+        zs.next_out = gOut;
+        zs.avail_out = kOutBytes;
+        bool ok = deflateChunk((const unsigned char*)header, sizeof(header));
+        // LHC3 layout: blocks[lx + y*16 + lz*16*height], then settings[...].
+        // Each ChunkSection stores lx | (ly<<4) | (lz<<8), so (lz, sy) is 256 contiguous cells.
+        for(int lz = 0; lz < col->chunkSize && ok; lz++)
+        {
+            for(int sy = 0; sy < col->sectionCount && ok; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                const ChunkSection* s = col->sections[sy];
+                const block_t* src = s ? (s->blocks + (lz << 8)) : kZeroBlocks;
+                ok = deflateChunk((const unsigned char*)src, (unsigned int)(rows * 16) * sizeof(block_t));
+            }
+        }
+        for(int lz = 0; lz < col->chunkSize && ok; lz++)
+        {
+            for(int sy = 0; sy < col->sectionCount && ok; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                const ChunkSection* s = col->sections[sy];
+                const block_settings_t* src = s ? (s->settings + (lz << 8)) : kZeroSettings;
+                ok = deflateChunk((const unsigned char*)src, (unsigned int)(rows * 16) * sizeof(block_settings_t));
             }
         }
         while(ok)
@@ -186,6 +232,93 @@ namespace
         return ok;
     }
 
+    // Inflates from the open file into dst until it holds len bytes. gOut is the input buffer: the
+    // worker runs one job at a time, so a load never shares it with a save.
+    bool InflateInto(z_stream& zs, SceUID fd, unsigned char* dst, unsigned int len)
+    {
+        zs.next_out = dst;
+        zs.avail_out = len;
+        while(zs.avail_out > 0)
+        {
+            if(zs.avail_in == 0)
+            {
+                int n = sceIoRead(fd, gOut, kOutBytes);
+                if(n <= 0)
+                    return false;
+                zs.next_in = gOut;
+                zs.avail_in = (uInt)n;
+            }
+            int r = inflate(&zs, Z_NO_FLUSH);
+            if(r == Z_STREAM_END)
+                return zs.avail_out == 0;
+            if(r != Z_OK && r != Z_BUF_ERROR)
+                return false;
+        }
+        return true;
+    }
+
+    // Reads only what LoadColumnFile accepts without question: an LHC2/LHC3 file of this world and
+    // column. Anything else (8-bit LHC1, a foreign or truncated file) fails here and the main thread
+    // runs the synchronous loader, which already knows how to reject, delete and log those.
+    bool ReadColumn(const LoadJob& job)
+    {
+        ChunkColumn* col = job.col;
+        if(col == 0)
+            return false;
+        SceUID fd = sceIoOpen(job.path, PSP_O_RDONLY, 0);
+        if(fd < 0)
+            return false;
+        gArenaUsed = 0;
+        z_stream zs;
+        memset(&zs, 0, sizeof(zs));
+        zs.zalloc = ArenaAlloc;
+        zs.zfree = ArenaFree;
+        // 15 + 16: a gzip member with any window up to 32 KB (gzwrite's files use the full window).
+        if(inflateInit2(&zs, 15 + 16) != Z_OK)
+        {
+            sceIoClose(fd);
+            return false;
+        }
+        int header[7];
+        bool ok = InflateInto(zs, fd, (unsigned char*)header, sizeof(header));
+        if(ok)
+            ok = (header[0] == 0x3243484C || header[0] == 0x3343484C) && header[1] == job.seed && header[2] == job.stamp &&
+                 header[3] == col->cx && header[4] == col->cz && header[5] == col->chunkSize &&
+                 header[6] == col->height;
+        int genVersion = 1;    // LHC2 carries no version
+        if(ok && header[0] == 0x3343484C)
+            ok = InflateInto(zs, fd, (unsigned char*)&genVersion, sizeof(genVersion));
+        if(ok)
+            col->fileGenVersion = genVersion;
+        for(int lz = 0; lz < col->chunkSize && ok; lz++)
+        {
+            for(int sy = 0; sy < col->sectionCount && ok; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                ChunkSection* s = col->sections[sy];
+                if(!s) { ok = false; break; }
+                ok = InflateInto(zs, fd, (unsigned char*)(s->blocks + (lz << 8)), (unsigned int)(rows * 16) * sizeof(block_t));
+            }
+        }
+        for(int lz = 0; lz < col->chunkSize && ok; lz++)
+        {
+            for(int sy = 0; sy < col->sectionCount && ok; sy++)
+            {
+                int rows = col->height - (sy << 4);
+                if(rows > 16) rows = 16;
+                if(rows <= 0) break;
+                ChunkSection* s = col->sections[sy];
+                if(!s) { ok = false; break; }
+                ok = InflateInto(zs, fd, (unsigned char*)(s->settings + (lz << 8)), (unsigned int)(rows * 16) * sizeof(block_settings_t));
+            }
+        }
+        inflateEnd(&zs);
+        sceIoClose(fd);
+        return ok;
+    }
+
     int WorkerMain(SceSize, void*)
     {
         if(gCwd[0] != 0)
@@ -202,6 +335,16 @@ namespace
             sceKernelWaitSema(gWorkSema, 1, 0);
             if(gStop)
                 break;
+            // A load first: the streamer is waiting on it, while a save only holds memory.
+            if(gLoad.state == kQueued)
+            {
+                gLoad.state = kWriting;
+                const unsigned int t0 = sceKernelGetSystemTimeLow();
+                gLoad.ok = ReadColumn(gLoad);
+                gWorkerUs += sceKernelGetSystemTimeLow() - t0;
+                gLoad.state = kDone;
+                continue;
+            }
             int pick = -1;
             for(int i = 0; i < kSlots; i++)
             {
@@ -235,6 +378,32 @@ namespace
 
 namespace ColumnSaver
 {
+    static char bootDir[kPathLen] = {};
+
+    void SetBootPath(const char* path)
+    {
+        if(!path || !*path || gThread >= 0)
+            return;
+        const char* slash = strrchr(path, '/');
+        const char* device = strchr(path, ':');
+        if(!slash || !device || device == path || device >= slash || device[1] != '/' ||
+           !slash[1] || slash - path >= kPathLen || strstr(path, "/../"))
+            return;
+        // Only accept an absolute, accessible executable path. Never change
+        // the working directory or override the launcher's explicit handoff.
+        SceIoStat st;
+        if(sceIoGetstat(path, &st) < 0 || st.st_size <= 0)
+            return;
+        memcpy(bootDir, path, slash - path);
+        bootDir[slash - path] = 0;
+    }
+
+    static const char* SaveDirectory()
+    {
+        const char* launch = MC_AppliedLaunchDir();
+        return launch && strchr(launch, ':') ? launch : bootDir;
+    }
+
     bool Start()
     {
         if(gThread >= 0)
@@ -244,16 +413,18 @@ namespace ColumnSaver
             gJobs[i].state = kFree;
             gJobs[i].col = 0;
         }
+        gLoad.state = kFree;
+        gLoad.col = 0;
         gStop = false;
         gCwd[0] = 0;
-        if(getcwd(gCwd, sizeof(gCwd)) == 0)
-            gCwd[0] = 0;
-        else
+        // sceIoChdir does not update newlib, so getcwd() is "/" on the console and a path built
+        // from it (/Save/...) cannot be opened. The launch handoff is the real ms0: folder.
         {
-            int n = (int)strlen(gCwd);
-            while(n > 1 && gCwd[n - 1] == '/')
-                gCwd[--n] = 0;
+            const char* launch = SaveDirectory();
+            if(launch != 0 && strchr(launch, ':') != 0 && (int)strlen(launch) < kPathLen)
+                strcpy(gCwd, launch);
         }
+        Aurora::Utils::Logger::Instance()->LogMessage("column saver dir %s\n", gCwd[0] ? gCwd : "(none)");
         gWorkSema = sceKernelCreateSema("colsave_work", 0, 0, 64, 0);
         if(gWorkSema < 0)
             return false;
@@ -264,7 +435,13 @@ namespace ColumnSaver
             gWorkSema = -1;
             return false;
         }
-        sceKernelStartThread(gThread, 0, 0);
+        if(sceKernelStartThread(gThread, 0, 0) < 0)
+        {
+            sceKernelDeleteThread(gThread);
+            sceKernelDeleteSema(gWorkSema);
+            gThread = gWorkSema = -1;
+            return false;
+        }
         return true;
     }
 
@@ -272,6 +449,7 @@ namespace ColumnSaver
     {
         if(gThread < 0)
             return;
+        AbandonLoad();
         Drain();
         gStop = true;
         sceKernelSignalSema(gWorkSema, 1);
@@ -282,9 +460,9 @@ namespace ColumnSaver
         gWorkSema = -1;
     }
 
-    // The game's paths are relative to its own folder, which only the main thread's C library knows:
-    // the firmware (and PPSSPP) keep a current directory per thread, and the worker has none. So the
-    // path is made absolute here, on the main thread, with the folder getcwd reports.
+    // The game's paths are relative to its own folder. The firmware keeps a current directory per
+    // thread, and the worker has none until it chdirs. newlib's getcwd() is "/" here (sceIoChdir
+    // never updates it), so the folder is the one the launch handoff applied.
     static bool AbsolutePath(const char* rel, char* out, int outLen)
     {
         if(strchr(rel, ':') != 0)
@@ -294,12 +472,16 @@ namespace ColumnSaver
             strcpy(out, rel);
             return true;
         }
-        char cwd[kPathLen];
-        if(getcwd(cwd, sizeof(cwd)) == 0)
-            return false;
+        const char* cwd = gCwd;
+        // Start() fills gCwd. A caller that builds a path first has to do it itself.
+        if(cwd[0] == 0)
+        {
+            const char* launch = SaveDirectory();
+            if(launch == 0 || strchr(launch, ':') == 0)
+                return false;
+            cwd = launch;
+        }
         int n = (int)strlen(cwd);
-        while(n > 0 && cwd[n - 1] == '/')
-            cwd[--n] = 0;
         if(n + 1 + (int)strlen(rel) >= outLen)
             return false;
         sprintf(out, "%s/%s", cwd, rel);
@@ -386,6 +568,74 @@ namespace ColumnSaver
         return 0;
     }
 
+    bool Writing(int cx, int cz)
+    {
+        for(int i = 0; i < kSlots; i++)
+        {
+            const Job& job = gJobs[i];
+            if(job.state == kWriting && job.col != 0 && job.col->cx == cx && job.col->cz == cz)
+                return true;
+        }
+        return false;
+    }
+
+    bool EnqueueLoad(ChunkColumn* col, const char* path, int seed, int stamp)
+    {
+        if(col == 0 || path == 0 || gLoad.state != kFree)
+            return false;
+        char full[kPathLen];
+        if(!AbsolutePath(path, full, kPathLen))
+            return false;
+        if(!Start())
+            return false;
+        // Pre-allocate sections on the main thread so the worker never calls malloc.
+        col->EnsureAllSections();
+        gLoad.col = col;
+        strcpy(gLoad.path, full);
+        gLoad.seed = seed;
+        gLoad.stamp = stamp;
+        gLoad.ok = false;
+        gLoad.state = kQueued;
+        sceKernelSignalSema(gWorkSema, 1);
+        return true;
+    }
+
+    int PollLoad(ChunkColumn* col)
+    {
+        if(col == 0 || gLoad.col != col || gLoad.state == kFree)
+            return kLoadUnknown;
+        if(gLoad.state != kDone)
+            return kLoadPending;
+        const bool ok = gLoad.ok;
+        gLoad.col = 0;
+        gLoad.state = kFree;
+        if(ok)
+            col->CompactEmptySections();
+        return ok ? kLoadOk : kLoadFailed;
+    }
+
+    void AbandonLoad()
+    {
+        if(gLoad.state == kFree)
+            return;
+        // Queued and not started: the worker will wake, find nothing, and wait again.
+        if(gLoad.state == kQueued)
+            gLoad.state = kDone;
+        while(gLoad.state == kWriting)
+            Yield();
+        delete gLoad.col;
+        gLoad.col = 0;
+        gLoad.state = kFree;
+    }
+
+    bool HasFreeSlot()
+    {
+        for(int i = 0; i < kSlots; i++)
+            if(gJobs[i].state == kFree)
+                return true;
+        return false;
+    }
+
     bool Busy()
     {
         for(int i = 0; i < kSlots; i++)
@@ -419,4 +669,6 @@ namespace ColumnSaver
         stage = gLastFailStage;
         code = gLastFailCode;
     }
+
+    const char* LastFailPath() { return gLastFailPath; }
 }

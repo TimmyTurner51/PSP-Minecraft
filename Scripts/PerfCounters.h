@@ -95,6 +95,9 @@ enum PerfPhase
     kPhVblank,        // EndFrame: sceDisplayWaitVblankStart
     kPhSave,          // SaveColumnFile: deflate + memory-stick write of an unloaded column
     kPhLoad,          // LoadColumnFile: memory-stick read + inflate
+    kPhHeapWalk,      // HeapFreeKB's uncached mallinfo walk over every free chunk
+    kPhUpdPre,        // StatePlay::Update up to UpdateWorldProcesses (input, player, mobs, ...)
+    kPhUpdProcess,    // UpdateWorldProcesses as a whole
     kPhaseCount
 };
 
@@ -173,6 +176,9 @@ namespace Perf
     /// logged as they stand, so a frame's cost can be read beside what was in the world.
     void Frame(float dt, int mobs, int drops, int tnts, int arrows, int particles);
 
+    /// Closes one frame period and opens the next. Called once at the top of the main loop.
+    void FrameBoundary();
+
     /// Time around UpdateWorldProcesses, the frame's share of the mesh/light/redstone machinery.
     void ProcessBegin();
     void ProcessEnd();
@@ -191,6 +197,7 @@ namespace Perf
 // reason: a release build has no Perf namespace at all, so a bare `Perf::Frame(...)` at a call site
 // would not compile out.
 #define MC_PERF_FRAME(...)  Perf::Frame(__VA_ARGS__)
+#define MC_PERF_FRAME_BOUNDARY() Perf::FrameBoundary()
 #define MC_PERF_RESET()     Perf::ResetAll()
 #define MC_PERF_PROCESS_BEGIN() Perf::ProcessBegin()
 #define MC_PERF_PROCESS_END()   Perf::ProcessEnd()
@@ -204,6 +211,7 @@ namespace Perf
 #define MC_PERF_ADD(c, n) ((void)0)
 #define MC_PERF_SET(c, n) ((void)0)
 #define MC_PERF_FRAME(...)      ((void)0)
+#define MC_PERF_FRAME_BOUNDARY() ((void)0)
 #define MC_PERF_RESET()         ((void)0)
 #define MC_PERF_PROCESS_BEGIN() ((void)0)
 #define MC_PERF_PROCESS_END()   ((void)0)

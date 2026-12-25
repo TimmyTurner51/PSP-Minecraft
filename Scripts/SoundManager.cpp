@@ -121,7 +121,13 @@ SoundManager::~SoundManager()
     {
         pgeWavUnload(eatSounds[i]);
         pgeWavUnload(hitSounds[i]);
-        pgeWavUnload(digSounds[i]);
+    }
+    for(int i = 0; i < 7; i++)
+    {
+        for(int k = 0; k < 4; k++)
+        {
+            pgeWavUnload(digSounds[i][k]);
+        }
     }
     for(int i = 0; i <= 1; i++)
     {
@@ -153,7 +159,23 @@ SoundManager::~SoundManager()
     {
         pgeWavUnload(skeletonHurtSounds[i]);
         pgeWavUnload(skeletonStepSounds[i]);
+        pgeWavUnload(villagerHurtSounds[i]);
     }
+    for(int i = 0; i < 3; i++)
+    {
+        pgeWavUnload(villagerSaySounds[i]);
+    }
+    pgeWavUnload(villagerDeathSound);
+    pgeWavUnload(villagerHaggleSound);
+    pgeWavUnload(villagerYesSound);
+    pgeWavUnload(villagerNoSound);
+    for(int i = 0; i < 4; i++)
+    {
+        pgeWavUnload(ironGolemHitSounds[i]);
+        pgeWavUnload(ironGolemWalkSounds[i]);
+    }
+    pgeWavUnload(ironGolemDeathSound);
+    pgeWavUnload(ironGolemThrowSound);
 }
 
 void SoundManager::Init()
@@ -322,6 +344,28 @@ void SoundManager::Init()
     skeletonStepSounds[3] = LoadSfx("Assets/Sounds/mobs/skeleton/step4.wav");
     skeletonDeathSound = LoadSfx("Assets/Sounds/mobs/skeleton/death.wav");
 
+    villagerSaySounds[0] = LoadSfx("Assets/Sounds/mobs/villager/idle1.wav");
+    villagerSaySounds[1] = LoadSfx("Assets/Sounds/mobs/villager/idle2.wav");
+    villagerSaySounds[2] = LoadSfx("Assets/Sounds/mobs/villager/idle3.wav");
+    villagerHurtSounds[0] = LoadSfx("Assets/Sounds/mobs/villager/hit1.wav");
+    villagerHurtSounds[1] = LoadSfx("Assets/Sounds/mobs/villager/hit2.wav");
+    villagerHurtSounds[2] = LoadSfx("Assets/Sounds/mobs/villager/hit3.wav");
+    villagerHurtSounds[3] = LoadSfx("Assets/Sounds/mobs/villager/hit4.wav");
+    villagerDeathSound = LoadSfx("Assets/Sounds/mobs/villager/death.wav");
+    villagerHaggleSound = LoadSfx("Assets/Sounds/mobs/villager/haggle1.wav");
+    villagerYesSound = LoadSfx("Assets/Sounds/mobs/villager/yes1.wav");
+    villagerNoSound = LoadSfx("Assets/Sounds/mobs/villager/no1.wav");
+
+    ironGolemHitSounds[0] = LoadSfx("Assets/Sounds/mobs/irongolem/hit1.wav");
+    ironGolemHitSounds[1] = LoadSfx("Assets/Sounds/mobs/irongolem/hit2.wav");
+    ironGolemHitSounds[2] = LoadSfx("Assets/Sounds/mobs/irongolem/hit3.wav");
+    ironGolemHitSounds[3] = LoadSfx("Assets/Sounds/mobs/irongolem/hit4.wav");
+    ironGolemDeathSound = LoadSfx("Assets/Sounds/mobs/irongolem/death.wav");
+    ironGolemThrowSound = LoadSfx("Assets/Sounds/mobs/irongolem/throw.wav");
+    ironGolemWalkSounds[0] = LoadSfx("Assets/Sounds/mobs/irongolem/walk1.wav");
+    ironGolemWalkSounds[1] = LoadSfx("Assets/Sounds/mobs/irongolem/walk2.wav");
+    ironGolemWalkSounds[2] = LoadSfx("Assets/Sounds/mobs/irongolem/walk3.wav");
+    ironGolemWalkSounds[3] = LoadSfx("Assets/Sounds/mobs/irongolem/walk4.wav");
 
 	//grass sounds
 	grassSounds[0] = LoadSfx("Assets/Sounds/walking/grass/grass1.wav");
@@ -362,9 +406,22 @@ void SoundManager::Init()
 	//glass
 	glass = LoadSfx("Assets/Sounds/dig/glass1.wav");
 
-	digSounds[0] = LoadSfx("Assets/Sounds/dig/grass1.wav");
-	digSounds[1] = LoadSfx("Assets/Sounds/dig/gravel1.wav");
-	digSounds[2] = LoadSfx("Assets/Sounds/dig/stone1.wav");
+	// Digging: the four vanilla dig variants per material (imported by
+	// tools/make-vanilla-dig-sounds.py). Until now only one grass/gravel/stone
+	// clip existed and every other material's dig/break hit reused its walking
+	// clips, which is why so much mining sounded wrong or missing.
+	{
+		const char* digNames[7] = {"grass","gravel","stone","wood","cloth","sand","snow"};
+		for(int i = 0; i < 7; i++)
+		{
+			for(int k = 0; k < 4; k++)
+			{
+				std::string digPath = std::string("Assets/Sounds/dig/") + digNames[i] + (char)('1' + k) + ".wav";
+				digSounds[i][k] = LoadSfx(digPath.c_str());
+			}
+		}
+	}
+	digVariant = 0;
 
     // Eat sounds
 	eatSounds[0] = LoadSfx("Assets/Sounds/eat/eat1.wav");
@@ -615,43 +672,13 @@ void SoundManager::PlayEndDigSound(int type)
 {
 	if(playerSounds)
 	{
-		switch(type)
+		if(type >= 0 && type <= 6)
 		{
-			case 0://grass
+			pgeWav* clip = digSounds[type][rand() % 4];
+			if(clip != NULL)
 			{
-				pgeWavPlay(digSounds[0]);
+				pgeWavPlay(clip);
 			}
-			break;
-			case 1://gravel
-			{
-				pgeWavPlay(digSounds[1]);
-			}
-			break;
-			case 2://stone
-			{
-				pgeWavPlay(digSounds[2]);
-			}
-			break;
-			case 3://wood
-			{
-				pgeWavPlay(woodSounds[rand() % 4]);
-			}
-			break;
-            case 4://cloth
-			{
-			    pgeWavPlay(snowSounds[rand() % 4]);
-			}
-			break;
-            case 5://sand
-			{
-				pgeWavPlay(sandSounds[rand() % 4]);
-			}
-			break;
-            case 6://snow
-			{
-				pgeWavPlay(snowSounds[rand() % 4]);
-			}
-			break;
 		}
 	}
 }
@@ -1064,6 +1091,130 @@ void SoundManager::PlaySkeletonDeathSound(float distanceToPlayer)
     }
 }
 
+void SoundManager::PlayVillagerSaySound(float distanceToPlayer)
+{
+	if(playerSounds)
+    {
+        int i = rand()%3;
+        if(distanceToPlayer < 15.0f)
+        {
+            distanceToPlayer -= 2.0f;
+            if(distanceToPlayer < 0)
+            {
+                distanceToPlayer = 0.0f;
+            }
+            float volume = (15.0f-distanceToPlayer)/15.0f*100.0f;
+            pgeWavVolume(villagerSaySounds[i],volume,volume);
+            pgeWavPlay(villagerSaySounds[i]);
+        }
+    }
+}
+
+void SoundManager::PlayVillagerHurtSound(float distanceToPlayer)
+{
+	if(playerSounds)
+    {
+        int i = rand()%4;
+        if(distanceToPlayer < 15.0f)
+        {
+            distanceToPlayer -= 2.0f;
+            if(distanceToPlayer < 0)
+            {
+                distanceToPlayer = 0.0f;
+            }
+            float volume = (15.0f-distanceToPlayer)/15.0f*100.0f;
+            pgeWavVolume(villagerHurtSounds[i],volume,volume);
+            pgeWavPlay(villagerHurtSounds[i]);
+        }
+    }
+}
+
+void SoundManager::PlayVillagerDeathSound(float distanceToPlayer)
+{
+	if(playerSounds)
+    {
+        if(distanceToPlayer < 15.0f)
+        {
+            distanceToPlayer -= 2.0f;
+            if(distanceToPlayer < 0)
+            {
+                distanceToPlayer = 0.0f;
+            }
+            float volume = (15.0f-distanceToPlayer)/15.0f*100.0f;
+            pgeWavVolume(villagerDeathSound,volume,volume);
+            pgeWavPlay(villagerDeathSound);
+        }
+    }
+}
+
+static void PlayGolemClip(pgeWav* clip, float distanceToPlayer)
+{
+    if(clip == NULL)
+        return;
+    if(distanceToPlayer < 15.0f)
+    {
+        distanceToPlayer -= 2.0f;
+        if(distanceToPlayer < 0)
+            distanceToPlayer = 0.0f;
+        float volume = (15.0f - distanceToPlayer) / 15.0f * 100.0f;
+        pgeWavVolume(clip, volume, volume);
+        pgeWavPlay(clip);
+    }
+}
+
+void SoundManager::PlayIronGolemHurtSound(float distanceToPlayer)
+{
+    if(playerSounds)
+        PlayGolemClip(ironGolemHitSounds[rand() % 4], distanceToPlayer);
+}
+
+void SoundManager::PlayIronGolemDeathSound(float distanceToPlayer)
+{
+    if(playerSounds)
+        PlayGolemClip(ironGolemDeathSound, distanceToPlayer);
+}
+
+void SoundManager::PlayIronGolemThrowSound(float distanceToPlayer)
+{
+    if(playerSounds)
+        PlayGolemClip(ironGolemThrowSound, distanceToPlayer);
+}
+
+void SoundManager::PlayIronGolemStepSound(float distanceToPlayer)
+{
+    if(playerSounds)
+        PlayGolemClip(ironGolemWalkSounds[rand() % 4], distanceToPlayer);
+}
+
+// The trade clips only play while the trade screen is open, so the villager is always in reach and
+// the volume is flat.
+void SoundManager::PlayVillagerHaggleSound()
+{
+    if(playerSounds && villagerHaggleSound != NULL)
+    {
+        pgeWavVolume(villagerHaggleSound,100,100);
+        pgeWavPlay(villagerHaggleSound);
+    }
+}
+
+void SoundManager::PlayVillagerYesSound()
+{
+    if(playerSounds && villagerYesSound != NULL)
+    {
+        pgeWavVolume(villagerYesSound,100,100);
+        pgeWavPlay(villagerYesSound);
+    }
+}
+
+void SoundManager::PlayVillagerNoSound()
+{
+    if(playerSounds && villagerNoSound != NULL)
+    {
+        pgeWavVolume(villagerNoSound,100,100);
+        pgeWavPlay(villagerNoSound);
+    }
+}
+
 void SoundManager::PlayZombieSaySound(float distanceToPlayer)
 {
 	if(playerSounds)
@@ -1281,127 +1432,19 @@ void SoundManager::PlayDigSound(int type)
 {
 	if(playerSounds)
 	{
-		switch(type)
+		if(type >= 0 && type <= 6)
 		{
-			case 0://grass
+			// Rotate through the four vanilla variants so a long dig does not
+			// repeat a single clip; quieter than the breaking hit.
+			digVariant = (digVariant + 1) & 3;
+			pgeWav* clip = digSounds[type][digVariant];
+			if(clip != NULL)
 			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(grassSounds[lastWalkSound]);
-				pgeWavVolume(grassSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(grassSounds[currentWalkSound],25,25);
-				pgeWavPlay(grassSounds[currentWalkSound]);
-				pgeWavVolume(grassSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
+				pgeWavStop(clip);
+				pgeWavVolume(clip, 60, 60);
+				pgeWavPlay(clip);
+				pgeWavVolume(clip, 100, 100);
 			}
-			break;
-			case 1://gravel
-			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(grawelSounds[lastWalkSound]);
-				pgeWavVolume(grawelSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(grawelSounds[currentWalkSound],25,25);
-				pgeWavPlay(grawelSounds[currentWalkSound]);
-				pgeWavVolume(grawelSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
-			}
-			break;
-			case 2://stone
-			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(stoneSounds[lastWalkSound]);
-				pgeWavVolume(stoneSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(stoneSounds[currentWalkSound],25,25);
-				pgeWavPlay(stoneSounds[currentWalkSound]);
-				pgeWavVolume(stoneSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
-			}
-			break;
-			case 3://wood
-			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(woodSounds[lastWalkSound]);
-				pgeWavVolume(woodSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(woodSounds[currentWalkSound],25,25);
-				pgeWavPlay(woodSounds[currentWalkSound]);
-				pgeWavVolume(woodSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
-			}
-			break;
-            case 4://cloth
-			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(snowSounds[lastWalkSound]);
-				pgeWavVolume(snowSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(snowSounds[currentWalkSound],25,25);
-				pgeWavPlay(snowSounds[currentWalkSound]);
-				pgeWavVolume(snowSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
-			}
-			break;
-            case 5://sand
-			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(sandSounds[lastWalkSound]);
-				pgeWavVolume(sandSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(sandSounds[currentWalkSound],25,25);
-				pgeWavPlay(sandSounds[currentWalkSound]);
-				pgeWavVolume(sandSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
-			}
-			break;
-            case 6://snow
-			{
-				currentWalkSound = rand() % 4;
-
-				//stop last sound
-				pgeWavStop(snowSounds[lastWalkSound]);
-				pgeWavVolume(snowSounds[lastWalkSound],100,100);
-
-				//play new sound
-				pgeWavVolume(snowSounds[currentWalkSound],25,25);
-				pgeWavPlay(snowSounds[currentWalkSound]);
-				pgeWavVolume(snowSounds[currentWalkSound],100,100);
-
-				//set last sound as current
-				lastWalkSound = currentWalkSound;
-			}
-			break;
 		}
 	}
 }
@@ -1448,6 +1491,9 @@ void SoundManager::PlayAmbient(std::string name)
     ambientTrack = oslLoadSoundFile(trackPath.c_str(),OSL_FMT_STREAM);
     if(ambientTrack != NULL)
     {
+        // 512 samples is about 12 ms. A frame spent rebuilding a chunk, or a save writing the
+        // memory stick, ran longer than that and the music dropped out until the next buffer.
+        ambientTrack->numSamples = 2048;
         oslPlaySound(ambientTrack,4);
     }
 }
@@ -1490,6 +1536,7 @@ void SoundManager::PlayDiskTrack(int diskNumber)
     diskTrack = oslLoadSoundFile(trackPath.c_str(),OSL_FMT_STREAM);
     if(diskTrack != NULL)
     {
+        diskTrack->numSamples = 2048;
         oslPlaySound(diskTrack,4);
     }
 }

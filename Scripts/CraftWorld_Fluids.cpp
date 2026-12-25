@@ -53,6 +53,26 @@ bool CraftWorld::BlockIsIgnitable(block_t b)
     return false;
 }
 
+bool CraftWorld::CanSustainFire(int x, int y, int z)
+{
+    if(y <= 0 || x < 0 || z < 0 || x >= worldLimit || z >= worldLimit || y >= WORLD_HEIGHT)
+        return false;
+    if(BlockSolid(x, y - 1, z))
+        return true;
+    const int off[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+    for(int d = 0; d < 6; d++)
+    {
+        int nx = x + off[d][0];
+        int ny = y + off[d][1];
+        int nz = z + off[d][2];
+        if(nx < 0 || nz < 0 || ny < 0 || nx >= worldLimit || nz >= worldLimit || ny >= WORLD_HEIGHT)
+            continue;
+        if(BlockIsIgnitable(GetBlockNoCheck(nx, ny, nz)))
+            return true;
+    }
+    return false;
+}
+
 // A water cell a real waterfall lands on spreads like a source (Java resets the flow distance on a
 // fall). Only a genuine fall counts: the column above must be 2+ tall and this cell must be resting
 // on a block. A one block step keeps its level, otherwise water creeps across bumpy ground forever.
@@ -346,6 +366,68 @@ void CraftWorld::UpdateBlockPhysics(int id)
     UpdateBlockPhysicsBox(mChunks[id]->chunkStartX, mChunks[id]->chunkStartY, mChunks[id]->chunkStartZ);
 }
 
+void CraftWorld::QueuePhysicsAt(int x, int y, int z)
+{
+    if(CHUNK_SIZE <= 0)
+        return;
+    const int sx = ChunkFloorDiv(x, CHUNK_SIZE) * CHUNK_SIZE;
+    const int sz = ChunkFloorDiv(z, CHUNK_SIZE) * CHUNK_SIZE;
+    int sy = y / CHUNK_SIZE;
+    if(sy < 0) sy = 0;
+    if(sy > 15) sy = 15;
+    sy *= CHUNK_SIZE;
+    for(int i = 0; i < pendingPhysicsCount; i++)
+    {
+        if(pendingPhysicsX[i] == sx && pendingPhysicsY[i] == sy && pendingPhysicsZ[i] == sz)
+            return;
+    }
+    if(pendingPhysicsCount >= kPendingPhysicsMax)
+    {
+        int drop = 0;
+        int worst = -1;
+        const int pcx = ChunkFloorDiv((int)playerPos.x, CHUNK_SIZE) * CHUNK_SIZE;
+        const int pcy = ((int)playerPos.y / CHUNK_SIZE) * CHUNK_SIZE;
+        const int pcz = ChunkFloorDiv((int)playerPos.z, CHUNK_SIZE) * CHUNK_SIZE;
+        for(int i = 0; i < pendingPhysicsCount; i++)
+        {
+            int dx = pendingPhysicsX[i] - pcx; if(dx < 0) dx = -dx;
+            int dy = pendingPhysicsY[i] - pcy; if(dy < 0) dy = -dy;
+            int dz = pendingPhysicsZ[i] - pcz; if(dz < 0) dz = -dz;
+            const int score = dx + dy + dz;
+            if(score > worst)
+            {
+                worst = score;
+                drop = i;
+            }
+        }
+        pendingPhysicsX[drop] = sx;
+        pendingPhysicsY[drop] = sy;
+        pendingPhysicsZ[drop] = sz;
+        return;
+    }
+    pendingPhysicsX[pendingPhysicsCount] = sx;
+    pendingPhysicsY[pendingPhysicsCount] = sy;
+    pendingPhysicsZ[pendingPhysicsCount] = sz;
+    pendingPhysicsCount++;
+}
+
+void CraftWorld::DrainPendingPhysics()
+{
+    if(pendingPhysicsCount <= 0 || physicsBoxesThisFrame >= 2)
+        return;
+    const int sx = pendingPhysicsX[0];
+    const int sy = pendingPhysicsY[0];
+    const int sz = pendingPhysicsZ[0];
+    for(int i = 1; i < pendingPhysicsCount; i++)
+    {
+        pendingPhysicsX[i - 1] = pendingPhysicsX[i];
+        pendingPhysicsY[i - 1] = pendingPhysicsY[i];
+        pendingPhysicsZ[i - 1] = pendingPhysicsZ[i];
+    }
+    pendingPhysicsCount--;
+    UpdateBlockPhysicsBox(sx, sy, sz);
+}
+
 void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
 {
     std::vector<int> flowX;
@@ -367,6 +449,7 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
         return 80 - lvl;
     };
 
+    bool flowCapped = false;
     auto queueFluid = [&](int tx, int ty, int tz, block_t put)
     {
         if(tx < 0 || ty < 0 || tz < 0 || tx >= worldLimit || ty >= WORLD_HEIGHT || tz >= worldLimit)
@@ -380,8 +463,11 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
                 return;
             }
         }
-        if(flowX.size() >= 48)
+        if(flowX.size() >= 96)
+        {
+            flowCapped = true;
             return;
+        }
         flowX.push_back(tx);
         flowY.push_back(ty);
         flowZ.push_back(tz);
@@ -417,9 +503,28 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
     };
 
 
-    if(physicsBoxesThisFrame > 0)
+    if(physicsBoxesThisFrame >= 2)
         return;
     physicsBoxesThisFrame++;
+
+    // Only fluids, fire and falling blocks do anything below. Testing every cell against each of those
+    // ids cost ~20 ms per box in solid Nether terrain (and ~50 ms around the lava sea), every 0.5 s.
+    static std::vector<unsigned char> physicsActive;
+    if(physicsActive.size() != blockTypes.size())
+    {
+        physicsActive.assign(blockTypes.size(), 0);
+        const block_t activeIds[] = {
+            GravitySandBlock::getID(), SandBlock::getID(), Gravel::getID(), Fire::getID(),
+            white_concrete_powder::getID(), yellow_concrete_powder::getID(), pink_concrete_powder::getID(),
+            gray_concrete_powder::getID(), purple_concrete_powder::getID(), blue_concrete_powder::getID(),
+            green_concrete_powder::getID(), red_concrete_powder::getID(), black_concrete_powder::getID() };
+        for(unsigned int i = 0; i < sizeof(activeIds) / sizeof(activeIds[0]); i++)
+            if(activeIds[i] < physicsActive.size())
+                physicsActive[activeIds[i]] = 1;
+        for(unsigned int b = 1; b < physicsActive.size(); b++)
+            if(BlockIsWater((block_t)b) || BlockIsLava((block_t)b))
+                physicsActive[b] = 1;
+    }
 
     bool gridWasActive = meshGridActive;
     if(!gridWasActive)
@@ -432,7 +537,7 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
             for (int x = x0; x < x1; ++x)
             {
 				block_t here = GetBlockNoCheck(x,y,z);
-				if(here == 0)
+				if(here >= physicsActive.size() || physicsActive[here] == 0)
 					continue;
 				bool lava = BlockIsLava(here);
 				bool water = BlockIsWater(here);
@@ -463,10 +568,12 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
 							}
 						}
 					}
-					// Water inside a falling column (water above and below) never spreads sideways
-					bool inColumn = water && y > 0 && y + 1 < WORLD_HEIGHT &&
-						BlockIsWater(GetBlockNoCheck(x, y + 1, z)) &&
-						BlockIsWater(GetBlockNoCheck(x, y - 1, z));
+					// Vertical streams spread at the landing, never from midair.
+                    bool inColumn = y > 0 && y + 1 < WORLD_HEIGHT &&
+                        ((water && BlockIsWater(GetBlockNoCheck(x,y+1,z)) &&
+                                   BlockIsWater(GetBlockNoCheck(x,y-1,z))) ||
+                         (lava && dimension==1 && BlockIsLava(GetBlockNoCheck(x,y-1,z)) &&
+                                   (level>0 || GetBlockNoCheck(x,y+1,z)==Netherrack::getID())));
 					if(fell == false && inColumn == false && (lava || spreadLevel < maxSpread))
 					{
 						block_t nextId;
@@ -499,6 +606,23 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
 									queueFluid(tx, y, tz, nextId);
 							}
 						}
+					}
+					// Two adjacent still-water sources turn this flowing cell into a source
+					// (Java infinite-water). Without it, a 2x2 pool never fills.
+					if(water && level > 0)
+					{
+						int sources = 0;
+						for(int d = 0; d < 4; d++)
+						{
+							int tx = x + dx[d];
+							int tz = z + dz[d];
+							if(tx < 0 || tz < 0 || tx >= worldLimit || tz >= worldLimit)
+								continue;
+							if(GetBlockNoCheck(tx, y, tz) == WaterBlock::getID())
+								sources++;
+						}
+						if(sources >= 2)
+							queueFluid(x, y, z, WaterBlock::getID());
 					}
 					if(level > 0)
 					{
@@ -539,22 +663,14 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
 							queueFluid(x, y, z, 0);
 					}
 				}
-                 if(here == GravitySandBlock::getID())
+                 if(here == GravitySandBlock::getID() || here == SandBlock::getID())
                 {
-					if(GetBlockNoCheck(x,y-1,z) == 0)
-                    {
-						GetBlock(x,y,z) = 0;
-						GetBlock(x,y-1,z) = GravitySandBlock ::getID();
-					}
+                    TryStartFall(x, y, z, SandBlock::getID(), SandBlock::getID());
                 }
                 //falling gravel
                 if(here == Gravel::getID())
                 {
-					if(GetBlockNoCheck(x,y-1,z) == 0)
-                    {
-						GetBlock(x,y,z) = 0;
-						GetBlock(x,y-1,z) = Gravel::getID();
-					}
+                    TryStartFall(x, y, z, Gravel::getID(), Gravel::getID());
                 }
 				//falling white_concrete_powder
                 if(here == white_concrete_powder::getID())
@@ -774,8 +890,10 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
 								}
 							}
 						}
-						else if(roll == 1 && touchingIgnitable == false)
+						else if(roll == 1 && touchingIgnitable == false &&
+						        _GetBlock(x, y - 1, z) != Netherrack::getID())
 						{
+							// Fire on stone dies. Fire on netherrack does not.
 							extinguish();
 						}
 					}
@@ -786,10 +904,14 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
 
     if(flowX.empty() == false)
     {
-        std::vector<int> fluidChunks;
-        std::vector<int> fluidChunkX;
-        std::vector<int> fluidChunkY;
-        std::vector<int> fluidChunkZ;
+        // One tick can touch opposite borders of the same section. Union the
+        // affected sections, not just the section of the first changed cell.
+        // A 16-cell box + 4 halo + 1 flow step + 15 light radius on each
+        // side spans at most five aligned sections per axis.
+        unsigned char queued[5][5] = {};
+        const int baseX = ChunkFloorDiv(StartX - 20, CHUNK_SIZE);
+        const int baseY = ChunkFloorDiv(StartY - 20, CHUNK_SIZE);
+        const int baseZ = ChunkFloorDiv(StartZ - 20, CHUNK_SIZE);
         for(unsigned int i = 0; i < flowX.size(); i++)
         {
             block_t oldId = GetBlock(flowX[i], flowY[i], flowZ[i]);
@@ -798,6 +920,7 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
                 continue;
             bool oldLava = BlockIsLava(oldId);
             bool newLava = BlockIsLava(newId);
+            bool lavaLightChanged = (oldLava && newLava == false) || (newLava && oldLava == false);
             bool washed = oldId != 0 && FluidWashesAway(oldId) && (BlockIsWater(newId) || newLava);
             Vector3 cellPos((float)flowX[i], (float)flowY[i], (float)flowZ[i]);
             if(washed)
@@ -818,32 +941,38 @@ void CraftWorld::UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ)
                 SetLigtSourcePosition(flowX[i], flowY[i], flowZ[i], newId);
             if(washed && oldId == Redstoneoff::getID())
                 UpdateRedstonePower(flowX[i], flowY[i], flowZ[i]);
-            int cid = getChunkId(Vector3((float)flowX[i], (float)flowY[i], (float)flowZ[i]));
-            if(cid < 0)
-                continue;
-            bool seen = false;
-            for(unsigned int c = 0; c < fluidChunks.size(); c++)
+            QueuePhysicsAt(flowX[i], flowY[i], flowZ[i]);
+            const int radius = lavaLightChanged || (washed && LightSourceBlock(oldId)) ? 15 : 1;
+            const int cx0 = ChunkFloorDiv(flowX[i] - radius, CHUNK_SIZE);
+            const int cx1 = ChunkFloorDiv(flowX[i] + radius, CHUNK_SIZE);
+            const int cz0 = ChunkFloorDiv(flowZ[i] - radius, CHUNK_SIZE);
+            const int cz1 = ChunkFloorDiv(flowZ[i] + radius, CHUNK_SIZE);
+            const int cy0 = (flowY[i] - radius) / CHUNK_SIZE;
+            const int cy1 = (flowY[i] + radius) / CHUNK_SIZE;
+            for(int cz = cz0; cz <= cz1; ++cz)
+            for(int cx = cx0; cx <= cx1; ++cx)
+            for(int cy = cy0; cy <= cy1; ++cy)
             {
-                if(fluidChunks[c] == cid)
+                if(cy < 0 || cy * CHUNK_SIZE >= WORLD_HEIGHT)
+                    continue;
+                const unsigned dx = cx - baseX, dy = cy - baseY, dz = cz - baseZ;
+                // Out-of-range sections still get scheduled if box sizes change.
+                if(dx < 5 && dz < 5 && dy < 8)
                 {
-                    seen = true;
-                    break;
+                    unsigned char& mask = queued[dz][dx];
+                    if(mask & (1u << dy))
+                        continue;
+                    mask |= 1u << dy;
                 }
+                AddChunkToUpdate(cx * CHUNK_SIZE, cy * CHUNK_SIZE, cz * CHUNK_SIZE);
             }
-            if(seen == false)
-            {
-                fluidChunks.push_back(cid);
-                fluidChunkX.push_back(flowX[i]);
-                fluidChunkY.push_back(flowY[i]);
-                fluidChunkZ.push_back(flowZ[i]);
-            }
-        }
-        for(unsigned int c = 0; c < fluidChunks.size(); c++)
-        {
-            AddChunkToUpdate(fluidChunks[c]);
-            rebuildNearestChunks(fluidChunks[c], Vector3((float)fluidChunkX[c], (float)fluidChunkY[c], (float)fluidChunkZ[c]));
         }
     }
+    if(flowCapped)
+        QueuePhysicsAt(StartX, StartY, StartZ);
+    // Sand/gravel that started falling this box: one remesh per section so the start cell clears
+    // before the entity has to cover a stale mesh cube.
+    FlushFallingBlockRemeshes();
     if(!gridWasActive)
         EndMeshCaches();
 }

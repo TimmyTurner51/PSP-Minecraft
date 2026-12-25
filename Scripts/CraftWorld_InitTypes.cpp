@@ -344,6 +344,19 @@ void CraftWorld::InitBlockVector()
 	// one.
 	AddBlockType(PortalBlock::getID(), PortalBlock());
 	AddBlockType(PortalBlockZ::getID(), PortalBlockZ());
+	AddBlockType(SandStoneStair1::getID(), SandStoneStair1());
+	AddBlockType(SandStoneStair2::getID(), SandStoneStair2());
+	AddBlockType(SandStoneStair3::getID(), SandStoneStair3());
+	AddBlockType(SandStoneStair4::getID(), SandStoneStair4());
+	AddBlockType(EmeraldOre::getID(), EmeraldOre());
+	AddBlockType(NetherQuartzOre::getID(), NetherQuartzOre());
+	AddBlockType(QuartzSlab::getID(), QuartzSlab());
+	AddBlockType(QuartzStair1::getID(), QuartzStair1());
+	AddBlockType(QuartzStair2::getID(), QuartzStair2());
+	AddBlockType(QuartzStair3::getID(), QuartzStair3());
+	AddBlockType(QuartzStair4::getID(), QuartzStair4());
+	AddBlockType(NetherBrickBlock::getID(), NetherBrickBlock());
+	AddBlockType(NetherBrickFence::getID(), NetherBrickFence());
 
 	// ---------------------------------------------------------------------------------------------
 	// Unset-tile audit.
@@ -625,4 +638,11 @@ itemTypes.push_back(BowPulling0());
 itemTypes.push_back(BowPulling1());
 itemTypes.push_back(BowPulling2());
 itemTypes.push_back(VillagerSpawnEgg()); // id 425
+itemTypes.push_back(Emerald());          // id 426
+itemTypes.push_back(NetherQuartz());     // id 427
+itemTypes.push_back(BlazeRod());
+itemTypes.push_back(GhastTear());
+itemTypes.push_back(MagmaCream());
+itemTypes.push_back(GoldNugget());
+
 }

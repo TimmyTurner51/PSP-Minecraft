@@ -25,8 +25,15 @@ public:
     BoundingBox actArea;
     bool forceSpawn;
 
-    float particleDelay1;
-    float particleDelay2;
+    // Stable codes in the existing save field. Zero is an empty legacy entry.
+    enum Kind {Empty,ZombieMob,CreeperMob,SpiderMob,SkeletonMob,PigMob,CowMob,
+        SheepMob,ChickenMob,VillagerMob,GolemMob,BlazeMob,PigmanMob,CubeMob,GhastMob};
+    int KindId() const;
+    void SetKind(int id);
+    bool InNether() const {return KindId()>=BlazeMob;}
+    float SecondsRemaining() const {return delay;}
+    float displayRotation=0;
+    float effectWait=0;
 
 private:
     std::string mobToSpawn;

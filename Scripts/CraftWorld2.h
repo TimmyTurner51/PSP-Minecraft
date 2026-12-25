@@ -8,9 +8,11 @@
 #include <algorithm>
 
 #include <Aurora/Math/Frustum.h>
+#include <Aurora/Math/Ray.h>
 #include <Aurora/Math/Vector4.h>
 #include <Aurora/Graphics/Effects/Drop.h>
 #include <Aurora/Graphics/Effects/TNT.h>
+#include <Aurora/Graphics/Effects/FallingBlock.h>
 #include <Aurora/Graphics/Effects/WeatherSystem.h>
 
 // Arrow2 is forward-declared, not included. Arrow2.h includes this header (Arrow2::Update and
@@ -37,6 +39,8 @@ namespace Aurora
 #include "Chicken2.h"
 #include "Spider2.h"
 #include "Skeleton2.h"
+#include "Villager2.h"
+#include "IronGolem2.h"
 #include "LameMob.h"
 #include "Furnace2.h"
 #include "Chest2.h"
@@ -61,6 +65,7 @@ class Pig;
 class Sheep;
 class Chicken;
 class Spider;
+class Villager;
 class LameMob;
 
 class Drop;
@@ -259,6 +264,9 @@ public:
 	int CreateFullMeshChunk(const int StartX, const int StartY, const int StartZ, bool buildNow = true); // returns mesh id
 
 	void RebuildFullMeshChunk(int id);
+	// Same as RebuildFullMeshChunk but finishes in this call. Player dig/place only -- never from
+	// drains, physics, redstone, or explosions (those must stay sliced or a cascade freezes the PSP).
+	void RebuildFullMeshChunkNow(int id);
 	void RebuildOpaqueMeshChunk(int id);
 	void RebuildTransparentMeshChunk(int id);
 
@@ -278,6 +286,14 @@ public:
 	void FlushRedstoneMeshes();
 
 	void rebuildNearestChunks(int id,Vector3 pos);
+	// Face-neighbour remesh finished this frame. Dig/place border cells only.
+	void rebuildNearestChunksNow(int id, Vector3 pos);
+	// A stair's shape is decided by the four cells beside it, and each of those reads this one in turn,
+	// so placing or breaking a stair changes the mesh of a stair one cell away. A chunk only rebuilds
+	// itself when a block inside it changes, so a stair in the next chunk over kept the shape it had --
+	// a 2x2 ring closed only when all four happened to land in one chunk. Asks for the section of each
+	// side neighbour that actually holds a stair and is not the given cell's own section.
+	void RebuildStairNeighborMeshes(const Vector3& pos);
 	void rebuildNearestTransparentChunks(int id, Vector3 pos);
 	// The offset from a cell to each face-neighbour of it that lies in a different section, ±1 per axis
 	// with 0 where the neighbour is in the same one. Replaces reading this off the section's box, which
@@ -290,6 +306,10 @@ public:
 	void WakeBuriedAround(int x, int y, int z);
 	void createWorldChunkss();
 	void SetAllChunksToUpdate();
+    // Allocates a mesh for the 16^3 that holds (x,y,z) if the column is loaded but that
+    // section was never meshed (solid underground, sky builds). Dig/place go through getChunkId
+    // and used to no-op when the id was -1, which is the invisible-tunnel x-ray.
+    int EnsureMeshAt(int x, int y, int z);
     int getChunkId(Vector3 pos);
     bool ChunksEqual(Vector3 pos1, Vector3 pos2);
 
@@ -298,18 +318,24 @@ public:
     // that column keeps each of them out of the column hash.
     void PinLastColumn(ChunkColumn* col);
     ChunkColumn* EnsureColumn(int cx, int cz, bool generate);
-    void UpdateStreaming();
+    void UpdateStreaming(unsigned int budgetUs = 6000u);
     void SetWorldSavePath(std::string path);
     void SaveLoadedColumns();
-    void UnloadDistantColumns(int avoidRing = -1, int keepCount = -1);
+    void UnloadDistantColumns(int avoidRing = -1, int keepCount = -1, bool discard = false);
+    // Last-resort donor for a failed allocation (see MC_SetOomShedHandler). Level 0 frees
+    // hidden meshes and the column pool; level 1 discards down to a 3x3; level 2 destroys
+    // every mesh and discards down to the player's column. Only called from operator new.
+    void EmergencyShedMemory(int level);
+    // Free bytes inside the sbrk'd heap (mallinfo.fordblks). Not HeapFreeKB.
+    int MallFreeKB();
     // Frees every resident column. UnloadDistantColumns cannot do this: it gives back one column per
     // call by design (memory-pressure pacing) and its ring is absolute, so it never releases the column
     // the player stands in. Dimension travel needs all of them gone at once.
-    void UnloadAllColumns();
+    void UnloadAllColumns(bool writeFiles = true);
     // Portal travel, driven once per frame from the play states. Counts the player's time inside a
     // portal, wobbles the camera, and performs the swap when the timer expires.
     void UpdatePortalTravel(float dt);
-    void TravelToDimension(int newDim);
+    void TravelToDimension(int newDim,bool respawn=false);
     bool PlayerInPortal();
     // The portal cell the player occupies, if any. Travel derives its destination from this rather than
     // from the exact feet position, so entering a wide portal from either end maps to the same place.
@@ -320,12 +346,26 @@ public:
     // Nearest portal block to (wx, wz) among already-loaded columns, used to find the frame waiting at a
     // scaled destination. Does not generate; the caller ensures the ring first.
     bool FindPortalNear(int wx, int wz, int &outX, int &outY, int &outZ);
-    float GetPortalWobbleAngle() const;
+    void DrawPortalOverlay() const;
     // Overlay alpha for the purple wash, already scaled to its ceiling.
     float GetPortalOverlayAlpha() const;
     // Builds and lights a minimal 4x5 obsidian frame standing on (x, y-1, z), used for arrival.
     bool BuildPortalFrameAt(int x, int y, int z);
     int StreamRadius();
+    // How many columns may stay resident. View 3's 7x7 is 49; that is what filled the heap and
+    // aborted when render distance was raised. The loader still searches out to StreamRadius, but
+    // only keeps this many (facing columns win, behind ones are dropped).
+    int StreamKeepCount();
+    // One line, every few seconds: column-array bytes against ground-mesh bytes and cave-mesh
+    // bytes. Measurement only. It does not free anything and it does not move the fog.
+    void LogShellMeasure();
+    // True when this column should have section meshes: the 3x3 around the player, or anything
+    // the camera is actually looking at. Everything else stays as block data (or is unloaded).
+    bool ColumnWantsMesh(int cx, int cz) const;
+    bool ColumnLookHorizontal() const;
+    // Drops section meshes the camera cannot see. Column data stays so nearby mobs still tick;
+    // a mob whose column is later unloaded freezes in BeginMobUpdate until it comes back.
+    void UnmeshHiddenColumns();
     /// Whether (cx,cz) is inside the visible ring, i.e. a column the streamer's own ring covers. A block
     /// read uses this to decide whether it may create the column on demand; outside it, a missing column
     /// reads as air. See the note in GetBlock.
@@ -333,7 +373,15 @@ public:
     // The view distance the world actually streams and meshes at. The nether gets one chunk less than
     // the player asked for -- see the definition for the measurement behind it.
     int EffectiveViewDistance() const;
+    int MaxViewDistance() const { return bigMemory ? 6 : 4; }
+    // World fog, in blocks. Old formula (view*4+40) was 48 at RD 2 and 52 at RD 3.
+    float WorldFogStart() const;
+    float WorldFogEnd() const;
     bool ColumnLoadedAt(int x, int z);
+    // False only when the column is known never to have been written to the card.
+    bool ColumnFileMayExist(int cx, int cz);
+    // Every built section of the column is rebuilt on the next mesh pass.
+    void DirtyColumnMeshes(ChunkColumn* col);
     bool lowMemoryMode;
     static int HeapFreeKB();
     static int HeapUsedKB();
@@ -390,6 +438,19 @@ public:
     WorldGenerator* worldGen;
     std::string worldSavePath;
     bool worldGenerating;
+    // Last generated village well (debug teleport). Valid only when lastVillageValid is set.
+    bool lastVillageValid;
+    int lastVillageX;
+    int lastVillageY;
+    int lastVillageZ;
+    // Told about each column that becomes resident. kColumnTerrain: its blocks are final but it is not
+    // lit yet (end of generation, or just read back from the card). kColumnLit: its light is in place.
+    // kWorldGone (col NULL): the world is being destroyed.
+    enum { kColumnTerrain = 0, kColumnLit = 1, kWorldGone = 2 };
+    void (*columnArrivedHook)(CraftWorld* world, ChunkColumn* col, int stage);
+    // Chat / debug-stick teleport request. Play states consume this once per frame.
+    bool debugTpPending;
+    Vector3 debugTpDest;
     bool spawnGenClip;
     int genMinX;
     int genMaxX;
@@ -402,10 +463,18 @@ public:
     bool SectionNeedsPhysics(int startX, int startY, int startZ);
     unsigned int HashSectionBlocks(int startX, int startY, int startZ);
     void UpdateBlockPhysicsBox(int StartX, int StartY, int StartZ);
+    // Flow only ran in the player's 16^3 (+4 halo), so water/lava died at section
+    // seams. A write outside that box queues the destination section; Drain takes
+    // one extra box on an idle frame so the spill keeps moving.
+    void QueuePhysicsAt(int x, int y, int z);
+    void DrainPendingPhysics();
 
 	void RebuildVisibleChunks();
 
 	void GetSpecialBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk* MeshChunk,block_t Block,bool transparent);
+	// The whole stair, straight or cornered. mask is the set of upper quarters that carry the step;
+	// top is the upside-down half, which is the same shape mirrored through the cell's midline.
+	void BuildStairCorner(BaseBlock* blockType, int x, int y, int z, int& iVertex, SimpleMeshChunk* MeshChunk, block_t Block, bool transparent, int mask, bool top);
 	void GetNormalBlock(int x,int y, int z,int &iVertex,SimpleMeshChunk* MeshChunk,block_t Block,bool transparent);
 
 	//load/save options
@@ -423,12 +492,18 @@ public:
 
 	//rendering
 	void FetchNearestChunks();
-	void drawWorld(Frustum &camFrustum,bool camUpdate);
+	void drawWorld(Frustum &camFrustum, bool camUpdate, const Vector3& cameraEye);
 	void drawCubes(int i, float light);
 	void drawHudCubes(int i);
 	void drawWhiteCube(int i, float light);
 	void drawHand();
-	void drawClouds();
+	// One solid cloud layer, tiled with the texture so the drift stays glued to the bodies.
+	// camX/camZ are the player, scrollU is the slow sideways drift.
+	void drawClouds(float camX, float camZ, float scrollU);
+	// Vertex count of the cloud slab. BaseBlock::pointsBottomTop is a short, and the slab is
+	// past 32767 vertices, so the count cannot live there: it wrapped negative and the draw
+	// emitted nothing. This is the real count, and pointsBottomTop is left at 0 for block 141.
+	int cloudVertexCount;
 	void drawDropItems(int i);
 	void drawItems(int i);
 	void drawHudItems(int i);
@@ -437,6 +512,9 @@ public:
 	// drawFull3DItem so the three callers that hold a bow -- the skeleton and the player in both
 	// views -- do not each have to know the frame ids.
 	void drawBowInHand(int stage,float light);
+	// Packed atlas column and row of each sprite's grip, chosen at mesh build.
+    std::vector<unsigned char> spriteGrip;
+    void drawHeldSwitch(int id, float light);
 	void drawHandItems(int i, float light);
 	void drawArmor(int i, float light);
 	void drawShoulder(int chestplateId, float light);
@@ -445,6 +523,9 @@ public:
 	//pickin,collision etc
 	int groundHeightFromBottom (const int x, const int y, const int z);
 	int groundHeight (const int x, const int z);
+	// 1 in the open, fading to 0 about 16 blocks under the local surface. The old
+	// sky used (y/48)^2, which blacks out any ground below y=48, including superflat.
+	float SkyOpenness(float x, float y, float z);
 	int groundHeight (const int x, const int y, const int z);
 	int groundHeightWater (const int x, const int z);
 	int groundHeightExcept (const int x, const int z, int bl);
@@ -626,6 +707,22 @@ public:
 	void AddToFloodPos(Vector3 pos);
 
 	void SpawnZombie(float xx, float yy, float zz);
+    Zombie* SpawnNetherMob(int type,Vector3 location);
+    void UpdateNetherSpawns(float dt);
+    float netherSpawnWait=1.5f;
+    void DrawSpawnerMobs(Frustum& view,float dt);
+    bool SetCageMob(Vector3 cell,int held,bool placed);
+    void TickCages(float dt);
+    int lidX=-1,lidY=0,lidZ=0,lidDimension=0;
+    float lidProgress=0;
+    bool lidOpening=false;
+    void UpdateChestLid(Chest* active,float dt);
+    void DrawChestLid();
+    void SpawnerBurst(Vector3 center,Vector3 spawn);
+    float cagePhase=0,cageEffectWait=0;
+    int cageTextures[4]={-1,-1,-1,-1};
+    // The save stores signed coordinates. Keep a disjoint X key for Nether containers.
+    int ChestKeyX(int x) const {return dimension==1 ? -1-x : x;}
 	void DestroyZombie(int id);
 	void DestroyAllZombies();
 
@@ -653,6 +750,18 @@ public:
 	void SpawnSkeleton(float xx, float yy, float zz, float freezedTimerMax);
 	void DestroySkeleton(int id);
 	void DestroyAllSkeletons();
+	void SpawnVillager(float xx, float yy, float zz);
+	void SpawnVillager(float xx, float yy, float zz, float freezedTimerMax);
+	void DestroyVillager(int id);
+	void DestroyAllVillagers();
+
+	void SpawnIronGolem(float xx, float yy, float zz, bool playerBuilt);
+	void DestroyIronGolem(int id);
+	void DestroyAllIronGolems();
+	// The player-built golem recipe, checked when a pumpkin is placed: a T of
+	// iron blocks (two high in the middle) under the pumpkin at (x, y, z).
+	// Consumes the five blocks and spawns the golem. False when it is not a T.
+	bool TrySpawnIronGolemAt(int x, int y, int z);
 
 	// How many landed arrows the world will hold before the oldest is evicted. Nothing despawns a
 	// landed arrow by time any more, so this is the only thing standing between a long session next to
@@ -669,6 +778,9 @@ public:
 	// (which writes only landed arrows) and the load (which refuses a count larger than the world is
 	// allowed to hold, so a corrupted file cannot make it allocate an unbounded list).
 	static const int kMaxLandedArrows = 64;
+	// Per villager in the VTR1 save blob. Java has no cap; one offer is added per refresh and
+	// duplicates are folded, so a real list stays far below this.
+	static const int kMaxVillagerOffers = 48;
 
 	// Removes one arrow from mArrows. Index-based, like the Destroy* mob helpers, because the callers
 	// that still own an index -- the fleet-wide sweep in UpdateArrows and the eviction of the oldest
@@ -690,6 +802,7 @@ public:
 
     // Picks a spot 24..48 blocks from the player in a loaded column with solid natural
     // ground and a clear 3x3x2 space above it. Returns false if none found.
+    bool NaturalSpawnRange(int x, int z);
     bool FindMobSpawnSpot(int& outX, int& outY, int& outZ, bool needDark, int tries);
     bool MobSpawnSpotOk(int x, int y, int z, bool needDark);
     void SpawnStartAnimals(int cowPairs, int sheepPairs);
@@ -734,6 +847,11 @@ public:
     // cow / sheep / pig / chicken / zombie / creeper / spider / skeleton / villager.
     // Returns the new mob, or NULL if the name is unknown. Does not pose-lock; the caller does.
     LameMob* SpawnMobByName(const char* name, float x, float y, float z);
+    // Pointer compare against mVillagers -- no RTTI in this build (-fno-rtti).
+    Villager* AsVillager(LameMob* mob);
+    Cow* AsCow(LameMob* mob);
+    Creeper* AsCreeper(LameMob* mob);
+    Skeleton* AsSkeleton(LameMob* mob);
 
     void CollisionWithOtherZombies(Zombie *Zombie1);
 
@@ -821,15 +939,34 @@ public:
     // Every ray that answers "which block is the player looking at" goes through here so the pick ray,
     // the break ray and the placement ray can never disagree about a wire.
     BoundingBox GetBlockSelectionBox(int x, int y, int z, block_t b);
-    // How far along a look to travel before it leaves the cell it is in at `t`, plus a hair so the next
-    // sample lands inside the next cell. This is the step a pick loop takes, so that it visits *every*
-    // cell the ray crosses; a fixed step cannot promise that, and the shape it costs is exactly the thin
-    // one. Redstone wire's selection box is 1 px tall, a look steeper than about 56 degrees crosses it
-    // in less than the 0.075 step the loops used to take, and even a stride of half the plate's height
-    // still lets a cell be entered and left between two samples where the look clips the corner between
-    // the plate and the cell below it. See tools/check-wire-aim.py, which walks the same geometry the
-    // other ways and counts what each one misses.
+    // How far along a look to travel to land inside the next cell it enters. The sample sits just past
+    // that cell's entry, not half a block further on: a cell entered near the end of the reach used to
+    // have its middle past the reach, so the loop stopped and the crosshair never tested it. A step that
+    // landed short of the wall, which float does once the coordinate is large, used to make the next
+    // call add a whole block and skip the cell under the crosshair. See tools/check-wire-aim.py.
     static float NextCellDistance(const Vector3 &origin, const Vector3 &dir, float t);
+    // Upper half of a stair, one bit per quadrant. Bit 0 is the -X -Z quarter, bit 1 +X -Z, bit 2 -X +Z,
+    // bit 3 +X +Z. A straight stair fills two bits. Two stairs that meet at a right angle fill the one
+    // quarter they share, or every quarter but the one they both leave open, which is a closed ring.
+    // Only stairs of the same half join: an upside-down stair is not part of an upright run.
+    int StairTopMask(int x, int y, int z);
+    bool StairContainsPoint(int x, int y, int z, float relX, float relY, float relZ);
+    // The half is one bit in the low nibble of the cell settings. That nibble is the redstone state of a
+    // switch, a repeater or a piston, and a stair is none of those, so the bit is free; the shadow level
+    // in the high nibble is left alone. The column saver writes settings, so the half survives a save.
+    bool StairIsTop(int x, int y, int z);
+    void SetStairTop(int x, int y, int z, bool top);
+    // Java BlockStairs.getStateForPlacement: a stair hangs from a ceiling when the pick landed on a
+    // block's underside, or on the upper half of one of its side faces. normal is the picked face,
+    // hitPos the point on it.
+    static bool StairPlacedUpsideDown(const Vector3& normal, const Vector3& hitPos);
+    // Does the block at that cell fill one quarter of its lower (band 0) or upper (band 1) half? The
+    // corner mesher asks this to decide whether one of its faces is buried in the neighbour.
+    bool StairCoversQuadrant(int x, int y, int z, int band, int quad);
+    // Look against the shape that is actually there. A stair is its bottom slab plus each filled upper
+    // quarter, so a look through the open part selects the block behind it. faceNormal, when passed,
+    // receives the outward axis of the face that was hit, for every block, not just stairs.
+    bool SelectionRayHit(const Ray& ray, float x, float y, float z, float& dist, Vector3* faceNormal = 0);
     // 15 when a pressed button is mounted on this block: a button strongly powers its support.
     int GetButtonPowerAt(int x, int y, int z);
     void PressButton(int x, int y, int z);
@@ -897,7 +1034,7 @@ public:
     bool RepeaterIsLocked(int x, int y, int z);
     void ScheduleRepeater(int x, int y, int z);
     void EvaluateRepeater(int x, int y, int z);
-    void SetRepeaterPowered(int x, int y, int z, bool powered);
+    void NotifyRepeaterOutput(int x, int y, int z, bool powered);
     // Right-click action: cycle the 1-4 redstone-tick delay. The facing is fixed at placement and is
     // never changed afterwards.
     void UseRepeater(int x, int y, int z);
@@ -982,15 +1119,29 @@ public:
         int facing;
         float progress;     // 0 with the head home, 1 with it fully out
         char extending;     // 1 while a head is travelling out, 0 while one is going back in
+        // Extend: the air cell the push found, so the blocks now sitting at steps 2..moved are the
+        // ones that slid. Retract: 1 when a sticky piston pulled a block into the head cell, else 0.
+        unsigned char moved;
+        // At rest, keep each part visible until its own section publishes the new mesh.
+        unsigned short pendingParts;
+        bool jobCanPublish;
+        float settleTime;
+        char fresh;         // 1 on the frame the stroke was created, so a long frame cannot finish it before it is drawn
     };
     std::vector<PistonStroke> mPistonStrokes;
     // Begin (or restart) this base's stroke from the end the world has just moved to. Called by
     // ExtendPiston and RetractPiston once the ids are in place.
-    void StartPistonStroke(int x, int y, int z, int facing, bool extending);
-    // Advance every stroke and queue the two cells for a remesh while one lasts. Called once per frame,
-    // from UpdateWorldProcesses: the mesh queue takes one chunk a frame, so a stroke is drawn in as many
-    // poses as the frame budget allows rather than in a fixed number of them.
+    void StartPistonStroke(int x, int y, int z, int facing, bool extending, int moved);
+    // Advance every stroke. The moving head and any block it is pushing are drawn by
+    // RenderPistonStrokes, so this does not rebuild the chunk on the frames in between: a clock
+    // used to spend the one rebuild the frame is allowed on the same piston pose, and the dust
+    // behind it never reached the screen.
     void UpdatePistonStrokes(float dt);
+    // The arm and the blocks riding on it, in the pose the clock is at this frame.
+    void RenderPistonStrokes();
+    // A full cube this stroke is drawing itself, and where it should sit relative to the cell it
+    // has already been moved into. False for a cell the chunk mesh should draw.
+    bool PistonSlide(int x, int y, int z, float* ox, float* oy, float* oz) const;
     // The stroke drawing through this cell, if any, with how far its head is out. A head cell reports
     // the stroke that owns it -- so it can stand down and let the base draw the pair -- and a base cell
     // reports its own. False when the cell is not part of a moving piston.
@@ -1002,6 +1153,14 @@ public:
     void BreakPistonPartner(int x, int y, int z);
 
     void DestroyTNTentity(int id);
+    bool SpawnFallingBlock(int x, int y, int z, int drawId, int landId);
+    void TryStartFall(int x, int y, int z, int drawId, int landId);
+    // Coalesce spawn/land remeshes so a gravel tower does not sync-remesh the same section 12 times,
+    // and so a stale in-flight job cannot republish the block at its start cell mid-fall.
+    void NoteFallingBlockRemesh(int x, int y, int z);
+    void FlushFallingBlockRemeshes();
+    void UpdateFallingBlocks(float dt);
+    void RenderFallingBlocks();
 
     void DropThis(int id, Vector3 position);
     void DropThis(int id, int am, Vector3 position);
@@ -1018,7 +1177,9 @@ public:
     // all the compass needed; a bow is different because the arrow it spends does not have to be the
     // stack in hand (vanilla takes it out of the pack), so both of these walk all 36 slots.
     bool HasItemInInventory(int id);
+    int CountItemInInventory(int id);
     bool ConsumeOneItemFromInventory(int id);
+    bool ConsumeItemsFromInventory(int id, int count);
 
     // /give. Resolves a typed name to an item id, or -1. The comparison flattens the separators a
     // player might use -- "Debug Stick", "debug_stick", "debug-stick" -- into one, and folds case, so
@@ -1032,6 +1193,9 @@ public:
     // /give. Hands over as much of `amount` as will fit and returns how many were actually given, so
     // the command can report a full inventory instead of silently swallowing the request.
     int GiveItemToPlayer(int id, int amount);
+    // Same, but blocks too, and a stackable is placed one at a time so a partial stack in the way
+    // cannot make PutInInventory drop part of the amount InventoryRoomFor already promised.
+    int GiveAnyToPlayer(int id, int amount);
 
 	int GetDrawntTrianglesCount() { return drawnTriangles; }
 
@@ -1072,6 +1236,9 @@ public:
 	bool BlockIsWater(block_t b);
 	bool BlockIsLava(block_t b);
 	bool BlockIsIgnitable(block_t b);
+	// 1.12 fire stays only on a solid block under it, or against wood, leaves, wool, or TNT.
+	// A bare side face, netherrack included, is not enough, so the flame is not left in the air.
+	bool CanSustainFire(int x, int y, int z);
 	// Non-solid, non-fluid blocks flowing water/lava replaces (plants, torches, dust, carpet...)
 	bool FluidWashesAway(block_t b);
 	// Unit horizontal direction water in this cell pushes entities (Java getFlowVector), 0 if still/none
@@ -1159,7 +1326,7 @@ public:
 	char animationFireFrame;
 	// 0..31 for the portal swirl. Unlike lava it only ever steps forward, because the strip is a
 	// loop rather than a ping-pong.
-	char animationPortalFrame;
+	unsigned char animationPortalFrame = 0;
 
     float spawnZombiesTimer;
     float spawnCowsTimer;
@@ -1169,6 +1336,7 @@ public:
     float spawnChickenTimer;
     float spawnSpiderTimer;
     float spawnSkeletonTimer;
+    float spawnVillagerTimer;
 
     int textureWaterAnimationId;
     int textureLavaAnimationId;
@@ -1223,12 +1391,16 @@ public:
     std::vector<Chicken*> mChickens;
     std::vector<Spider*> mSpiders;
     std::vector<Skeleton*> mSkeletons;
+    std::vector<Villager*> mVillagers;
+    std::vector<IronGolem*> mIronGolems;
     // Arrows in flight. World-owned rather than state-owned like the snowballs, because a mob has to
     // be able to add one when its bow fires; the play states walk the list to step, sweep and draw it.
     // Arrow2 is only forward-declared here (see the top of the file), hence the full name.
     std::vector<Aurora::Graphics::Arrow2*> mArrows;
     std::vector<Drop*> mDrops;
     std::vector<TNT*> mTNTs;
+    std::vector<FallingBlock*> mFallingBlocks;
+    std::vector<int> fallingRemeshPending;
     std::vector<NoteBlockEntity*> mNoteBlocks;
     std::vector<JukeboxEntity*> mJukeboxes;
     std::vector<MonsterSpawnerEntity*> mMonsterSpawners;
@@ -1359,6 +1531,26 @@ public:
     TexturesPSPVertex *skeletonHandVertices;
     TexturesPSPVertex *skeletonLegVertices;
 
+    // for villager (ModelVillager / 1.7.3 bjf, 64x64 profession skins).
+    TexturesPSPVertex *villagerHeadVertices;
+    TexturesPSPVertex *villagerBodyVertices;
+    TexturesPSPVertex *villagerArmsVertices;
+    TexturesPSPVertex *villagerLegVertices;
+    // BabyVillagerModel, not the adult mesh at half size. Head and legs are pivot-relative.
+    TexturesPSPVertex *villagerBabyHeadVertices;
+    TexturesPSPVertex *villagerBabyBodyVertices;
+    TexturesPSPVertex *villagerBabyArmsVertices;
+    TexturesPSPVertex *villagerBabyLegRVertices;
+    TexturesPSPVertex *villagerBabyLegLVertices;
+
+    // for the iron golem (ModelIronGolem / 1.7.3 bje, 128x128 sheet).
+    TexturesPSPVertex *golemHeadVertices;
+    TexturesPSPVertex *golemBodyVertices;
+    TexturesPSPVertex *golemArmRVertices;
+    TexturesPSPVertex *golemArmLVertices;
+    TexturesPSPVertex *golemLegRVertices;
+    TexturesPSPVertex *golemLegLVertices;
+
     // for cows
     TexturesPSPVertex *cowBodyVertices;
     TexturesPSPVertex *cowHeadVertices;
@@ -1435,6 +1627,11 @@ private:
     float simTickTimer;
     int meshBuildsThisFrame;
     int physicsBoxesThisFrame;
+    enum { kPendingPhysicsMax = 16 };
+    int pendingPhysicsX[kPendingPhysicsMax];
+    int pendingPhysicsY[kPendingPhysicsMax];
+    int pendingPhysicsZ[kPendingPhysicsMax];
+    int pendingPhysicsCount;
 
     // The section rebuild in flight, if any. One rebuild walks all 4,096 cells of a section and costs
     // roughly 30 ms, which is two frames' worth of budget at 60 fps -- so it is no longer finished in the
@@ -1460,6 +1657,11 @@ private:
     // frame passes a longer one so new ground draws in sooner, and a frame that just streamed passes
     // the short one so the hitch does not grow. Returns true when no job is left to run.
     bool AdvanceMeshJob(unsigned int budgetUs = 4000u);
+    // Place/destroy need geometry this frame. FinishMeshJobNow drains the in-flight job in one go;
+    // AbortMeshJob drops a mid-rebuild of the same section without publishing a stale cache.
+    void FinishMeshJobNow();
+    void AbortMeshJob();
+    void RebuildMeshChunkNow(int kind, int id, bool scanPlants);
 
     ChunkColumn* meshColGrid[3][3];
     bool meshGridActive;
@@ -1504,21 +1706,27 @@ private:
     int  MeshLightTotal() const;
     void FillMeshCachesSlice(unsigned int startUs, unsigned int budgetUs);
     void EndMeshCaches();
-    bool BlockNeedsPhysicsTick(block_t id);
+    bool BlockNeedsPhysicsTick(block_t id) const;
     bool BoxNeedsPhysics(int x0, int y0, int z0, int x1, int y1, int z1);
     void CreateMeshesForColumn(ChunkColumn* col, int forceCy = -1);
     void DestroyMeshesForColumn(ChunkColumn* col);
     void TryMeshOneSection();
+    void StepMeshScheduler(unsigned int budgetUs);
+    void MarkSectionDirty(int cx, int cy, int cz);
+    void MarkColumnDirty(int cx, int cz, int minCy = 0, int maxCy = 15);
     friend int StreamBeginColumn(CraftWorld* w, int cx, int cz);
+    friend int StreamBeginColumnImpl(CraftWorld* w, int cx, int cz, bool allowAsyncLoad);
     friend void StreamAdvanceJob(CraftWorld* w, unsigned int budgetUs);
+    friend void StreamRelightSeams(CraftWorld* w, int cx, int cz);
     friend void StreamUpdatePins(CraftWorld* w, int pcx, int pcz, int radius);
     friend bool StreamPickPin(CraftWorld* w, int pcx, int pcz, int& outCx, int& outCz);
     void AddNearestMeshId(int id);
-    void DirtyNeighborMeshes(int cx, int cz);
+    void DirtyNeighborMeshes(int cx, int cz, int maxCyLimit = 15);
     int ColumnTopY(ChunkColumn* col) const;
-    void RemoveFloatingSnow(ChunkColumn* col);
+    int RemoveFloatingSnow(ChunkColumn* col);
     void RelightSharedEdges(int cx, int cz);
     void InitColumnLighting(ChunkColumn* col, int zBegin = 0, int zEnd = -1);
+    void LightColumnLine(ChunkColumn* col, int lx, int lz);
     bool SectionInPlayerZone(int startX, int startY, int startZ) const;
     // Zone test that also admits the column's surface band at any height (the flier's ground).
     bool SectionInPlayerZone(int startX, int startY, int startZ, const ChunkColumn* col) const;
@@ -1545,17 +1753,48 @@ private:
     // A full opaque cube. Water, glass, leaves and plants are not: they are part of the visible
     // surface, and the mesh walk is not allowed to stop on them.
     bool BlockIsMeshWall(block_t id) const;
+    // Opaque ground that has no world state (not a piston, fluid, log, falling block).
+    // The mesh walk stops going down a column once only this remains.
+    bool BlockIsMeshFill(block_t id) const;
+    // True when this cell and every neighbour that lives in the same column are
+    // walls. Neighbours in another column are ignored -- hiding is in-chunk.
+    bool MeshCellCovers(int bi) const;
+    bool MeshFlagsHiddenInChunk(int bi, int x, int y, int z, int startX, int startZ) const;
+    // Face neighbour for the mesher: a missing / unfinished column is stone, not air.
+    block_t MeshFaceNeighbor(int x, int y, int z);
     // True when this cell is a wall block with wall blocks on all six sides, so it has no face to draw.
     bool CellBuriedInWall(int x, int y, int z);
     // The frustum's view direction, for the turn test that re-arms the mesher. See viewArmedDir.
     Vector3 ViewDirectionFromFrustum() const;
+    // Horizontal cosine between where the camera faces and the direction from the player to the
+    // column's centre: 1 dead ahead, -1 straight behind. 0 when there is no usable view direction yet
+    // (no frame drawn, or looking straight up/down), which makes the facing rules below neutral.
+    float ColumnFacingDot(int cx, int cz) const;
+    // Columns at least this far (Chebyshev) and this far behind the camera are not loaded, and further
+    // behind are given back, so the memory goes to the columns being flown into. The two cosines are a
+    // hysteresis band: a slight camera turn neither reloads nor drops anything.
+    static const int kBehindMinDist = 2;
+    bool ColumnSkippedBehind(int cx, int cz) const;     // do not load
+    bool ColumnDroppableBehind(int cx, int cz) const;   // may unload
+    // Unloads the farthest resident column that is droppable behind the camera. False if none.
+    bool UnloadBehindColumn();
+    void UnloadColumnAt(int index, bool discard);
     void TickUnmeshedColumns(float dt);
     void TickSectionGrowth(int StartX, int StartY, int StartZ);
-    void SaveColumnFile(ChunkColumn* col);
+    // False when the file was not written. The caller must keep the column: it is the only copy.
+    bool SaveColumnFile(ChunkColumn* col);
     // Columns handed to the saver thread (see ColumnSaver.h) whose files are written: marks them in
     // the file index and frees them. Called from the streaming tick and before any bulk save/unload.
     void ReapSavedColumns();
     bool LoadColumnFile(int cx, int cz);
+    // Marks a column read off the card (or taken back from the saver) finished and makes it resident.
+    void AdoptLoadedColumn(ChunkColumn* col);
+    // Starts an off-frame read of the column's file (see ColumnSaver::EnqueueLoad). kColumnLoadQueued
+    // hands back the column being filled in `pending`; it is not in the world yet. kColumnLoadNone:
+    // no file, or the loader is busy -- use LoadColumnFile or generate. kColumnLoadBusy: the saver is
+    // writing this very column right now; try again on a later tick.
+    enum { kColumnLoadNone = 0, kColumnLoadAdopted, kColumnLoadQueued, kColumnLoadBusy };
+    int QueueColumnFileLoad(int cx, int cz, ChunkColumn*& pending);
     void EnsureChunkDir();
     std::string ColumnFilePath(int cx, int cz);
     // Which column files exist in the current save folder: one bit per column, read from the directory

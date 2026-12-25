@@ -88,6 +88,7 @@ public:
 	int PageSize() const { return kPageSize; }
 	int CurrentPage() const { return page; }
 	int SelectedIndex() const { return selected; }
+	void SetSelected(int index);
 
 	// Opt-in vertical centring, off by default. A debug-stick menu wants its title at the top and its
 	// buttons under it, which is right for a list you scan down; a message with one button wants to

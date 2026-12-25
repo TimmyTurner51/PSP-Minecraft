@@ -148,6 +148,9 @@ namespace Aurora
 
 			void TakeScreenshot(const char* filename);
 			void TakeNextScreenshot();
+			// The frame EndFrame just submitted, scaled into RGB565. Call after EndFrame and
+			// before the next Start: the draw buffer still holds that frame, and this does not swap.
+			bool ReadThumbnail(unsigned short* dst, int w, int h);
 
 			int GetCpuUsage() {return g_cpu_load;}
 			int GetGpuUsage() {return g_gpu_load;}
@@ -215,6 +218,10 @@ namespace Aurora
 			bool framePending;
 			unsigned int frameSubmitTime;
 			void (*frameRetiredHook)();
+
+			// Matches sceGuDrawBuffer after Init (BP32_0). Flipped on every sceGuSwapBuffers so
+			// TakeScreenshot can copy the buffer that was just drawn, not the stale display one.
+			bool drawBufferIs0;
 
 		};
 	}

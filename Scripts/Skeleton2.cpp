@@ -41,6 +41,8 @@ Skeleton::Skeleton(Vector3 position1, int number1) : LameMob(position1, number1)
     shootRecoil = 0.0f;
     shootDrawing = false;
     shootAimed = false;
+    shootAtRival = false;
+    duelNumber = -1;
 
     // Stagger the first shot so a group of skeletons does not loose in unison, and so none of them
     // fires the instant the player comes into view.
@@ -92,6 +94,7 @@ void Skeleton::TriggerShootDraw()
     // Nothing is aiming this one, so the arrow it looses goes out along the skeleton's own facing
     // instead of at the player. The mob is not turned onto the player either -- see ShootArrow.
     shootAimed = false;
+    shootAtRival = false;
 }
 
 void Skeleton::BoxCollision()
@@ -122,6 +125,73 @@ void Skeleton::TakeDamageFromPointExplosion(float damage, float power, float dt,
     ApplyKickDamage(damage, power, dt, 2, NULL);
 }
 
+void Skeleton::Retaliate(int shooterNumber)
+{
+    if(shooterNumber < 0 || shooterNumber == number || killed == true)
+        return;
+    duelNumber = shooterNumber;
+}
+
+Skeleton* Skeleton::DuelRival()
+{
+    if(duelNumber < 0 || world == NULL)
+        return NULL;
+    for(unsigned int i = 0; i < world->mSkeletons.size(); i++)
+    {
+        Skeleton* other = world->mSkeletons[i];
+        if(other == NULL || other->number != duelNumber)
+            continue;
+        if(other->killed == true || other->toDestroy == true)
+            break;
+        const float dx = other->position.x - position.x;
+        const float dz = other->position.z - position.z;
+        // Farther than this and they lose interest. Close enough that an accidental shot
+        // between two skeletons in the same cave still becomes a fight.
+        if(dx*dx + dz*dz > 32.0f * 32.0f)
+            break;
+        return other;
+    }
+    duelNumber = -1;
+    return NULL;
+}
+
+void Skeleton::DuelThink(float dt, Skeleton* rival, bool* callShoot)
+{
+    if(callShoot != NULL)
+        *callShoot = false;
+    rangedEngaged = false;
+    haunting = false;
+    hauntingTimer = 0.0f;
+
+    const float dx = rival->position.x - position.x;
+    const float dz = rival->position.z - position.z;
+    const float dist = sqrtf(dx*dx + dz*dz);
+
+    if(dist > profile.rangedRange)
+    {
+        angred = true;
+        if(kicked == false)
+            NavigateTo(rival->position.x, rival->position.y, rival->position.z, SPD * dt, dt);
+    }
+    else
+    {
+        angred = false;
+        moving = false;
+        rangedEngaged = true;
+        if(kicked == false)
+            AimAt(rival->position.x, rival->position.z, dt);
+    }
+
+    rangedShotTimer -= dt;
+    if(rangedShotTimer <= 0.0f)
+    {
+        rangedShotTimer = profile.rangedCooldownMin +
+            (profile.rangedCooldownMax - profile.rangedCooldownMin) * (rand() / (float)RAND_MAX);
+        if(dist <= profile.rangedRange && callShoot != NULL)
+            *callShoot = true;
+    }
+}
+
 void Skeleton::ShootArrow(CraftWorld* myWorld, bool aimed)
 {
     Vector3 eye(position.x, position.y + EYE_HEIGHT, position.z);
@@ -142,6 +212,14 @@ void Skeleton::ShootArrow(CraftWorld* myWorld, bool aimed)
     if(aimed == true)
     {
         Vector3 target(myWorld->playerPos.x, myWorld->playerPos.y - 0.55f, myWorld->playerPos.z);
+        if(shootAtRival == true)
+        {
+            Skeleton* rival = DuelRival();
+            if(rival != NULL)
+                target = Vector3(rival->position.x, rival->position.y + 0.9f, rival->position.z);
+            else
+                target = eye;
+        }
         Vector3 toTarget = target - eye;
         const float flat = sqrtf(toTarget.x*toTarget.x + toTarget.z*toTarget.z);
         if(flat > 0.25f)
@@ -157,6 +235,7 @@ void Skeleton::ShootArrow(CraftWorld* myWorld, bool aimed)
     // difficulty, so it is the normal value.
     arrow->damage = 2.0f;
     arrow->fromMob = true;
+    arrow->shooterNumber = number;
     myWorld->mArrows.push_back(arrow);
 
     const float sdx = position.x - myWorld->playerPos.x;
@@ -193,15 +272,20 @@ void Skeleton::Update(CraftWorld *myWorld, Vector3 playerPos, float dt)
             // report no longer fires on the spot -- it starts the draw, and the arrow leaves when the
             // draw completes, so the shot is telegraphed instead of appearing out of nothing.
             bool wantShoot = false;
-            UpdateHostileRangedAI(dt, &wantShoot);
+            Skeleton* rival = DuelRival();
+            if(rival != NULL)
+                DuelThink(dt, rival, &wantShoot);
+            else
+                UpdateHostileRangedAI(dt, &wantShoot);
 
             if(wantShoot && killed == false && shootDrawing == false && shootRecoil <= 0.0f)
             {
                 shootDrawing = true;
                 shootDraw = 0.0f;
-                // The AI asked for this one, so it is a real shot at the player and leaves with the
-                // proper elevation. See ShootArrow.
+                // The AI asked for this one. A duel shot is aimed at the other skeleton; otherwise
+                // it is a shot at the player. See ShootArrow.
                 shootAimed = true;
+                shootAtRival = (rival != NULL);
             }
 
             if(shootDrawing == true)
@@ -239,21 +323,29 @@ void Skeleton::Update(CraftWorld *myWorld, Vector3 playerPos, float dt)
             // shots and never to the debug stick's.
             const bool committedShot = (shootAimed == true && (shootDrawing == true || shootRecoil > 0.0f));
             if(committedShot == true && kicked == false)
-                AimAtPlayer(dt);
+            {
+                if(shootAtRival == true && rival != NULL)
+                    AimAt(rival->position.x, rival->position.z, dt);
+                else if(shootAtRival == false)
+                    AimAtPlayer(dt);
+            }
 
-            // Look at the player while engaged (the same head maths as the zombie). `angred` on its own
-            // is not enough: the ranged AI clears it the moment the mob is inside bow range and holds
-            // its ground, which is exactly when it is aiming. `rangedEngaged` is that missing state.
-            //
-            // A draw is deliberately *not* in the plain condition: aiming is the AI's job, so a draw
-            // started anywhere else -- the debug stick's "Trigger shoot animation" -- leaves the head
-            // (and the body) exactly where they were. That shot follows the facing instead, so it still
-            // reads correctly from any angle. See ShootArrow.
+            // Look at whoever the bow is on. A duel looks at the other skeleton; the player fight
+            // looks at the player. `rangedEngaged` is the in-range hold, which clears `angred`.
             if((angred == true || rangedEngaged == true || committedShot == true) && kicked == false)
             {
-                float playerAngle = ATAN2_fast(position.x-relPlayerPos.x,position.z-relPlayerPos.z)+PI;
-                headAngleY = playerAngle-mainAngle;
-                headAngleZ = (relPlayerPos.y-position.y-0.315f)*0.25f;
+                float lookX = relPlayerPos.x;
+                float lookY = relPlayerPos.y;
+                float lookZ = relPlayerPos.z;
+                if(rival != NULL && (shootAtRival == true || committedShot == false))
+                {
+                    lookX = rival->position.x;
+                    lookY = rival->position.y + 0.9f;
+                    lookZ = rival->position.z;
+                }
+                float lookAngle = ATAN2_fast(position.x-lookX, position.z-lookZ)+PI;
+                headAngleY = lookAngle-mainAngle;
+                headAngleZ = (lookY-position.y-0.315f)*0.25f;
                 if(headAngleZ > PI/4.0f) headAngleZ = PI/4.0f;
                 if(headAngleZ < -PI/4.0f) headAngleZ = -PI/4.0f;
             }

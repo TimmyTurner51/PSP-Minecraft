@@ -1,6 +1,12 @@
 #include "SimplexNoise.h"
 //#include "mersenne-twister.h"
 
+static inline int FastFloor(float x)
+{
+    int i = (int)x;
+    return (x < (float)i) ? (i - 1) : i;
+}
+
 unsigned char perm[512]= {151,160,137,91,90,15,
   131,13,201,95,96,53,194,233,7,225,140,36,103,30,69,142,8,99,37,240,21,10,23,
   190, 6,148,247,120,234,75,0,26,197,62,94,252,219,203,117,35,11,32,57,177,33,
@@ -156,7 +162,7 @@ void SimplexNoise::setSeed(int seed)
 
 float SimplexNoise::sdnoise1( float x, float *dnoise_dx)
 {
-    int i0 = floorf(x);
+    int i0 = FastFloor(x);
   int i1 = i0 + 1;
   float x0 = x - i0;
   float x1 = x0 - 1.0f;
@@ -206,8 +212,8 @@ float SimplexNoise::sdnoise2( float x, float y, float *dnoise_dx, float *dnoise_
     float s = ( x + y ) * F2; /* Hairy factor for 2D */
     float xs = x + s;
     float ys = y + s;
-    int i = floorf(xs);
-    int j = floorf(ys);
+    int i = FastFloor(xs);
+    int j = FastFloor(ys);
 
     float t = ( float ) ( i + j ) * G2;
     float X0 = i - t; /* Unskew the cell origin back to (x,y) space */
@@ -317,9 +323,9 @@ float SimplexNoise::sdnoise3( float x, float y, float z,float *dnoise_dx, float 
     float xs = x+s;
     float ys = y+s;
     float zs = z+s;
-    int i = floorf(xs);
-    int j = floorf(ys);
-    int k = floorf(zs);
+    int i = FastFloor(xs);
+    int j = FastFloor(ys);
+    int k = FastFloor(zs);
 
     float t = (float)(i+j+k)*G3;
     float X0 = i-t; /* Unskew the cell origin back to (x,y,z) space */
@@ -481,10 +487,10 @@ float SimplexNoise::sdnoise4( float x, float y, float z, float w,	float *dnoise_
     float zs = z + s;
     float ws = w + s;
 
-    int i = floorf(xs);
-    int j = floorf(ys);
-    int k = floorf(zs);
-    int l = floorf(ws);
+    int i = FastFloor(xs);
+    int j = FastFloor(ys);
+    int k = FastFloor(zs);
+    int l = FastFloor(ws);
 
     float t = (i + j + k + l) * G4; // Factor for 4D unskewing
     float X0 = i - t; // Unskew the cell origin back to (x,y,z,w) space

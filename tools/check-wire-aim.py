@@ -83,7 +83,7 @@ STATES = [os.path.join(SCRIPTS, "StatePlay.cpp"), os.path.join(SCRIPTS, "StatePl
 # How many pick loops each state has: the aim/outline that draws cubePos, the break/punch, and the
 # placement march. StatePlayCreative has one more -- the creative punch has its own loop on top of the
 # creative break -- so 3 + 4. A new pick site has to be written the same way and counted here.
-PICK_SITES = {"StatePlay.cpp": 3, "StatePlayCreative.cpp": 4}
+PICK_SITES = {"StatePlay.cpp": 4, "StatePlayCreative.cpp": 4}
 
 # Where the player is standing, and therefore the whole geometry of the test: on the floor, eye 1.62
 # above it -- Java's player eye height -- with a wire in the cell directly in front at foot level and the
@@ -96,10 +96,10 @@ NEXT_GROUND = (0, -1, 2)
 UNDER_WIRE = (0, -1, 1)
 CUBE = ((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5))
 
-# The strides this replaces, and the hair CraftWorld::NextCellDistance steps past each wall with.
+# The strides this replaces. NextCellDistance no longer adds a fixed hair: the sample sits just inside
+# the next cell, close to the wall it crossed.
 OLD_STEP = 0.075
 HALF_PLATE_STEP = 0.03125
-HAIR = 0.0005
 REACH = 5.25
 
 failures = []
@@ -164,43 +164,58 @@ def clip(eye, d, box, cell):
     return t0
 
 
+def _cell_exit(o, d, cell):
+    best = 1e30
+    for a in range(3):
+        if d[a] > 1e-8:
+            at = ((cell[a] + 1) - o[a]) / d[a]
+        elif d[a] < -1e-8:
+            at = (cell[a] - o[a]) / d[a]
+        else:
+            at = 1e30
+        if at < best:
+            best = at
+    return best
+
+
 def next_cell_distance(eye, d, t):
     """CraftWorld::NextCellDistance, read off the C++ and walked the same way."""
-    o, wall, past, live = [0.0] * 3, [0.0] * 3, [0.0] * 3, [False] * 3
-    has_wall = [False] * 3
-    first, first_axis = None, None
-    for k in range(3):
-        o[k] = eye[k]
-        live[k] = abs(d[k]) >= 1e-6
-        if not live[k]:
-            continue
-        # The cell at t, not at t + HAIR: see the comment in the port. Reading the probe's own cell as
-        # the wall to head for steps over a cell entered inside the hair.
-        cell = math.floor(eye[k] + d[k] * t)
-        wall[k] = cell + (1.0 if d[k] > 0 else 0.0)
-        at = (wall[k] - eye[k]) / d[k]
-        if at > t:
-            past[k] = wall[k] + (1.0 if d[k] > 0 else -1.0)
-            has_wall[k] = True
-            if first is None or at < first:
-                first, first_axis = at, k
-    if first is None:
-        return t + 1.0
-
-    # The distance at which the look leaves the cell this step enters: past the wall it crosses.
-    second = None
-    for k in range(3):
-        if not has_wall[k]:
-            continue
-        w = past[k] if k == first_axis else wall[k]
-        at = (w - o[k]) / d[k]
-        if at > first and (second is None or at < second):
-            second = at
-    if second is not None and second < first + HAIR:
-        # The cell between those two walls is crossed in less than the hair, so the sample goes in its
-        # middle -- the same rule as the port, for a look down the shared edge of two blocks.
-        return 0.5 * (first + second)
-    return first + HAIR
+    tiny = 1e-5
+    o = eye
+    cell = [math.floor(o[a] + d[a] * t) for a in range(3)]
+    t_exit = _cell_exit(o, d, cell)
+    if t_exit <= t + tiny:
+        for a in range(3):
+            if d[a] > 1e-8:
+                at = ((cell[a] + 1) - o[a]) / d[a]
+            elif d[a] < -1e-8:
+                at = (cell[a] - o[a]) / d[a]
+            else:
+                at = 1e30
+            if at <= t + tiny:
+                cell[a] += 1 if d[a] > 0 else -1
+        t_exit = _cell_exit(o, d, cell)
+        mid = t + (t_exit - t) * 0.5
+        return mid if mid > t else t + 0.001
+    nx = cell[:]
+    for a in range(3):
+        if d[a] > 1e-8:
+            at = ((cell[a] + 1) - o[a]) / d[a]
+        elif d[a] < -1e-8:
+            at = (cell[a] - o[a]) / d[a]
+        else:
+            at = 1e30
+        if at <= t_exit + tiny:
+            nx[a] += 1 if d[a] > 0 else -1
+    t_far = _cell_exit(o, d, nx)
+    span = t_far - t_exit
+    half = span * 0.5
+    near = abs(t_exit) * 2e-5 + 1e-4
+    inset = half if half < near else near
+    if not (inset > 0.0 and inset < span):
+        inset = half if half > 0.0 else 1e-4
+    mid = t_exit + inset
+    return mid if mid > t else t + 0.001
 
 
 def direction(pitch_deg):
@@ -419,9 +434,12 @@ def main():
                     fail("%s:%d still accepts a block by testing whether the marched point is inside its "
                          "box. On a 1 px plate that test sees nothing at all -- see the docstring"
                          % (name, ln))
-        clipped = len(re.findall(r"\w+Ray\.hasIntersected\(testBox,", text))
+        # The clip lives in CraftWorld::SelectionRayHit now, so a stair is tested as its solid parts
+        # and every other block still uses the selection box. The placement face test is tesRay and
+        # is not one of these loops.
+        clipped = len(re.findall(r"SelectionRayHit\((?:(?:pick|punch|aim|break)Ray|ray),", text))
         walked = len(re.findall(r"CraftWorld::NextCellDistance\(", text))
-        conditions = len(re.findall(r"BlockEditable\([^)]*\)\s*&&\s*\w+Dist != -1\.0f", text))
+        conditions = len(re.findall(r"BlockEditable\([^)]*\)\s*&&\s*(?:\w+Dist|dist) != -1\.0f", text))
         want = PICK_SITES[name]
         for what, got in (("clipped ray/box tests", clipped), ("cell-walk strides", walked),
                           ("pick conditions", conditions)):

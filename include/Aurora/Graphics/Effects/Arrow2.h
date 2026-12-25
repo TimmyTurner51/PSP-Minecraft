@@ -99,9 +99,12 @@ namespace Aurora
 			float damage;
 
 			// Set for a shot fired by a mob. Decides whether the player may collect it, and the state
-			// uses it to skip the shooter's own kind when sweeping for a hit, and to choose the
-			// knockback direction.
+			// uses it to choose the knockback direction.
 			bool fromMob;
+
+			// Which mob fired this shot, or -1 for the player. A skeleton's arrow starts inside its
+			// own body, so the hit test skips this number and still hits every other skeleton.
+			int shooterNumber;
 
 			// Landed in a block and no longer simulated. Drawn wherever it fell until the player picks
 			// it up or the landed-arrow cap in `CraftWorld::UpdateArrows` evicts it.

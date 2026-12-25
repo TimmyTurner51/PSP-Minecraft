@@ -102,23 +102,27 @@ namespace Aurora
 			RebuildView();
 		}
 
+		// Integrate the exponential rate over the frame. Sampling just its
+		// endpoint makes short taps depend on how the frame was split.
+		static float LookStep(float& rate, float target, float dt)
+		{
+			if(rate == target) return target * dt;
+			const float gain = target == 0.0f ? 26.0f : 12.0f;
+			const float old = rate;
+			rate = target + (old - target) * expf(-gain * dt);
+			if(target == 0.0f && fabsf(rate) < 0.001f) rate = 0.0f;
+			return target * dt + (old - rate) / gain;
+		}
+
 		void Camera::ApplyLook(float targetYaw, float targetPitch, float dt)
 		{
-			if(dt < 0.0f)
-				dt = 0.0f;
-			// About a tenth of a second to reach most of the stick's rate, and the same to stop.
-			// A full-speed release therefore coasts roughly ten degrees, then sits.
-			const float keep = expf(-10.0f * dt);
-			lookRateYaw = targetYaw + (lookRateYaw - targetYaw) * keep;
-			lookRatePitch = targetPitch + (lookRatePitch - targetPitch) * keep;
-			if(targetYaw == 0.0f && fabsf(lookRateYaw) < 0.02f)
-				lookRateYaw = 0.0f;
-			if(targetPitch == 0.0f && fabsf(lookRatePitch) < 0.02f)
-				lookRatePitch = 0.0f;
-			if(lookRateYaw != 0.0f)
-				AddYaw(lookRateYaw * dt);
-			if(lookRatePitch != 0.0f)
-				AddPitch(lookRatePitch * dt);
+			if(dt <= 0.0f) return;
+			const float yaw = LookStep(lookRateYaw, targetYaw, dt);
+			const float pitch = LookStep(lookRatePitch, targetPitch, dt);
+			if(yaw == 0.0f && pitch == 0.0f) return;
+			horAngle += yaw * 180.0f / PI;
+			upDownAngle += pitch;
+			RebuildView();
 		}
 
 		void Camera::CancelLookEase()

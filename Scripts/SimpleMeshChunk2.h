@@ -4,6 +4,7 @@
 #include <string>
 //framework
 #include <Aurora/Math/BoundingBox.h>
+#include <Aurora/Math/Frustum.h>
 #include <Aurora/Math/Vector2.h>
 #include <Aurora/Graphics/Vertex.h>
 #include <cstdlib>
@@ -130,10 +131,16 @@ public:
 	~SimpleMeshChunk();
 
 	int trienglesCount;   // number of indices (or expanded vertices) drawn
+	int meshBytes;        // bytes of meshVertices plus meshIndices, 0 when neither is live
 	bool created;
 	bool needUpdate;
 	bool outOfMemory;    // last end() could not allocate the mesh; the previous one stays on screen
 	bool rejectedEmpty; // end() kept the previous mesh because the new build had no faces
+	// When the mesh picker last found this empty section to have no exposed faces (system clock, 0 =
+	// never). That check walks all 4,096 cells of an air section, and the picker ran it on every empty
+	// section in view, every frame, up to eight passes a frame: 40-50 ms frames while flying. A fresh
+	// answer is reused for a while; end() clears it, so a rebuilt section is always asked again.
+	unsigned int noFacesCheckedAt;
 	// The ground passes through this section (its column's surface band). Such a section is in the
 	// player's zone whenever its column is, whatever height the player is at -- see
 	// CraftWorld::MeshInPlayerZone.
@@ -159,11 +166,11 @@ public:
 	// buffer, which is what stops a drawn chunk from turning into air.
 	void end(bool allowEmpty = true);
 
-	void drawChunk();
+	void drawChunk(Frustum& view, const Vector3& cameraEye);
 	void reset();
 	void beginRebuild();
 
-	CraftPSPVertex *meshVertices;
+	ChunkPSPVertex *meshVertices;
 	unsigned short *meshIndices;  // NULL when the expanded (non-indexed) fallback is used
 
 	// Which of the two shared build scratches this chunk accumulates into: 0 = opaque, 1 = transparent.

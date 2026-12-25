@@ -1,6 +1,121 @@
 #include "CraftWorld2.h"
 #include <malloc.h>
 
+namespace
+{
+// One vanilla ModelBox for the iron golem, built in this file's mob frame
+// (engine X = Java depth, engine Z = Java width; min corner + sizes in
+// blocks). UVs follow the vanilla 2*(w+d) by (d+h) box layout on the
+// 128x128 golem texture.
+void GolemBox(std::vector<Vector3*>& mPosition, std::vector<Vector2*>& mtextures, std::vector<Vector3*>& mTriangle, int& iVertex,
+              float x, float y, float z, float sx, float sy, float sz,
+              float u, float v, float jw, float jh, float jd)
+{
+    const float tp = 1.0f / 128.0f;
+    float left, right, down, up;
+
+    // -X (back, w x h)
+    left = (u + jd + jw + jd) * tp; right = left + jw * tp;
+    down = (v + jd) * tp; up = down + jh * tp;
+    mPosition.push_back(new Vector3(x, y, z + sz));            mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y + sy, z + sz));       mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y + sy, z));            mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));                 mtextures.push_back(new Vector2(left, up));
+    mTriangle.push_back(new Vector3(iVertex, iVertex + 1, iVertex + 2));
+    mTriangle.push_back(new Vector3(iVertex + 2, iVertex + 3, iVertex));
+    iVertex += 4;
+
+    // +X (front, w x h)
+    left = (u + jd) * tp; right = left + jw * tp;
+    mPosition.push_back(new Vector3(x + sx, y, z));            mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x + sx, y + sy, z));       mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x + sx, y + sy, z + sz));  mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x + sx, y, z + sz));       mtextures.push_back(new Vector2(left, up));
+    mTriangle.push_back(new Vector3(iVertex, iVertex + 1, iVertex + 2));
+    mTriangle.push_back(new Vector3(iVertex + 2, iVertex + 3, iVertex));
+    iVertex += 4;
+
+    // -Y (bottom, w x d)
+    left = (u + jd + jw) * tp; right = left + jw * tp;
+    down = v * tp; up = down + jd * tp;
+    mPosition.push_back(new Vector3(x, y, z));                 mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x + sx, y, z));            mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x + sx, y, z + sz));       mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z + sz));            mtextures.push_back(new Vector2(right, down));
+    mTriangle.push_back(new Vector3(iVertex, iVertex + 1, iVertex + 2));
+    mTriangle.push_back(new Vector3(iVertex + 2, iVertex + 3, iVertex));
+    iVertex += 4;
+
+    // +Y (top, w x d)
+    left = (u + jd) * tp; right = left + jw * tp;
+    mPosition.push_back(new Vector3(x, y + sy, z + sz));       mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x + sx, y + sy, z + sz));  mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x + sx, y + sy, z));       mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y + sy, z));            mtextures.push_back(new Vector2(right, down));
+    mTriangle.push_back(new Vector3(iVertex, iVertex + 1, iVertex + 2));
+    mTriangle.push_back(new Vector3(iVertex + 2, iVertex + 3, iVertex));
+    iVertex += 4;
+
+    // -Z (right side, d x h)
+    left = u * tp; right = left + jd * tp;
+    down = (v + jd) * tp; up = down + jh * tp;
+    mPosition.push_back(new Vector3(x, y + sy, z));            mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x + sx, y + sy, z));       mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x + sx, y, z));            mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));                 mtextures.push_back(new Vector2(right, up));
+    mTriangle.push_back(new Vector3(iVertex, iVertex + 1, iVertex + 2));
+    mTriangle.push_back(new Vector3(iVertex + 2, iVertex + 3, iVertex));
+    iVertex += 4;
+
+    // +Z (left side, d x h)
+    left = (u + jd + jw) * tp; right = left + jd * tp;
+    mPosition.push_back(new Vector3(x, y, z + sz));            mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x + sx, y, z + sz));       mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x + sx, y + sy, z + sz));  mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y + sy, z + sz));       mtextures.push_back(new Vector2(left, down));
+    mTriangle.push_back(new Vector3(iVertex, iVertex + 1, iVertex + 2));
+    mTriangle.push_back(new Vector3(iVertex + 2, iVertex + 3, iVertex));
+    iVertex += 4;
+}
+
+void GolemFinalize(std::vector<Vector3*>& mPosition, std::vector<Vector2*>& mtextures, std::vector<Vector3*>& mTriangle, TexturesPSPVertex** out)
+{
+    *out = (TexturesPSPVertex*)memalign(16, (mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    unsigned int vert = 0;
+    for(unsigned int j = 0; j < mTriangle.size(); j++)
+    {
+        (*out)[vert].u = mtextures[mTriangle[j]->x]->x;
+        (*out)[vert].v = mtextures[mTriangle[j]->x]->y;
+        (*out)[vert].x = mPosition[mTriangle[j]->x]->x;
+        (*out)[vert].y = mPosition[mTriangle[j]->x]->y;
+        (*out)[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        (*out)[vert].u = mtextures[mTriangle[j]->y]->x;
+        (*out)[vert].v = mtextures[mTriangle[j]->y]->y;
+        (*out)[vert].x = mPosition[mTriangle[j]->y]->x;
+        (*out)[vert].y = mPosition[mTriangle[j]->y]->y;
+        (*out)[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        (*out)[vert].u = mtextures[mTriangle[j]->z]->x;
+        (*out)[vert].v = mtextures[mTriangle[j]->z]->y;
+        (*out)[vert].x = mPosition[mTriangle[j]->z]->x;
+        (*out)[vert].y = mPosition[mTriangle[j]->z]->y;
+        (*out)[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(*out, (mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+        delete mPosition[aa];
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+        delete mtextures[aa];
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+        delete mTriangle[aa];
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+}
+}
+
 void CraftWorld::buildmobVerts()
 {
     std::vector<Vector3*> mPosition;
@@ -6466,5 +6581,2748 @@ void CraftWorld::buildmobVerts()
     }
     mTriangle.clear();
 
+
+    // ---- villager -----------------------------------------------------------
+    // Generated by tools/villager_gen.py from 1.7.3 class bjf (ModelVillager).
+    // Texture is 64x64, so both pixel sizes are 1/64. Nose is the head's child
+    // renderer, baked into the head mesh. Robe uses the 0.5 expand the 7-arg addBox
+    // passes (fload_1 + 0.5f); UVs stay on the un-expanded 8x18x6 net.
+
+    textureXpixel = 1/64.0f;
+    textureYpixel = 1/64.0f;
+
+    /// * --- villagerHeadVertices --- *  (head + nose)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // head  (java 8x10x8 @0,0 expand 0.0 -> mesh 8x10x8)
+    x = pixel*-4; y = 0; z = pixel*-4;
+
+    // -X  (ModelBox back 8x10)
+    left = textureXpixel*24;
+    right = left + textureXpixel*8;
+    down = textureYpixel*8;
+    up = down + textureYpixel*10;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*10, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*10, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 8x10)
+    left = textureXpixel*8;
+    right = left + textureXpixel*8;
+    down = textureYpixel*8;
+    up = down + textureYpixel*10;
+
+    mPosition.push_back(new Vector3(x+pixel*8, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*8, y+pixel*10, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*8, y+pixel*10, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*8, y, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 8x8)
+    left = textureXpixel*16;
+    right = left + textureXpixel*8;
+    down = textureYpixel*0;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*8, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*8, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 8x8)
+    left = textureXpixel*8;
+    right = left + textureXpixel*8;
+    down = textureYpixel*0;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y+pixel*10, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*8, y+pixel*10, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*8, y+pixel*10, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*10, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 8x10)
+    left = textureXpixel*0;
+    right = left + textureXpixel*8;
+    down = textureYpixel*8;
+    up = down + textureYpixel*10;
+
+    mPosition.push_back(new Vector3(x, y+pixel*10, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*8, y+pixel*10, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*8, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 8x10)
+    left = textureXpixel*16;
+    right = left + textureXpixel*8;
+    down = textureYpixel*8;
+    up = down + textureYpixel*10;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*8, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*8, y+pixel*10, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*10, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // nose  (java 2x4x2 @24,0 expand 0.0 -> mesh 2x4x2)
+    x = pixel*4; y = pixel*-1; z = pixel*-1;
+
+    // -X  (ModelBox back 2x4)
+    left = textureXpixel*30;
+    right = left + textureXpixel*2;
+    down = textureYpixel*2;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z+pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 2x4)
+    left = textureXpixel*26;
+    right = left + textureXpixel*2;
+    down = textureYpixel*2;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x+pixel*2, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*2, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*2, y+pixel*4, z+pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*2, y, z+pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 2x2)
+    left = textureXpixel*28;
+    right = left + textureXpixel*2;
+    down = textureYpixel*0;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*2, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*2, y, z+pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 2x2)
+    left = textureXpixel*26;
+    right = left + textureXpixel*2;
+    down = textureYpixel*0;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(x, y+pixel*4, z+pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*2, y+pixel*4, z+pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*2, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 2x4)
+    left = textureXpixel*24;
+    right = left + textureXpixel*2;
+    down = textureYpixel*2;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*2, y+pixel*4, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*2, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 2x4)
+    left = textureXpixel*28;
+    right = left + textureXpixel*2;
+    down = textureYpixel*2;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*2, y, z+pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*2, y+pixel*4, z+pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z+pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerHeadVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerHeadVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerHeadVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerHeadVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerHeadVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerHeadVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerHeadVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerHeadVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerHeadVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerHeadVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerHeadVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerHeadVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerHeadVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerHeadVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerHeadVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerHeadVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerHeadVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- villagerBodyVertices --- *  (body + robe)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // body  (java 8x12x6 @16,20 expand 0.0 -> mesh 6x12x8)
+    x = pixel*-3; y = pixel*-12; z = pixel*-4;
+
+    // -X  (ModelBox back 8x12)
+    left = textureXpixel*36;
+    right = left + textureXpixel*8;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 8x12)
+    left = textureXpixel*22;
+    right = left + textureXpixel*8;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x+pixel*6, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*6, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*6, y+pixel*12, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*6, y, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 8x6)
+    left = textureXpixel*30;
+    right = left + textureXpixel*8;
+    down = textureYpixel*20;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*6, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*6, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 8x6)
+    left = textureXpixel*22;
+    right = left + textureXpixel*8;
+    down = textureYpixel*20;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(x, y+pixel*12, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*6, y+pixel*12, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*6, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 6x12)
+    left = textureXpixel*16;
+    right = left + textureXpixel*6;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*6, y+pixel*12, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*6, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 6x12)
+    left = textureXpixel*30;
+    right = left + textureXpixel*6;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*6, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*6, y+pixel*12, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // robe  (java 8x18x6 @0,38 expand 0.5 -> mesh 7x19x9)
+    x = pixel*-3.5; y = pixel*-18.5; z = pixel*-4.5;
+
+    // -X  (ModelBox back 8x18)
+    left = textureXpixel*20;
+    right = left + textureXpixel*8;
+    down = textureYpixel*44;
+    up = down + textureYpixel*18;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*9));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*19, z+pixel*9));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*19, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 8x18)
+    left = textureXpixel*6;
+    right = left + textureXpixel*8;
+    down = textureYpixel*44;
+    up = down + textureYpixel*18;
+
+    mPosition.push_back(new Vector3(x+pixel*7, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*7, y+pixel*19, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*7, y+pixel*19, z+pixel*9));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*7, y, z+pixel*9));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 8x6)
+    left = textureXpixel*14;
+    right = left + textureXpixel*8;
+    down = textureYpixel*38;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*7, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*7, y, z+pixel*9));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*9));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 8x6)
+    left = textureXpixel*6;
+    right = left + textureXpixel*8;
+    down = textureYpixel*38;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(x, y+pixel*19, z+pixel*9));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*7, y+pixel*19, z+pixel*9));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*7, y+pixel*19, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*19, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 6x18)
+    left = textureXpixel*0;
+    right = left + textureXpixel*6;
+    down = textureYpixel*44;
+    up = down + textureYpixel*18;
+
+    mPosition.push_back(new Vector3(x, y+pixel*19, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*7, y+pixel*19, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*7, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 6x18)
+    left = textureXpixel*14;
+    right = left + textureXpixel*6;
+    down = textureYpixel*44;
+    up = down + textureYpixel*18;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*9));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*7, y, z+pixel*9));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*7, y+pixel*19, z+pixel*9));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*19, z+pixel*9));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerBodyVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerBodyVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerBodyVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerBodyVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerBodyVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerBodyVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerBodyVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerBodyVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerBodyVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerBodyVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerBodyVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerBodyVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerBodyVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerBodyVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerBodyVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerBodyVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerBodyVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- villagerArmsVertices --- *  (both arms and the joined middle)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // right arm  (java 4x8x4 @44,22 expand 0.0 -> mesh 4x8x4)
+    x = pixel*-2; y = pixel*-6; z = pixel*-8;
+
+    // -X  (ModelBox back 4x8)
+    left = textureXpixel*56;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 4x8)
+    left = textureXpixel*48;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 4x4)
+    left = textureXpixel*52;
+    right = left + textureXpixel*4;
+    down = textureYpixel*22;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 4x4)
+    left = textureXpixel*48;
+    right = left + textureXpixel*4;
+    down = textureYpixel*22;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 4x8)
+    left = textureXpixel*44;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 4x8)
+    left = textureXpixel*52;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // left arm  (java 4x8x4 @44,22 expand 0.0 -> mesh 4x8x4)
+    x = pixel*-2; y = pixel*-6; z = pixel*4;
+
+    // -X  (ModelBox back 4x8)
+    left = textureXpixel*56;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 4x8)
+    left = textureXpixel*48;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 4x4)
+    left = textureXpixel*52;
+    right = left + textureXpixel*4;
+    down = textureYpixel*22;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 4x4)
+    left = textureXpixel*48;
+    right = left + textureXpixel*4;
+    down = textureYpixel*22;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 4x8)
+    left = textureXpixel*44;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y+pixel*8, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 4x8)
+    left = textureXpixel*52;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*8, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // arms middle  (java 8x4x4 @40,38 expand 0.0 -> mesh 4x4x8)
+    x = pixel*-2; y = pixel*-6; z = pixel*-4;
+
+    // -X  (ModelBox back 8x4)
+    left = textureXpixel*56;
+    right = left + textureXpixel*8;
+    down = textureYpixel*42;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 8x4)
+    left = textureXpixel*44;
+    right = left + textureXpixel*8;
+    down = textureYpixel*42;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*4, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 8x4)
+    left = textureXpixel*52;
+    right = left + textureXpixel*8;
+    down = textureYpixel*38;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 8x4)
+    left = textureXpixel*44;
+    right = left + textureXpixel*8;
+    down = textureYpixel*38;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y+pixel*4, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*4, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 4x4)
+    left = textureXpixel*40;
+    right = left + textureXpixel*4;
+    down = textureYpixel*42;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y+pixel*4, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*4, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 4x4)
+    left = textureXpixel*52;
+    right = left + textureXpixel*4;
+    down = textureYpixel*42;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*8));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*8));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*4, z+pixel*8));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*4, z+pixel*8));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerArmsVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerArmsVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerArmsVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerArmsVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerArmsVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerArmsVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerArmsVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerArmsVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerArmsVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerArmsVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerArmsVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerArmsVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerArmsVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerArmsVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerArmsVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerArmsVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerArmsVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- villagerLegVertices --- *  (one leg, drawn twice)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // leg  (java 4x12x4 @0,22 expand 0.0 -> mesh 4x12x4)
+    x = pixel*-2; y = pixel*-12; z = pixel*-2;
+
+    // -X  (ModelBox back 4x12)
+    left = textureXpixel*12;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +X  (ModelBox front 4x12)
+    left = textureXpixel*4;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*12, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Y  (ModelBox bottom 4x4)
+    left = textureXpixel*8;
+    right = left + textureXpixel*4;
+    down = textureYpixel*22;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Y  (ModelBox top 4x4)
+    left = textureXpixel*4;
+    right = left + textureXpixel*4;
+    down = textureYpixel*22;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(x, y+pixel*12, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*12, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // -Z  (ModelBox right 4x12)
+    left = textureXpixel*0;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x, y+pixel*12, z));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*12, z));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x, y, z));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // +Z  (ModelBox left 4x12)
+    left = textureXpixel*8;
+    right = left + textureXpixel*4;
+    down = textureYpixel*26;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(x, y, z+pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y, z+pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(x+pixel*4, y+pixel*12, z+pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(x, y+pixel*12, z+pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerLegVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerLegVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerLegVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerLegVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerLegVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerLegVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerLegVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerLegVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerLegVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerLegVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerLegVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerLegVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerLegVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerLegVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerLegVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerLegVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerLegVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    // ---- baby villager ------------------------------------------------------
+    // BabyVillagerModel.createBodyModel() from the 26.3 client. Not a scaled adult:
+    // the head is 8x8x7 on a 4x5x3 body, and the legs are 2x3x2. Head and leg vertices
+    // are relative to their pivots; body and arms are in model space (feet at -24px).
+    // tools/baby_villager_gen.py
+
+    /// * --- babyVillagerHead --- *  (villagerBabyHeadVertices)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // head 8x8x7
+    left = textureXpixel*22;
+    right = left + textureXpixel*8;
+    down = textureYpixel*7;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*-3.5000f, 0, pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, pixel*8, pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, pixel*8, pixel*-4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, 0, pixel*-4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*7;
+    right = left + textureXpixel*8;
+    down = textureYpixel*7;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*-4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*8, pixel*-4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*8, pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*15;
+    right = left + textureXpixel*8;
+    down = textureYpixel*0;
+    up = down + textureYpixel*7;
+
+    mPosition.push_back(new Vector3(pixel*-3.5000f, 0, pixel*-4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*-4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, 0, pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*7;
+    right = left + textureXpixel*8;
+    down = textureYpixel*0;
+    up = down + textureYpixel*7;
+
+    mPosition.push_back(new Vector3(pixel*-3.5000f, pixel*8, pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*8, pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*8, pixel*-4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, pixel*8, pixel*-4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*0;
+    right = left + textureXpixel*7;
+    down = textureYpixel*7;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*-3.5000f, pixel*8, pixel*-4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*8, pixel*-4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*-4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, 0, pixel*-4));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*15;
+    right = left + textureXpixel*7;
+    down = textureYpixel*7;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*-3.5000f, 0, pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*8, pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-3.5000f, pixel*8, pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // nose
+    left = textureXpixel*27;
+    right = left + textureXpixel*2;
+    down = textureYpixel*1;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*2, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*2, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*24;
+    right = left + textureXpixel*2;
+    down = textureYpixel*1;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*4.5000f, 0, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*4.5000f, pixel*2, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*4.5000f, pixel*2, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*4.5000f, 0, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*26;
+    right = left + textureXpixel*2;
+    down = textureYpixel*0;
+    up = down + textureYpixel*1;
+
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*4.5000f, 0, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*4.5000f, 0, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*24;
+    right = left + textureXpixel*2;
+    down = textureYpixel*0;
+    up = down + textureYpixel*1;
+
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*2, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*4.5000f, pixel*2, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*4.5000f, pixel*2, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*2, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*23;
+    right = left + textureXpixel*1;
+    down = textureYpixel*1;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*2, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*4.5000f, pixel*2, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*4.5000f, 0, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*26;
+    right = left + textureXpixel*1;
+    down = textureYpixel*1;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*3.5000f, 0, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*4.5000f, 0, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*4.5000f, pixel*2, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*3.5000f, pixel*2, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // hat
+    left = textureXpixel*22;
+    right = left + textureXpixel*8;
+    down = textureYpixel*37;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*-0.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*8.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*8.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*-0.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*7;
+    right = left + textureXpixel*8;
+    down = textureYpixel*37;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*-0.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*8.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*8.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*-0.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*15;
+    right = left + textureXpixel*8;
+    down = textureYpixel*30;
+    up = down + textureYpixel*7;
+
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*-0.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*-0.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*-0.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*-0.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*7;
+    right = left + textureXpixel*8;
+    down = textureYpixel*30;
+    up = down + textureYpixel*7;
+
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*8.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*8.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*8.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*8.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*0;
+    right = left + textureXpixel*7;
+    down = textureYpixel*37;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*8.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*8.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*-0.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*-0.3000f, pixel*-4.3000f));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*15;
+    right = left + textureXpixel*7;
+    down = textureYpixel*37;
+    up = down + textureYpixel*8;
+
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*-0.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*-0.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*3.8000f, pixel*8.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-3.8000f, pixel*8.3000f, pixel*4.3000f));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // hat rim
+    left = textureXpixel*38;
+    right = left + textureXpixel*14;
+    down = textureYpixel*57;
+    up = down + textureYpixel*1;
+
+    mPosition.push_back(new Vector3(pixel*-6, pixel*4, pixel*7));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*5, pixel*7));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*5, pixel*-7));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*4, pixel*-7));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*12;
+    right = left + textureXpixel*14;
+    down = textureYpixel*57;
+    up = down + textureYpixel*1;
+
+    mPosition.push_back(new Vector3(pixel*6, pixel*4, pixel*-7));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*6, pixel*5, pixel*-7));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*6, pixel*5, pixel*7));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*6, pixel*4, pixel*7));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*26;
+    right = left + textureXpixel*14;
+    down = textureYpixel*45;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(pixel*-6, pixel*4, pixel*-7));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*6, pixel*4, pixel*-7));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*6, pixel*4, pixel*7));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*4, pixel*7));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*12;
+    right = left + textureXpixel*14;
+    down = textureYpixel*45;
+    up = down + textureYpixel*12;
+
+    mPosition.push_back(new Vector3(pixel*-6, pixel*5, pixel*7));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*6, pixel*5, pixel*7));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*6, pixel*5, pixel*-7));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*5, pixel*-7));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*0;
+    right = left + textureXpixel*12;
+    down = textureYpixel*57;
+    up = down + textureYpixel*1;
+
+    mPosition.push_back(new Vector3(pixel*-6, pixel*5, pixel*-7));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*6, pixel*5, pixel*-7));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*6, pixel*4, pixel*-7));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*4, pixel*-7));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*26;
+    right = left + textureXpixel*12;
+    down = textureYpixel*57;
+    up = down + textureYpixel*1;
+
+    mPosition.push_back(new Vector3(pixel*-6, pixel*4, pixel*7));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*6, pixel*4, pixel*7));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*6, pixel*5, pixel*7));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-6, pixel*5, pixel*7));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerBabyHeadVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerBabyHeadVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerBabyHeadVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerBabyHeadVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerBabyHeadVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerBabyHeadVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerBabyHeadVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerBabyHeadVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerBabyHeadVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerBabyHeadVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerBabyHeadVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerBabyHeadVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerBabyHeadVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerBabyHeadVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerBabyHeadVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerBabyHeadVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerBabyHeadVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- babyVillagerBody --- *  (villagerBabyBodyVertices)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // body
+    left = textureXpixel*10;
+    right = left + textureXpixel*4;
+    down = textureYpixel*18;
+    up = down + textureYpixel*5;
+
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-21, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-16, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-16, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-21, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*3;
+    right = left + textureXpixel*4;
+    down = textureYpixel*18;
+    up = down + textureYpixel*5;
+
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-21, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-16, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-16, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-21, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*7;
+    right = left + textureXpixel*4;
+    down = textureYpixel*15;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-21, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-21, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-21, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-21, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*3;
+    right = left + textureXpixel*4;
+    down = textureYpixel*15;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-16, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-16, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-16, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-16, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*0;
+    right = left + textureXpixel*3;
+    down = textureYpixel*18;
+    up = down + textureYpixel*5;
+
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-16, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-16, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-21, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-21, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*7;
+    right = left + textureXpixel*3;
+    down = textureYpixel*18;
+    up = down + textureYpixel*5;
+
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-21, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-21, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1.5000f, pixel*-16, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.5000f, pixel*-16, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // coat
+    left = textureXpixel*26;
+    right = left + textureXpixel*4;
+    down = textureYpixel*24;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-22.2000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-15.8000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-15.8000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-22.2000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*19;
+    right = left + textureXpixel*4;
+    down = textureYpixel*24;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-22.2000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-15.8000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-15.8000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-22.2000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*23;
+    right = left + textureXpixel*4;
+    down = textureYpixel*21;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-22.2000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-22.2000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-22.2000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-22.2000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*19;
+    right = left + textureXpixel*4;
+    down = textureYpixel*21;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-15.8000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-15.8000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-15.8000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-15.8000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*16;
+    right = left + textureXpixel*3;
+    down = textureYpixel*24;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-15.8000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-15.8000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-22.2000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-22.2000f, pixel*-2.2000f));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*23;
+    right = left + textureXpixel*3;
+    down = textureYpixel*24;
+    up = down + textureYpixel*6;
+
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-22.2000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-22.2000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1.7000f, pixel*-15.8000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.7000f, pixel*-15.8000f, pixel*2.2000f));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerBabyBodyVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerBabyBodyVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerBabyBodyVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerBabyBodyVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerBabyBodyVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerBabyBodyVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerBabyBodyVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerBabyBodyVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerBabyBodyVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerBabyBodyVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerBabyBodyVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerBabyBodyVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerBabyBodyVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerBabyBodyVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerBabyBodyVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerBabyBodyVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerBabyBodyVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- babyVillagerArms --- *  (villagerBabyArmsVertices)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // arm right
+    left = textureXpixel*42;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*-4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*-4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*38;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*-4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*-4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*40;
+    right = left + textureXpixel*2;
+    down = textureYpixel*15;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*-4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*-4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*38;
+    right = left + textureXpixel*2;
+    down = textureYpixel*15;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*-4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*-4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*36;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*-4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*-4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*-4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*-4));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*40;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // arm left
+    left = textureXpixel*22;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*18;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*20;
+    right = left + textureXpixel*2;
+    down = textureYpixel*15;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*18;
+    right = left + textureXpixel*2;
+    down = textureYpixel*15;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*16;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*20;
+    right = left + textureXpixel*2;
+    down = textureYpixel*17;
+    up = down + textureYpixel*4;
+
+    mPosition.push_back(new Vector3(pixel*2.1855f, pixel*-19.7947f, pixel*4));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.1855f, pixel*-18.0627f, pixel*4));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-0.2786f, pixel*-16.0627f, pixel*4));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1.2786f, pixel*-17.7947f, pixel*4));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    // arm middle
+    left = textureXpixel*32;
+    right = left + textureXpixel*4;
+    down = textureYpixel*19;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*2.1814f, pixel*-19.7874f, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*0.4493f, pixel*-18.7874f, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*0.4493f, pixel*-18.7874f, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*2.1814f, pixel*-19.7874f, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*26;
+    right = left + textureXpixel*4;
+    down = textureYpixel*19;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*3.1814f, pixel*-18.0553f, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1.4493f, pixel*-17.0553f, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1.4493f, pixel*-17.0553f, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1814f, pixel*-18.0553f, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*30;
+    right = left + textureXpixel*4;
+    down = textureYpixel*17;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*2.1814f, pixel*-19.7874f, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1814f, pixel*-18.0553f, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.1814f, pixel*-18.0553f, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*2.1814f, pixel*-19.7874f, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*26;
+    right = left + textureXpixel*4;
+    down = textureYpixel*17;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*0.4493f, pixel*-18.7874f, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1.4493f, pixel*-17.0553f, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1.4493f, pixel*-17.0553f, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*0.4493f, pixel*-18.7874f, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*24;
+    right = left + textureXpixel*2;
+    down = textureYpixel*19;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*0.4493f, pixel*-18.7874f, pixel*-2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1.4493f, pixel*-17.0553f, pixel*-2));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*3.1814f, pixel*-18.0553f, pixel*-2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*2.1814f, pixel*-19.7874f, pixel*-2));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*30;
+    right = left + textureXpixel*2;
+    down = textureYpixel*19;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*2.1814f, pixel*-19.7874f, pixel*2));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*3.1814f, pixel*-18.0553f, pixel*2));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1.4493f, pixel*-17.0553f, pixel*2));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*0.4493f, pixel*-18.7874f, pixel*2));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerBabyArmsVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerBabyArmsVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerBabyArmsVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerBabyArmsVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerBabyArmsVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerBabyArmsVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerBabyArmsVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerBabyArmsVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerBabyArmsVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerBabyArmsVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerBabyArmsVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerBabyArmsVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerBabyArmsVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerBabyArmsVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerBabyArmsVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerBabyArmsVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerBabyArmsVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- babyVillagerLegR --- *  (villagerBabyLegRVertices)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // leg right
+    left = textureXpixel*14;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*10;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*12;
+    right = left + textureXpixel*2;
+    down = textureYpixel*23;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*10;
+    right = left + textureXpixel*2;
+    down = textureYpixel*23;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*8;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*12;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerBabyLegRVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerBabyLegRVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerBabyLegRVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerBabyLegRVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerBabyLegRVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerBabyLegRVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerBabyLegRVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerBabyLegRVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerBabyLegRVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerBabyLegRVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerBabyLegRVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerBabyLegRVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerBabyLegRVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerBabyLegRVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerBabyLegRVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerBabyLegRVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerBabyLegRVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    /// * --- babyVillagerLegL --- *  (villagerBabyLegLVertices)
+
+    iVertex = 0;
+    points = 0;
+    vert = 0;
+    size = 0;
+
+    // leg left
+    left = textureXpixel*6;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*2;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*4;
+    right = left + textureXpixel*2;
+    down = textureYpixel*23;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*2;
+    right = left + textureXpixel*2;
+    down = textureYpixel*23;
+    up = down + textureYpixel*2;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*0;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, down));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*-1));
+    mtextures.push_back(new Vector2(right, up));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    left = textureXpixel*4;
+    right = left + textureXpixel*2;
+    down = textureYpixel*25;
+    up = down + textureYpixel*3;
+
+    mPosition.push_back(new Vector3(pixel*-1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*-2.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, up));
+    mPosition.push_back(new Vector3(pixel*1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(right, down));
+    mPosition.push_back(new Vector3(pixel*-1, pixel*0.5000f, pixel*1));
+    mtextures.push_back(new Vector2(left, down));
+
+    mTriangle.push_back(new Vector3(iVertex, iVertex+1, iVertex+2));
+    mTriangle.push_back(new Vector3(iVertex+2, iVertex+3, iVertex));
+    iVertex += 4;
+    points += 6;
+
+    villagerBabyLegLVertices = (TexturesPSPVertex*)memalign(16,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    size = mTriangle.size();
+    for(unsigned int j = 0; j < size; j++)
+    {
+        villagerBabyLegLVertices[vert].u = mtextures[mTriangle[j]->x]->x;
+        villagerBabyLegLVertices[vert].v = mtextures[mTriangle[j]->x]->y;
+        villagerBabyLegLVertices[vert].x = mPosition[mTriangle[j]->x]->x;
+        villagerBabyLegLVertices[vert].y = mPosition[mTriangle[j]->x]->y;
+        villagerBabyLegLVertices[vert].z = mPosition[mTriangle[j]->x]->z;
+        vert++;
+        villagerBabyLegLVertices[vert].u = mtextures[mTriangle[j]->y]->x;
+        villagerBabyLegLVertices[vert].v = mtextures[mTriangle[j]->y]->y;
+        villagerBabyLegLVertices[vert].x = mPosition[mTriangle[j]->y]->x;
+        villagerBabyLegLVertices[vert].y = mPosition[mTriangle[j]->y]->y;
+        villagerBabyLegLVertices[vert].z = mPosition[mTriangle[j]->y]->z;
+        vert++;
+        villagerBabyLegLVertices[vert].u = mtextures[mTriangle[j]->z]->x;
+        villagerBabyLegLVertices[vert].v = mtextures[mTriangle[j]->z]->y;
+        villagerBabyLegLVertices[vert].x = mPosition[mTriangle[j]->z]->x;
+        villagerBabyLegLVertices[vert].y = mPosition[mTriangle[j]->z]->y;
+        villagerBabyLegLVertices[vert].z = mPosition[mTriangle[j]->z]->z;
+        vert++;
+    }
+    sceKernelDcacheWritebackInvalidateRange(villagerBabyLegLVertices,( mTriangle.size() * 3) * sizeof(TexturesPSPVertex));
+    for(unsigned int aa = 0; aa < mPosition.size(); aa++)
+    {
+        delete mPosition[aa];
+    }
+    for(unsigned int aa = 0; aa < mtextures.size(); aa++)
+    {
+        delete mtextures[aa];
+    }
+    for(unsigned int aa = 0; aa < mTriangle.size(); aa++)
+    {
+        delete mTriangle[aa];
+    }
+    mPosition.clear();
+    mtextures.clear();
+    mTriangle.clear();
+
+    // ---- end baby villager --------------------------------------------------
+    /// * --- iron golem --- *  (ModelIronGolem from the 1.7.3 jar, texture 128x128)
+    // Mob frame: feet at -18px; legs 0-16, pelvis 15-21, chest 20-32,
+    // head 32-42, shoulder pivots at 30. Parts are built around the pivots
+    // IronGolem::Render draws them at.
+
+    iVertex = 0;
+    // legR (java 6x16x5 @37,0), pivot at the hip, leg hangs down
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -2.5f, pixel * -16, pixel * -3, pixel * 5, pixel * 16, pixel * 6,
+             37, 0, 6, 16, 5);
+    GolemFinalize(mPosition, mtextures, mTriangle, &golemLegRVertices);
+
+    iVertex = 0;
+    // legL (java 6x16x5 @60,0)
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -2.5f, pixel * -16, pixel * -3, pixel * 5, pixel * 16, pixel * 6,
+             60, 0, 6, 16, 5);
+    GolemFinalize(mPosition, mtextures, mTriangle, &golemLegLVertices);
+
+    iVertex = 0;
+    // chest (java 18x12x11 @0,40)
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -5, pixel * 2, pixel * -9, pixel * 11, pixel * 12, pixel * 18,
+             0, 40, 18, 12, 11);
+    // pelvis (java 9x5x6 @0,70, grown 0.5 in the model; UVs stay unexpanded)
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -3, pixel * -3, pixel * -5, pixel * 7, pixel * 6, pixel * 10,
+             0, 70, 9, 5, 6);
+    GolemFinalize(mPosition, mtextures, mTriangle, &golemBodyVertices);
+
+    iVertex = 0;
+    // head (java 8x10x8 @0,0), pivot at the neck
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -2.5f, 0, pixel * -4, pixel * 8, pixel * 10, pixel * 8,
+             0, 0, 8, 10, 8);
+    // nose (java 2x4x2 @24,0)
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * 5.5f, pixel * -1, pixel * -1, pixel * 2, pixel * 4, pixel * 2,
+             24, 0, 2, 4, 2);
+    GolemFinalize(mPosition, mtextures, mTriangle, &golemHeadVertices);
+
+    iVertex = 0;
+    // armR (java 4x30x6 @60,21), pivot at the shoulder, arm hangs down
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -3, pixel * -27.5f, pixel * -2, pixel * 6, pixel * 30, pixel * 4,
+             60, 21, 4, 30, 6);
+    GolemFinalize(mPosition, mtextures, mTriangle, &golemArmRVertices);
+
+    iVertex = 0;
+    // armL (java 4x30x6 @60,58)
+    GolemBox(mPosition, mtextures, mTriangle, iVertex,
+             pixel * -3, pixel * -27.5f, pixel * -2, pixel * 6, pixel * 30, pixel * 4,
+             60, 58, 4, 30, 6);
+    GolemFinalize(mPosition, mtextures, mTriangle, &golemArmLVertices);
 
 }

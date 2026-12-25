@@ -717,7 +717,7 @@ PastelWoolBlock::PastelWoolBlock():BaseBlock()
 	loot = 21;
 	solid = true;
 
-	name = "Magneta Wool";
+	name = "Magenta Wool";
 }
 block_t PastelWoolBlock::getID(){ return 21;}
 
@@ -1473,6 +1473,42 @@ DiamondOre::DiamondOre():BaseBlock()
 	name = "Diamond Ore";
 }
 block_t DiamondOre::getID(){ return 43;}
+
+EmeraldOre::EmeraldOre():BaseBlock()
+{
+    upPlane_x = 3;
+    upPlane_y = 12;
+
+    downPlane_x = 3;
+    downPlane_y = 12;
+
+    leftPlane_x = 3;
+    leftPlane_y = 12;
+
+    rightPlane_x = 3;
+    rightPlane_y = 12;
+
+    botPlane_x = 3;
+    botPlane_y = 12;
+
+    forPlane_x = 3;
+    forPlane_y = 12;
+
+	editable = true;
+	transparent = false;
+	allowLight = false;
+	soundType = 2;
+
+	// Drops (and smelts into) the emerald item itself, like diamond ore.
+	loot = 426;
+	material = 7;
+	solid = true;
+
+	furnItem = 426;
+
+	name = "Emerald Ore";
+}
+block_t EmeraldOre::getID(){ return kExtendedBlockBase + 32; }
 
 RedstoneOre::RedstoneOre():BaseBlock()
 {
@@ -3161,7 +3197,7 @@ MossyCobblestone::MossyCobblestone():BaseBlock()
 	allowLight = false;
 	soundType = 2;
 
-    loot = 36;
+    loot = 92;
     material = 2;
     solid = true;
 
@@ -3387,6 +3423,7 @@ block_t ChestLock::getID(){ return 98;}
 
 ClayBlock::ClayBlock():BaseBlock()
 {
+    name = "Clay Block";
     upPlane_x = 8;
     upPlane_y = 4;
 
@@ -3720,7 +3757,7 @@ HalfStoneBrick::HalfStoneBrick():BaseBlock()
 
     collideBox = BoundingBox(Vector3(-0.5f,-0.5f,-0.5f),Vector3(0.5f,0,0.5f));
 
-    name = "Stobe Bricks Slab";
+    name = "Stone Brick Slab";
 }
 block_t HalfStoneBrick::getID(){ return 108;}
 
@@ -3915,7 +3952,7 @@ GlassPanel::GlassPanel():BaseBlock()
 	loot = -1;
     blockModel = 10;
 
-    name = "Glass Panel";
+    name = "Glass Pane";
 }
 block_t GlassPanel::getID(){ return 114;}
 
@@ -5737,6 +5774,43 @@ SpruceStair4::SpruceStair4():BaseBlock()
 }
 block_t SpruceStair4::getID(){ return 168;}
 
+static void InitSandStoneStair(BaseBlock &b, int model)
+{
+    b.upPlane_x = 0;
+    b.upPlane_y = 11;
+    b.downPlane_x = 0;
+    b.downPlane_y = 13;
+    b.leftPlane_x = 0;
+    b.leftPlane_y = 12;
+    b.rightPlane_x = 0;
+    b.rightPlane_y = 12;
+    b.botPlane_x = 0;
+    b.botPlane_y = 12;
+    b.forPlane_x = 0;
+    b.forPlane_y = 12;
+    b.editable = true;
+    b.transparent = false;
+    b.allowLight = false;
+    b.solid = true;
+    b.blockModel = model;
+    b.soundType = 2;
+    b.material = 2;
+    b.loot = kExtendedBlockBase + 28;
+    b.name = "Sandstone Stairs";
+}
+
+SandStoneStair1::SandStoneStair1():BaseBlock(){ InitSandStoneStair(*this, 6); }
+block_t SandStoneStair1::getID(){ return kExtendedBlockBase + 28; }
+
+SandStoneStair2::SandStoneStair2():BaseBlock(){ InitSandStoneStair(*this, 7); }
+block_t SandStoneStair2::getID(){ return kExtendedBlockBase + 29; }
+
+SandStoneStair3::SandStoneStair3():BaseBlock(){ InitSandStoneStair(*this, 8); }
+block_t SandStoneStair3::getID(){ return kExtendedBlockBase + 30; }
+
+SandStoneStair4::SandStoneStair4():BaseBlock(){ InitSandStoneStair(*this, 9); }
+block_t SandStoneStair4::getID(){ return kExtendedBlockBase + 31; }
+
 WaterBlock1::WaterBlock1():BaseBlock()
 {
     upPlane_x = 14;
@@ -7165,7 +7239,7 @@ PastelWoolCarpet::PastelWoolCarpet():BaseBlock()
     loot = 209;
 	solid = false;
 
-	name = "Magneta Carpet";
+	name = "Magenta Carpet";
 
 	collideBox = BoundingBox(Vector3(-0.5f,-0.5,-0.5f),Vector3(0.5f,-0.375f,0.5f));
 }
@@ -7279,7 +7353,7 @@ WhiteWoolCarpet::WhiteWoolCarpet():BaseBlock()
 	loot = 212;
 	solid = false;
 
-	name = "White carpet";
+	name = "White Carpet";
 
 	collideBox = BoundingBox(Vector3(-0.5f,-0.5,-0.5f),Vector3(0.5f,-0.375f,0.5f));
 }
@@ -7987,7 +8061,7 @@ Soulsand::Soulsand():BaseBlock()
 	soundType = 1;
 	material = 3;
 
-    loot = -1;
+    loot = 224;
     solid = true;
     allowLight = true;
 
@@ -8021,7 +8095,7 @@ Netherrack::Netherrack():BaseBlock()
 	soundType = 2;
 	material = 2;
 
-    loot = -1;
+    loot = 225;
     solid = true;
     allowLight = true;
 
@@ -8055,7 +8129,7 @@ MagmaBlock::MagmaBlock():BaseBlock()
 	soundType = 2;
 	material = 2;
 
-    loot = -1;
+    loot = 226;
     solid = true;
     allowLight = true;
 	lightSource = true;
@@ -8125,7 +8199,7 @@ BlockofQuartz::BlockofQuartz():BaseBlock()
 	allowLight = false;
 	soundType = 2;
 
-    loot = -1;
+    loot = 228;
     solid = true;
     allowLight = true;
 
@@ -8158,7 +8232,7 @@ ChiseledQuartzBlock::ChiseledQuartzBlock():BaseBlock()
 	allowLight = false;
 	soundType = 2;
 
-    loot = -1;
+    loot = 229;
     solid = true;
     allowLight = true;
 
@@ -8191,13 +8265,140 @@ PillarQuartzBlock::PillarQuartzBlock():BaseBlock()
 	allowLight = false;
 	soundType = 2;
 
-    loot = -1;
+    loot = 230;
     solid = true;
     allowLight = true;
 
     name = "Pillar Quartz Block";
 }
 block_t PillarQuartzBlock::getID(){ return 230;}
+
+NetherBrickBlock::NetherBrickBlock():BaseBlock()
+{
+    upPlane_x=downPlane_x=leftPlane_x=rightPlane_x=botPlane_x=forPlane_x=12;
+    upPlane_y=downPlane_y=leftPlane_y=rightPlane_y=botPlane_y=forPlane_y=14;
+    editable=true; transparent=false; lightSource=false; allowLight=false; solid=true;
+    loot=getID(); material=9; soundType=2; name="Nether Bricks";
+}
+
+NetherBrickFence::NetherBrickFence():NetherBrickBlock()
+{
+    allowLight=true; blockModel=2; refraction=2; loot=getID();
+    collideBox=BoundingBox(Vector3(-0.125f,-0.5f,-0.125f),Vector3(0.125f,0.5f,0.125f));
+    name="Nether Brick Fence";
+}
+
+NetherQuartzOre::NetherQuartzOre():BaseBlock()
+{
+    // (14,7) is the purple filler tile, unreferenced by any block. The art is this pack's
+    // netherrack with flecks taken from its own quartz block. See tools/make-quartz.py.
+    upPlane_x = 14;
+    upPlane_y = 7;
+
+    downPlane_x = 14;
+    downPlane_y = 7;
+
+    leftPlane_x = 14;
+    leftPlane_y = 7;
+
+    rightPlane_x = 14;
+    rightPlane_y = 7;
+
+    botPlane_x = 14;
+    botPlane_y = 7;
+
+    forPlane_x = 14;
+    forPlane_y = 7;
+
+	editable = true;
+	transparent = false;
+	allowLight = false;
+	soundType = 2;
+
+	loot = 427;
+	material = 7;
+	solid = true;
+
+	furnItem = 427;
+
+	name = "Nether Quartz Ore";
+}
+block_t NetherQuartzOre::getID(){ return kExtendedBlockBase + 33; }
+
+QuartzSlab::QuartzSlab():BaseBlock()
+{
+    upPlane_x = 12;
+    upPlane_y = 4;
+
+    downPlane_x = 12;
+    downPlane_y = 4;
+
+    leftPlane_x = 12;
+    leftPlane_y = 4;
+
+    rightPlane_x = 12;
+    rightPlane_y = 4;
+
+    botPlane_x = 12;
+    botPlane_y = 4;
+
+    forPlane_x = 12;
+    forPlane_y = 4;
+
+    editable = true;
+    transparent = false;
+    lightSource = false;
+    allowLight = true;
+
+    soundType = 2;
+    blockModel = 1;
+
+    loot = getID();
+    material = 9;
+    solid = true;
+
+    collideBox = BoundingBox(Vector3(-0.5f,-0.5f,-0.5f),Vector3(0.5f,0,0.5f));
+
+    name = "Quartz Slab";
+}
+block_t QuartzSlab::getID(){ return kExtendedBlockBase + 34; }
+
+static void InitQuartzStair(BaseBlock &b, int model)
+{
+    b.upPlane_x = 12;
+    b.upPlane_y = 4;
+    b.downPlane_x = 12;
+    b.downPlane_y = 4;
+    b.leftPlane_x = 12;
+    b.leftPlane_y = 4;
+    b.rightPlane_x = 12;
+    b.rightPlane_y = 4;
+    b.botPlane_x = 12;
+    b.botPlane_y = 4;
+    b.forPlane_x = 12;
+    b.forPlane_y = 4;
+    b.editable = true;
+    b.transparent = false;
+    b.allowLight = false;
+    b.solid = true;
+    b.blockModel = model;
+    b.soundType = 2;
+    b.material = 9;
+    b.loot = kExtendedBlockBase + 35;
+    b.name = "Quartz Stairs";
+}
+
+QuartzStair1::QuartzStair1():BaseBlock(){ InitQuartzStair(*this, 6); }
+block_t QuartzStair1::getID(){ return kExtendedBlockBase + 35; }
+
+QuartzStair2::QuartzStair2():BaseBlock(){ InitQuartzStair(*this, 7); }
+block_t QuartzStair2::getID(){ return kExtendedBlockBase + 36; }
+
+QuartzStair3::QuartzStair3():BaseBlock(){ InitQuartzStair(*this, 8); }
+block_t QuartzStair3::getID(){ return kExtendedBlockBase + 37; }
+
+QuartzStair4::QuartzStair4():BaseBlock(){ InitQuartzStair(*this, 9); }
+block_t QuartzStair4::getID(){ return kExtendedBlockBase + 38; }
 
 white_concrete_powder::white_concrete_powder():BaseBlock()
 {
@@ -8225,7 +8426,7 @@ white_concrete_powder::white_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 231;
     solid = true;
     allowLight = true;
 
@@ -8361,7 +8562,7 @@ yellow_concrete_powder::yellow_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 232;
     solid = true;
     allowLight = true;
 
@@ -8429,7 +8630,7 @@ pink_concrete_powder::pink_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 233;
     solid = true;
     allowLight = true;
 
@@ -8463,7 +8664,7 @@ gray_concrete_powder::gray_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 234;
     solid = true;
     allowLight = true;
 
@@ -8565,7 +8766,7 @@ purple_concrete_powder::purple_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 235;
     solid = true;
     allowLight = true;
 
@@ -8599,7 +8800,7 @@ blue_concrete_powder::blue_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 236;
     solid = true;
     allowLight = true;
 
@@ -8667,7 +8868,7 @@ green_concrete_powder::green_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 237;
     solid = true;
     allowLight = true;
 
@@ -8701,7 +8902,7 @@ red_concrete_powder::red_concrete_powder():BaseBlock()
 	soundType = 5;
 	material = 3;
 
-    loot = -1;
+    loot = 238;
     solid = true;
     allowLight = true;
 
@@ -8735,7 +8936,7 @@ black_concrete_powder::black_concrete_powder():BaseBlock()
 	soundType = 5;
 
 	material = 3;
-    loot = -1;
+    loot = 239;
     solid = true;
     allowLight = true;
 

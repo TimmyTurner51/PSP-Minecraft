@@ -155,6 +155,12 @@ int DebugMenu::ConsumeResult()
 	return r;
 }
 
+void DebugMenu::SetSelected(int index)
+{
+	selected = index;
+	ClampSelection();
+}
+
 void DebugMenu::Update(float dt, Aurora::System::SystemManager* sys, SoundManager* sound)
 {
 	if(open == false || sys == NULL)

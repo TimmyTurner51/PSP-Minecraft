@@ -9,6 +9,7 @@
 #if MC_PERF_ENABLED
 
 #include <pspkernel.h>
+#include <stdio.h>
 
 #include <Aurora/Utils/Logger.h>
 #include "ColumnSaver.h"
@@ -26,12 +27,17 @@ namespace Perf
         float gFramesThisSecond = 0.0f;
         float gSecondsElapsed = 0.0f;
 
-        // Frame period, measured between Frame() calls rather than inside the renderer: Frame() is
-        // called once per frame from UpdateWorldProcesses, which runs at the top of the play state's
-        // Draw, so the interval between two calls is the frame the player felt -- including the
-        // drawing, which is the half a phase timer would miss.
+        // Frame period, measured between FrameBoundary() calls at the top of the main loop, so one
+        // period is exactly one HandleEvents + Update + Draw and its phases are that iteration's.
+        // It was measured between Frame() calls, which sit inside the state's Update: a period then
+        // held the head of the NEXT update while its phases held the whole of this one, and ~25 ms
+        // per worst frame was booked to no phase at all.
         unsigned int gLastFrameStamp = 0;
         unsigned int gProcessStart = 0;
+        // Set by the world's first Frame() after a reset; FrameBoundary does nothing until then.
+        bool gWorldActive = false;
+        // Logging time inside the current period, removed from it at the next boundary.
+        unsigned int gExcludeUs = 0;
 
         // Per-frame phase attribution. `gFramePhaseUs` accumulates the frame currently being built and
         // is copied wholesale into `gWorstPhaseUs` when that frame turns out to be the slowest of the
@@ -216,20 +222,33 @@ namespace Perf
         gSecond = 0.0f;
         gFramesThisSecond = 0.0f;
         gLastFrameStamp = 0;
+        gWorldActive = false;
+        gExcludeUs = 0;
 #if MC_FRAME_PROFILE
         ProfileReset();
 #endif
     }
 
-    void Frame(float dt, int mobs, int drops, int tnts, int arrows, int particles)
+    void FrameBoundary()
     {
         unsigned int now = Now();
 
-        // The first call of a run has no previous stamp; take it and report nothing, so the first
-        // logged second is not a frame period of zero divided into a rate.
+        // Menus run through the same loop; until a world has reported a frame there is nothing to
+        // attribute, and counting menu frames would put the menu into the world's first second.
+        if(!gWorldActive)
+        {
+            gLastFrameStamp = 0;
+            for(int i = 0; i < kPhaseCount; i++)
+                gFramePhaseUs[i] = 0;
+            return;
+        }
+
+        // The first boundary of a run has no previous stamp; take it and report nothing, so the
+        // first logged second is not a frame period of zero divided into a rate.
         if(gLastFrameStamp != 0)
         {
             unsigned int frameUs = now - gLastFrameStamp;
+            frameUs = frameUs > gExcludeUs ? frameUs - gExcludeUs : 0u;
 #if MC_FRAME_PROFILE
             gProfFrames++;
             gProfFrameUs += frameUs;
@@ -252,11 +271,16 @@ namespace Perf
             }
         }
         gLastFrameStamp = now;
+        gExcludeUs = 0;
 
         // The next frame's phases start from zero here, so what is read above is exactly one frame.
         for(int i = 0; i < kPhaseCount; i++)
             gFramePhaseUs[i] = 0;
+    }
 
+    void Frame(float dt, int mobs, int drops, int tnts, int arrows, int particles)
+    {
+        gWorldActive = true;
         gCounters[kFrames]++;
         gFramesThisSecond += 1.0f;
         gSecond += dt;
@@ -272,10 +296,11 @@ namespace Perf
         gProfSec += dt;
         if(gProfSec >= kProfileSeconds)
         {
+            // The report's own card write is not the game's; take it out of this frame's period.
+            const unsigned int profStart = Now();
             ProfileReport();
+            gExcludeUs += Now() - profStart;
             ProfileReset();
-            // The report's own card write lands in the next frame period; do not book it.
-            gLastFrameStamp = 0;
         }
 #endif
 
@@ -296,6 +321,20 @@ namespace Perf
         if(gSecond < 1.0f)
             return;
 
+        // The four lines are buffered and several seconds go out as ONE telemetry write. As four
+        // LogMessage calls per second they were eight file opens and eight card syncs in a single
+        // frame, measured at 83-110 ms: a stall every second, and the "worst frame" of almost every
+        // second in the report itself. A single append still measured ~10 ms, hence the batching.
+        // A crash loses at most the last few seconds of these lines, never a LogMessage.
+        const int kReportSecondsPerWrite = 4;
+        const int kReportMaxBytes = 1400;           // one second's four lines, with room to spare
+        static char sReport[kReportSecondsPerWrite * kReportMaxBytes];
+        static int sReportLen = 0;
+        static int sReportSeconds = 0;
+        static unsigned int sLastReportUs = 0;
+        int len = sReportLen;
+        const int cap = (int)sizeof(sReport);
+
         const float sec = gSecond;
         const unsigned int frames = (unsigned int)gFramesThisSecond;
         const unsigned int avgFrameUs = (frames > 0) ? (gCounters[kFrameUs] / frames) : 0;
@@ -304,14 +343,15 @@ namespace Perf
         // says whether the rest of the game had any frame left to run in.
         const unsigned int processShare = (avgFrameUs > 0) ? (100 * avgProcessUs / avgFrameUs) : 0;
 
-        Aurora::Utils::Logger::Instance()->LogMessage(
-            "perf %us frames=%u fps=%u worstFrame=%ums process=%u%%(worst %ums) mobs=%d drops=%d tnt=%d arrows=%d part=%d",
+        len += snprintf(sReport + len, cap - len,
+            "perf %us frames=%u fps=%u worstFrame=%ums process=%u%%(worst %ums) mobs=%d drops=%d tnt=%d arrows=%d part=%d report=%uus\n",
             (unsigned int)gSecondsElapsed, frames, (unsigned int)((float)frames / sec + 0.5f),
             gCounters[kFrameUsWorst] / 1000u, processShare, gCounters[kProcessUsWorst] / 1000u,
-            mobs, drops, tnts, arrows, particles);
+            mobs, drops, tnts, arrows, particles, sLastReportUs);
+        if(len > cap) len = cap;
 
-        Aurora::Utils::Logger::Instance()->LogMessage(
-            "  mesh/s full=%u opaque=%u transp=%u cells=%u | queues/s toUpdate +%u -%u peak=%u fast -%u redstone +%u -%u peak=%u light peak=%u wake=%u stream=%u",
+        len += snprintf(sReport + len, cap - len,
+            "  mesh/s full=%u opaque=%u transp=%u cells=%u | queues/s toUpdate +%u -%u peak=%u fast -%u redstone +%u -%u peak=%u light peak=%u wake=%u stream=%u\n",
             Rate(gCounters[kMeshFull], sec), Rate(gCounters[kMeshOpaque], sec),
             Rate(gCounters[kMeshTransparent], sec), Rate(gCounters[kMeshCells], sec),
             Rate(gCounters[kToUpdatePushed], sec), Rate(gCounters[kToUpdateDrained], sec),
@@ -319,9 +359,10 @@ namespace Perf
             Rate(gCounters[kRedstonePushed], sec), Rate(gCounters[kRedstoneDrained], sec),
             gCounters[kRedstoneDepth], gCounters[kLightQueueDepth],
             Rate(gCounters[kWakeBuried], sec), Rate(gCounters[kStreamOps], sec));
+        if(len > cap) len = cap;
 
-        Aurora::Utils::Logger::Instance()->LogMessage(
-            "  redstone/s events=%u seedCells=%u walkCells=%u dustQueries=%u torches=%u repeaters=%u | light/s scans=%u(%u) scanCells=%u floods=%u floodCalls=%u frontierOverflow=%u removes=%u removeCells=%u",
+        len += snprintf(sReport + len, cap - len,
+            "  redstone/s events=%u seedCells=%u walkCells=%u dustQueries=%u torches=%u repeaters=%u | light/s scans=%u(%u) scanCells=%u floods=%u floodCalls=%u frontierOverflow=%u removes=%u removeCells=%u\n",
             Rate(gCounters[kRsEvents], sec), Rate(gCounters[kRsSeedCells], sec),
             Rate(gCounters[kRsWalkCells], sec), Rate(gCounters[kRsDustQueries], sec),
             Rate(gCounters[kTorchFlips], sec), Rate(gCounters[kRepeaterFlips], sec),
@@ -330,19 +371,40 @@ namespace Perf
             Rate(gCounters[kLightFloods], sec), Rate(gCounters[kLightFloodCalls], sec),
             Rate(gCounters[kLightFrontierOverflow], sec),
             Rate(gCounters[kLightRemoves], sec), Rate(gCounters[kLightRemoveCells], sec));
+        if(len > cap) len = cap;
 
         // Where the slowest frame of the second went. Every value is microseconds in ONE frame, so
         // these deliberately do not sum with the rates above. `gen` + `light` are a column arriving,
         // `meshjob` + `meshdrain` + `meshtick` are the geometry catching up to it, and the rest is
-        // what the frame was doing anyway.
-        Aurora::Utils::Logger::Instance()->LogMessage(
-            "  worstFrame %ums phases(us): stream=%u(gen=%u light=%u) demand(gen=%u light=%u) | meshJob=%u meshSetup=%u meshFinish=%u meshDrain=%u meshTick=%u unmeshed=%u | sim=%u anim=%u drawWorld=%u",
+        // what the frame was doing anyway. `io` sits inside `stream`; drawCpu is the state's Draw
+        // minus the GE and vblank waits, and `update` is the state's whole Update.
+        const unsigned int waits = gWorstPhaseUs[kPhGeWait] + gWorstPhaseUs[kPhVblank];
+        const unsigned int drawCpu = gWorstPhaseUs[kPhStateDraw] > waits ? gWorstPhaseUs[kPhStateDraw] - waits : 0u;
+        len += snprintf(sReport + len, cap - len,
+            "  worstFrame %ums phases(us): stream=%u(gen=%u light=%u) io(load=%u save=%u heapWalk=%u) demand(gen=%u light=%u) | meshJob=%u meshSetup=%u meshFinish=%u meshDrain=%u meshTick=%u unmeshed=%u | sim=%u anim=%u drawWorld=%u drawCpu=%u geWait=%u vblank=%u update=%u (pre=%u process=%u)\n",
             gCounters[kFrameUsWorst] / 1000u,
             gWorstPhaseUs[kPhStreamOther], gWorstPhaseUs[kPhGen], gWorstPhaseUs[kPhLight],
+            gWorstPhaseUs[kPhLoad], gWorstPhaseUs[kPhSave], gWorstPhaseUs[kPhHeapWalk],
             gWorstPhaseUs[kPhDemandGen], gWorstPhaseUs[kPhDemandLight],
             gWorstPhaseUs[kPhMeshJob], gWorstPhaseUs[kPhMeshSetup], gWorstPhaseUs[kPhMeshFinish],
             gWorstPhaseUs[kPhMeshDrain], gWorstPhaseUs[kPhMeshTick], gWorstPhaseUs[kPhUnmeshed],
-            gWorstPhaseUs[kPhSim], gWorstPhaseUs[kPhAnim], gWorstPhaseUs[kPhDrawWorld]);
+            gWorstPhaseUs[kPhSim], gWorstPhaseUs[kPhAnim], gWorstPhaseUs[kPhDrawWorld],
+            drawCpu, gWorstPhaseUs[kPhGeWait], gWorstPhaseUs[kPhVblank], gWorstPhaseUs[kPhStateUpdate],
+            gWorstPhaseUs[kPhUpdPre], gWorstPhaseUs[kPhUpdProcess]);
+        if(len > cap) len = cap;
+
+        sReportLen = len;
+        if(++sReportSeconds >= kReportSecondsPerWrite || cap - sReportLen < kReportMaxBytes)
+        {
+            const unsigned int reportStart = Now();
+            Aurora::Utils::Logger::Instance()->LogTelemetry(sReport, sReportLen);
+            // The write is the report's cost, not the game's: printed on the next line as report=,
+            // and taken out of the period of the frame it lands in.
+            sLastReportUs = Now() - reportStart;
+            gExcludeUs += sLastReportUs;
+            sReportLen = 0;
+            sReportSeconds = 0;
+        }
 
         // Reset the per-second totals; the accumulated wall clock is above and stays.
         gCounters[kFrameUs] = 0;

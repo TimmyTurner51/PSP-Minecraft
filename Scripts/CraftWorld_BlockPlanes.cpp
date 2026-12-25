@@ -2674,7 +2674,10 @@ void CraftWorld::BuildWorldBlockPlane(BaseBlock *blockType, int x,int y, int z, 
                 }
                 else
                 {
-                    canCreate = false;
+                    // Nothing under y=0. The underside has to exist: superflat bedrock
+                    // is this layer, and without the face a dug hole shows only the
+                    // tunnel's sides.
+                    canCreate = true;
                 }
             }
             if((Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID()) && mainOptions.fastRendering == 1)
@@ -3952,7 +3955,10 @@ void CraftWorld::BuildWorldBlockPlane(BaseBlock *blockType, int x,int y, int z, 
                 }
                 else
                 {
-                    canCreate = false;
+                    // Nothing under y=0. The underside has to exist: superflat bedrock
+                    // is this layer, and without the face a dug hole shows only the
+                    // tunnel's sides.
+                    canCreate = true;
                 }
             }
             if((Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID()) && mainOptions.fastRendering == 1)
@@ -5349,7 +5355,10 @@ void CraftWorld::BuildWorldBlockPlane(BaseBlock *blockType, int x,int y, int z, 
                 }
                 else
                 {
-                    canCreate = false;
+                    // Nothing under y=0. The underside has to exist: superflat bedrock
+                    // is this layer, and without the face a dug hole shows only the
+                    // tunnel's sides.
+                    canCreate = true;
                 }
             }
             if((Block1 == LeavesBlock::getID() || Block1 == BirchLeaves::getID() || Block1 == SpruceLeaves::getID()) && mainOptions.fastRendering == 1)

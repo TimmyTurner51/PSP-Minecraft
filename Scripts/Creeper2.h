@@ -28,6 +28,9 @@ public:
 
     bool exploded;
     bool playFuseSound;
+    // Set when a skeleton's arrow is the blow that drops HP to zero. The disc is that reward,
+    // not something an explosion or a player's own shot gives.
+    bool killedBySkeletonArrow;
 
 private:
 

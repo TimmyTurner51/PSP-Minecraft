@@ -1,19 +1,27 @@
 #include "CraftWorld2.h"
 #include "WorldGenerator.h"
 #include "DebugConfig.h"
+#include "LaunchDir.h"
 #include "TextureHelper.h"
+#include "Achievements.h"
 #include <Aurora/Graphics/Effects/Arrow2.h>
 #include <stdio.h>
+#include <string.h>
 #include <zlib.h>
 void CraftWorld::SaveCompressedWorld(std::string  filename)
 {
     MC_DebugHeapCheckpoint("save begin");
     //first save version and name on normal file
+    char full[512];
+    MC_ResolvePath(filename.c_str(), full, (int)sizeof(full));
     FILE * pFile;
-    pFile = fopen(filename.c_str(),"wb");
+    pFile = fopen(full,"wb");
 
     if(pFile == NULL)
+    {
+        MC_DEBUG_LOG("world save failed %s\n", full);
         return;
+    }
 
     // A pressed button is transient; its press timer lives only in memory. Drop them all back to rest
     // so a save can never contain a button that would stay stuck pressed after loading.
@@ -43,13 +51,16 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
     fclose(pFile);
 
     //now save compressed map info
-    filename = filename + "c";
+    filename = std::string(full) + "c";
 
     //open file
     gzFile saveFile;
     saveFile = gzopen(filename.c_str(),"wb");
     if(saveFile == 0)
+    {
+        MC_DEBUG_LOG("world save failed %s\n", filename.c_str());
         return;
+    }
 
     //player pos
     gzwrite(saveFile, &playerPos.x,sizeof(float));
@@ -91,6 +102,12 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
     //gzwrite(saveFile, &sunTime,sizeof(float));
 
     gzwrite(saveFile, &mainStatistics,sizeof(st));
+
+    {
+        Achievements::Stats snap;
+        memcpy(&snap, &mainStatistics, sizeof(snap));
+        Achievements::UpdateFromStatistics(snap);
+    }
 
     gzwrite(saveFile, &mainOptions,sizeof(opt));
 
@@ -263,7 +280,9 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
             data5[k] = SaveZombie->HP;
             data6[k] = SaveZombie->number;
 
-            data7[k] = SaveZombie->helmetId;
+            // These mobs never wear helmets. Reserve six negative tags so the
+            // legacy record length and ordinary armour IDs are unchanged.
+            data7[k] = SaveZombie->netherType ? -200-SaveZombie->netherType : SaveZombie->helmetId;
             data8[k] = SaveZombie->chestplateId;
             data9[k] = SaveZombie->leggingsId;
             data10[k] = SaveZombie->bootsId;
@@ -577,14 +596,7 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
             data2[k] = SaveMS->GetY();
             data3[k] = SaveMS->GetZ();
 
-            if(SaveMS->MobToSpawn() == "zombie")
-            {
-                data4[k] = 1;
-            }
-            else
-            {
-                data4[k] = 0;
-            }
+            data4[k] = SaveMS->KindId();
         }
 
         gzwrite(saveFile, data1,sizeof(int) * (mMonsterSpawnersize));
@@ -777,8 +789,25 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
 
     int villagerMagic = 0x56494C31; // 'VIL1'
     gzwrite(saveFile, &villagerMagic,sizeof(int));
-    int villagerCount = 0;
+    int villagerCount = mVillagers.size();
     gzwrite(saveFile, &villagerCount,sizeof(int));
+    for(int k = 0; k < villagerCount; k++)
+    {
+        Villager* SaveVillager = mVillagers[k];
+
+        float villagerData[9];
+        villagerData[0] = SaveVillager->position.x;
+        villagerData[1] = SaveVillager->position.y;
+        villagerData[2] = SaveVillager->position.z;
+        villagerData[3] = SaveVillager->mainAngle;
+        villagerData[4] = SaveVillager->HP;
+        villagerData[5] = (float)SaveVillager->number;
+        villagerData[6] = SaveVillager->freezedTimerMax;
+        villagerData[7] = SaveVillager->age;
+        villagerData[8] = (float)SaveVillager->GetProfession();
+
+        gzwrite(saveFile, villagerData,sizeof(float)*9);
+    }
 
     // Optional landed-arrow blob, at the tail after the skeleton blob and for the same reason: a
     // save written before arrows stuck in the ground ended after the skeleton blob and still loads.
@@ -842,6 +871,50 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
         gzwrite(saveFile, parkData,sizeof(float)*6);
     }
 
+    // Villager trades and farmer seeds, one record per VIL1 villager in the same order. Older saves
+    // end at PAR1 and their villagers roll fresh offers on the first trade.
+    int tradeMagic = 0x56545231; // 'VTR1'
+    gzwrite(saveFile, &tradeMagic,sizeof(int));
+    gzwrite(saveFile, &villagerCount,sizeof(int));
+    for(int k = 0; k < villagerCount; k++)
+    {
+        Villager* SaveVillager = mVillagers[k];
+        std::vector<VillageOffer>& offers = SaveVillager->Offers();
+        int header[7];
+        header[0] = (int)offers.size();
+        if(header[0] > kMaxVillagerOffers)
+            header[0] = kMaxVillagerOffers;
+        header[1] = SaveVillager->wealth;
+        header[2] = SaveVillager->needsRefresh ? 1 : 0;
+        header[3] = (int)(SaveVillager->refreshTimer * 1000.0f);
+        header[4] = SaveVillager->seedWheat;
+        header[5] = SaveVillager->seedPotato;
+        header[6] = SaveVillager->seedCarrot;
+        gzwrite(saveFile, header,sizeof(int)*7);
+        for(int i = 0; i < header[0]; i++)
+        {
+            const VillageOffer& o = offers[i];
+            int rec[8] = { o.buyId, o.buyCount, o.buy2Id, o.buy2Count, o.sellId, o.sellCount, o.uses, o.maxUses };
+            gzwrite(saveFile, rec,sizeof(int)*8);
+        }
+    }
+
+    // Bread, wheat and the willing flag. Older saves end at VTR1; a villager from one of those
+    // simply has an empty pantry until the next harvest.
+    int breedMagic = 0x56425231; // 'VBR1'
+    gzwrite(saveFile, &breedMagic,sizeof(int));
+    gzwrite(saveFile, &villagerCount,sizeof(int));
+    for(int k = 0; k < villagerCount; k++)
+    {
+        Villager* SaveVillager = mVillagers[k];
+        int rec[4];
+        rec[0] = SaveVillager->foodBread;
+        rec[1] = SaveVillager->foodWheat;
+        rec[2] = SaveVillager->willing ? 1 : 0;
+        rec[3] = 0;
+        gzwrite(saveFile, rec,sizeof(int)*4);
+    }
+
     //close file
     gzclose(saveFile);
     saveFile=0;
@@ -850,8 +923,10 @@ void CraftWorld::SaveCompressedWorld(std::string  filename)
 
 void CraftWorld::LoadWorld(const char *filename)
 {
+    char full[512];
+    MC_ResolvePath(filename, full, (int)sizeof(full));
     FILE * pFile;
-    pFile = fopen(filename,"rb");
+    pFile = fopen(full,"rb");
 
     if(pFile == NULL)
         return;
@@ -890,11 +965,12 @@ void CraftWorld::LoadWorld(const char *filename)
                         int z = cz * cs + lz;
                         if(x >= WORLD_SIZE || z >= WORLD_SIZE) continue;
                         int src = x + y * WORLD_SIZE + z * WORLD_SIZE * WORLD_HEIGHT;
-                        col->blocks[col->Index(lx,y,lz)] = flatBlocks[src];
+                        col->SetBlock(lx, y, lz, flatBlocks[src]);
                     }
                 }
             }
             col->generated = true;
+            col->decorated = true;
         }
     }
     worldGenerating = false;
@@ -907,11 +983,16 @@ void CraftWorld::LoadWorld(const char *filename)
 void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка мира
 {
     //load normal save info
+    char full[512];
+    MC_ResolvePath(filename.c_str(), full, (int)sizeof(full));
     FILE * pFile;
-    pFile = fopen(filename.c_str(),"rb");
+    pFile = fopen(full,"rb");
 
     if(pFile == NULL)
+    {
+        MC_DEBUG_LOG("world load failed %s\n", full);
         return;
+    }
 
     //version
     fread(&worldVersion,sizeof(int),1,pFile);
@@ -927,13 +1008,16 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
     worldSavePath = filename;
 
     //load compressed map data
-    filename = filename + "c";
+    filename = std::string(full) + "c";
 
     //open file
     gzFile saveFile;
     saveFile = gzopen(filename.c_str(),"rb");
     if(saveFile == 0)
+    {
+        MC_DEBUG_LOG("world load failed %s\n", filename.c_str());
         return;
+    }
 
     //player pos
     gzread(saveFile, &playerPos.x,sizeof(float));
@@ -998,12 +1082,13 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
                             int z = cz * cs + lz;
                             if(x >= WORLD_SIZE || z >= WORLD_SIZE) continue;
                             int src = x + y * WORLD_SIZE + z * WORLD_SIZE * WORLD_HEIGHT;
-                            col->blocks[col->Index(lx,y,lz)] = flatBlocks[src];
-                            col->settings[col->Index(lx,y,lz)] = flatSettings[src];
+                            col->SetBlock(lx, y, lz, flatBlocks[src]);
+                            col->SetSettings(lx, y, lz, flatSettings[src]);
                         }
                     }
                 }
                 col->generated = true;
+                col->decorated = true;
             }
         }
         worldGenerating = false;
@@ -1219,6 +1304,12 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
 
             for(int g = 0; g < mZombiesize; g++)
             {
+                if(data7[g]<=-201 && data7[g]>=-206){
+                    Zombie* mob=SpawnNetherMob(-200-data7[g],Vector3(data1[g],data2[g],data3[g]));
+                    mob->number=data6[g];mob->mainAngle=data4[g];mob->HP=data5[g];
+                    if(zombieNum<mob->number)zombieNum=mob->number;
+                    continue;
+                }
                 Zombie* SaveZombie = new Zombie(Vector3(data1[g],data2[g],data3[g]), data6[g]);
 
                 SaveZombie->mainAngle = data4[g];
@@ -1469,35 +1560,10 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
             delete[] data4;
         }
 
-        // loading NoteBlocks data
-        mNoteBlocksize = 0;
-        gzread(saveFile, &mNoteBlocksize,sizeof(int));
-
-        mNoteBlocks.clear();
-
-        if(mNoteBlocksize != 0)
-        {
-            int* data1 = new int[mNoteBlocksize];
-            int* data2 = new int[mNoteBlocksize];
-            int* data3 = new int[mNoteBlocksize];
-            int* data4 = new int[mNoteBlocksize];
-
-            gzread(saveFile, data1,sizeof(int)*(mNoteBlocksize));
-            gzread(saveFile, data2,sizeof(int)*(mNoteBlocksize));
-            gzread(saveFile, data3,sizeof(int)*(mNoteBlocksize));
-            gzread(saveFile, data4,sizeof(int)*(mNoteBlocksize));
-
-            for(int k = 0; k < mNoteBlocksize; k++)
-            {
-                NoteBlockEntity* SaveNoteBlock = new NoteBlockEntity(data1[k],data2[k],data3[k],data4[k]);
-                mNoteBlocks.push_back(SaveNoteBlock);
-            }
-
-            delete[] data1;
-            delete[] data2;
-            delete[] data3;
-            delete[] data4;
-        }
+        // Note blocks are not written by the save (the pitch lives in the column). Reading a
+        // count here consumed the jukebox count, and with jukeboxes present the item-frame
+        // count became the next unrelated bytes -- hundreds of millions -- and the load
+        // allocated until the PSP ran out of memory.
 
         // loading Jukebox data
         mJukeboxsize = 0;
@@ -1550,17 +1616,8 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
 
             for(int k = 0; k < mMonsterSpawnersize; k++)
             {
-                MonsterSpawnerEntity* SaveMS;
-
-                if(data4[k] == 1)
-                {
-                    SaveMS = new MonsterSpawnerEntity(data1[k],data2[k],data3[k],"zombie");
-                }
-                else
-                {
-                    SaveMS = new MonsterSpawnerEntity(data1[k],data2[k],data3[k]," ");
-                }
-
+                MonsterSpawnerEntity* SaveMS=new MonsterSpawnerEntity(data1[k],data2[k],data3[k]," ");
+                SaveMS->SetKind(data4[k]);
                 mMonsterSpawners.push_back(SaveMS);
             }
 
@@ -1574,6 +1631,8 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
         // loading item frames data
         mItemFramesize = 0;
         gzread(saveFile, &mItemFramesize,sizeof(int));
+        if(mItemFramesize < 0 || mItemFramesize > 2048)
+            mItemFramesize = 0;
 
         mItemFrames.clear();
 
@@ -1636,6 +1695,7 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
         int loadedStamp = 0;
         if(gzread(saveFile, &loadedStamp,sizeof(int)) == (int)sizeof(int))
             worldStamp = loadedStamp;
+        MC_DEBUG_LOG("world stamp %d\n", worldStamp);
     }
 
     // Optional pig blob appended after worldStamp (missing on older saves).
@@ -1817,11 +1877,31 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
         int villagerCount = 0;
         if(gzread(saveFile, &villagerCount,sizeof(int)) == (int)sizeof(int) && villagerCount >= 0 && villagerCount < 256)
         {
+            DestroyAllVillagers();
+
             for(int k = 0; k < villagerCount; k++)
             {
                 float villagerData[9];
                 if(gzread(saveFile, villagerData,sizeof(float)*9) != (int)sizeof(float)*9)
                     break;
+
+                SpawnVillager(villagerData[0], villagerData[1], villagerData[2], villagerData[6]);
+
+                if(mVillagers.empty() == true)
+                    continue;
+
+                Villager* SaveVillager = mVillagers.back();
+                SaveVillager->mainAngle = villagerData[3];
+                SaveVillager->HP = villagerData[4];
+                SaveVillager->freezedTimerMax = villagerData[6];
+                SaveVillager->SetProfession((int)villagerData[8]);
+                // SetAge, not a bare write: a saved baby has to come back at half size.
+                SaveVillager->SetAge(villagerData[7]);
+
+                int savedNumber = (int)villagerData[5];
+                SaveVillager->number = savedNumber;
+                if(savedNumber > zombieNum)
+                    zombieNum = savedNumber;
             }
         }
     }
@@ -1881,7 +1961,7 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
                     break;
                 if(gzread(saveFile, parkData,sizeof(float)*6) != (int)sizeof(float)*6)
                     break;
-                if(kind < 0 || kind > 3)
+                if(kind < 0 || kind > 5)
                     continue;
                 ParkedPassive& p = parkedPassive[parkedPassiveCount++];
                 p.kind = (unsigned char)kind;
@@ -1894,6 +1974,78 @@ void CraftWorld::LoadCompressedWorld(std::string  filename) // Загрузка 
                 p.angle = parkData[3];
                 p.hp = parkData[4];
                 p.age = parkData[5];
+            }
+        }
+    }
+
+    int tradeMagic = 0;
+    if(gzread(saveFile, &tradeMagic,sizeof(int)) == (int)sizeof(int) && tradeMagic == 0x56545231)
+    {
+        int tradeCount = 0;
+        if(gzread(saveFile, &tradeCount,sizeof(int)) == (int)sizeof(int) && tradeCount >= 0 && tradeCount < 256)
+        {
+            for(int k = 0; k < tradeCount; k++)
+            {
+                int header[7];
+                if(gzread(saveFile, header,sizeof(int)*7) != (int)sizeof(int)*7)
+                    break;
+                if(header[0] < 0 || header[0] > kMaxVillagerOffers)
+                    break;
+                Villager* LoadVillager = (k < (int)mVillagers.size()) ? mVillagers[k] : NULL;
+                if(LoadVillager != NULL)
+                {
+                    LoadVillager->Offers().clear();
+                    LoadVillager->wealth = header[1];
+                    LoadVillager->needsRefresh = header[2] != 0;
+                    LoadVillager->refreshTimer = header[3] / 1000.0f;
+                    LoadVillager->seedWheat = header[4];
+                    LoadVillager->seedPotato = header[5];
+                    LoadVillager->seedCarrot = header[6];
+                }
+                bool ok = true;
+                for(int i = 0; i < header[0]; i++)
+                {
+                    int rec[8];
+                    if(gzread(saveFile, rec,sizeof(int)*8) != (int)sizeof(int)*8)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if(LoadVillager == NULL)
+                        continue;
+                    VillageOffer o;
+                    o.buyId = rec[0];
+                    o.buyCount = rec[1];
+                    o.buy2Id = rec[2];
+                    o.buy2Count = rec[3];
+                    o.sellId = rec[4];
+                    o.sellCount = rec[5];
+                    o.uses = rec[6];
+                    o.maxUses = rec[7];
+                    LoadVillager->Offers().push_back(o);
+                }
+                if(ok == false)
+                    break;
+            }
+        }
+    }
+
+    int breedMagic = 0;
+    if(gzread(saveFile, &breedMagic,sizeof(int)) == (int)sizeof(int) && breedMagic == 0x56425231)
+    {
+        int breedCount = 0;
+        if(gzread(saveFile, &breedCount,sizeof(int)) == (int)sizeof(int) && breedCount >= 0 && breedCount < 256)
+        {
+            for(int k = 0; k < breedCount; k++)
+            {
+                int rec[4];
+                if(gzread(saveFile, rec,sizeof(int)*4) != (int)sizeof(int)*4)
+                    break;
+                if(k >= (int)mVillagers.size() || mVillagers[k] == NULL)
+                    continue;
+                mVillagers[k]->foodBread = rec[0];
+                mVillagers[k]->foodWheat = rec[1];
+                mVillagers[k]->willing = rec[2] != 0;
             }
         }
     }

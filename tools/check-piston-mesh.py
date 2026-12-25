@@ -220,7 +220,7 @@ end = mesh_src.index("if (blockType->blockModel == 13)", start)
 region = mesh_src[start:end]
 
 i_head = region.index("if(isHead)")
-i_ext = region.index("else if(extended)")
+i_ext = region.index("else if(extended || (strokeHere && !strokeExtending))")
 i_ret = region.index("else\n", i_ext)
 
 # The head's box pair lives in a lambda, because the *stroke* draws it too -- from the base cell, slid
@@ -460,17 +460,9 @@ else:
     botfield = re.search(r"b\.botPlane_x = (\d+);\s*b\.botPlane_y = ([^;]+);", head_body)
     if not forfield or not botfield:
         problems.append("%s: InitPistonHead does not set both forPlane and botPlane" % BLOCKS)
-    elif forfield.groups() != botfield.groups():
-        problems.append(
-            "InitPistonHead's botPlane is (%s, %s) but its forPlane is (%s, %s). The head's back face "
-            "wears the head tile (vanilla's #unsticky = block/piston_top), not the base's "
-            "piston_bottom; when they differ the back of every head shows furnace_top"
-            % (botfield.group(1), botfield.group(2).strip(),
-               forfield.group(1), forfield.group(2).strip()))
-    else:
-        print()
-        print("the head's back face wears the head tile (%s, %s), as vanilla's #unsticky does"
-              % (forfield.group(1), forfield.group(2).strip()))
+    elif (forfield[1] != botfield[1] or
+          forfield[2].split(":")[-1].strip() != botfield[2].strip()):
+        problems.append("Piston back must use the ordinary head tile for both variants")
 
 # ---------------------------------------------------------------- 9: mesh against collider
 
@@ -517,7 +509,7 @@ for name, flag in (("ExtendPiston", "true"), ("RetractPiston", "false")):
     if not call:
         problems.append("%s does not start a stroke, so the world moves and the arm does not"
                         % name)
-    elif ("extending, %s" % flag) not in call.group(0) and (", %s)" % flag) not in call.group(0):
+    elif call.group(0).split(",")[4].strip() != flag:
         problems.append("%s starts its stroke with the wrong direction: %s" % (name, call.group(0)))
 
 frame = world_src[world_src.index("void CraftWorld::UpdateWorldProcesses"):]
@@ -537,29 +529,21 @@ head_branch = region[i_head:i_ext]
 if "strokeHere == false" not in head_branch or "emitHead(0.0f" not in head_branch:
     problems.append("%s: the head branch does not stand down while a stroke is on it" % MESH)
 
-# And the base has to draw the moving head, over the whole cell. `progress` of 0 has the plate covering
-# the base's recess -- pixel for pixel the retracted cube, which is the shape the world has just left --
-# and 1 has it a whole cell along, which is the head cell the resting mesher draws it in. A travel of
-# (progress - 1) * 16, which is what this was until 2026-09-27, stops the plate at the base's own front
-# wall and leaves the head to jump the last cell when the stroke ends: every pose was inside the two
-# cells it owns and both end frames still rendered to a pixel-perfect match of the *wrong* pose's
-# neighbourhood, so only asking where the head lands at progress 1 catches it.
-base_tail = region[i_ret:]
-stroke_call = re.search(r"emitHead\(\s*([^,]+?)\s*,\s*(true|false)\s*\)", base_tail)
-if not stroke_call:
-    problems.append("%s: the base does not draw the moving head. A stroke that draws nothing is a "
-                    "piston that teleports its head a whole cell at a time" % MESH)
-else:
-    travel = [ev_stroke(stroke_call.group(1), p) for p in (0.0, 1.0)]
-    if abs(travel[0]) > 1e-6 or abs(travel[1] - 16.0) > 1e-6:
-        problems.append(
-            "%s: the base draws the moving head at %g px with progress 0 and %g px with progress 1, "
-            "expected 0 and 16. The head is drawn from the *base* cell, so its travel is the whole cell "
-            "the resting mesher draws it a cell along; anything shorter snaps the head the rest of the "
-            "way when the stroke ends" % (MESH, travel[0], travel[1]))
-    if stroke_call.group(2) != "true":
-        problems.append("%s: the base's stroke call is not flagged as a sliding head, so the plate's "
-                        "back cap is emitted on the plane of the base's recess floor" % MESH)
+# The live plate and rod are now drawn by the overlay, independently of the static mesh.
+draw = re.search(r"void CraftWorld::RenderPistonStrokes.*?\n\}", world_src, re.S)
+live = draw.group(0) if draw else ""
+for part in ("off = s.progress * 16.0f", "a0 = 12.0f + off, a1 = 16.0f + off",
+             "r0 = 16.0f, r1 = a0", "if(r1 > r0)", "return r1 - a",
+             "cap(a1, faceX, faceY, 1)", "cap(a0, tiles.botPlane_x, tiles.botPlane_y, -1)",
+             "StickyPistonHead::getID() : PistonHead::getID()"):
+    if part not in live:
+        problems.append("Check animated piston geometry and tiles for " + part)
+
+# The moving and resting plates must read the same column at either end of X.
+# Reversing just the Z test mirrors both north and south during the stroke.
+if ("nz<0?16-wx:wx" not in "".join(live.split()) or not cap_body or
+        "if(nz>0.0f)su=Wx;elsesu=16.0f-Wx;" not in "".join(cap_body.group(0).split())):
+    problems.append("Z-facing piston cap must read X on +Z and 16-X on -Z in both renderers")
 
 # The two faces that land coplanar with one the base already draws, and are therefore left out for the
 # length of a stroke. Both are one frame of a 0.1 s slide and both are a flicker of z-fighting when
@@ -624,10 +608,8 @@ else:
                                 % (off, cols, r_a1 - r_a0, ROD_COLS_PER_PX))
 
 stroke_body = re.search(r"void CraftWorld::UpdatePistonStrokes.*?\n\}", world_src, re.S)
-if not stroke_body or "baseOpaque" not in stroke_body.group(0) or "extending == 0" not in stroke_body.group(0):
-    problems.append("%s: UpdatePistonStrokes does not pick the mesh pass by direction. An extending "
-                    "piston draws a transparent body and a retracting one draws an opaque cube, and the "
-                    "walk that is skipped is the pass the id did not move in" % WORLD)
+if not stroke_body or "pendingParts" not in stroke_body.group(0) or "QueueRedstoneMesh" not in stroke_body.group(0):
+    problems.append("A completed stroke must queue the resting mesh and retain its pending parts")
 if "IsPistonBaseBlock(GetBlock(bx,by,bz)) == false" not in world_src:
     problems.append("%s: GetPistonStroke does not check that a head's base is still a base. A head "
                     "left standing on its own by a damaged save would then be drawn by nobody" % WORLD)

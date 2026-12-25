@@ -91,6 +91,7 @@ Spider::Spider(Vector3 position1, int number1) : LameMob(position1, number1)
     headAngleZ = 0.0f;
 
     climbing = false;
+    climbsWalls = true;
 
     UpdateBBox();
 

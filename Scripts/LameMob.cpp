@@ -3,6 +3,7 @@
 #include "SoundManager.h"
 #include "Items.h"
 #include "LameFunctions.h"
+#include <string.h>
 #include <Aurora/Graphics/TextureManager.h>
 #include <Aurora/Graphics/Effects/Particle.h>
 
@@ -105,6 +106,8 @@ LameMob::LameMob(Vector3 mobPosition, int mobNumber)
     hauntingTimerMax = 0.0f;
     hauntingAngle = 0.0f;
     hauntingPos = Vector3(0,0,0);
+    wanderStuck = 0.0f;
+    watchLookTimer = 0.0f;
 
     fastDistanceToPlayer = 999.0f;
     distanceToPlayer = 0.0f;
@@ -119,6 +122,15 @@ LameMob::LameMob(Vector3 mobPosition, int mobNumber)
     lastKickType = -1;
     mainTexture = -1;
     poseLock = false;
+
+    breaksDoors = false;
+    climbsWalls = false;
+    pathCount = 0;
+    pathCursor = 0;
+    pathRebuild = 0.0f;
+    pathStuck = 0.0f;
+    pathGoalX = 0;
+    pathGoalZ = 0;
 }
 
 LameMob::~LameMob()
@@ -175,66 +187,70 @@ void LameMob::TryToJump()
     }
 }
 
+bool LameMob::AheadIsStep(const Vector3& dir)
+{
+    if(world == NULL)
+        return false;
+    int y = (int)floorf(position.y + foot.y + 0.15f);
+    const float dist[3] = {0.55f, 0.95f, 1.35f};
+    for(int i = 0; i < 3; i++)
+    {
+        int x = (int)floorf(position.x + dir.x * dist[i]);
+        int z = (int)floorf(position.z + dir.z * dist[i]);
+        // A door is a wall with a handle, not a step. Hopping at it plants the mob on the door.
+        const int id = world->GetBlock(x, y, z);
+        if(id >= Door1::getID() && id <= Door10::getID())
+            continue;
+        if(world->BlockSolid(x, y, z) &&
+           !world->BlockSolid(x, y + 1, z) &&
+           !world->BlockSolid(x, y + 2, z))
+            return true;
+    }
+    return false;
+}
+
 void LameMob::TryToMove(Vector3 movePosition1, float speed)
 {
     if(poseLock)
         return;
 
-    Vector3 movePosition = position + Vector3(movePosition1.x*(speed+0.2),0.0f,movePosition1.z*(speed+0.2));
-    Vector3 movePositionHead = movePosition + head;
-    Vector3 movePositionFoot = movePosition + Vector3(foot.x,foot.y+0.1,foot.z);
-
-    if (!world->SolidAtPointForEntity(movePosition,colliderD) && !world->SolidAtPointForEntity(movePositionHead,colliderU) && !world->SolidAtPointForEntity(movePositionFoot,colliderD))
+    auto clearAt = [this](const Vector3& dest) -> bool
     {
-        position += Vector3(movePosition1.x*speed,0.0f,movePosition1.z*speed);
+        Vector3 destHead = dest + head;
+        Vector3 destFoot = dest + Vector3(foot.x, foot.y + 0.1f, foot.z);
+        return !world->SolidAtPointForEntity(dest, colliderD) &&
+               !world->SolidAtPointForEntity(destHead, colliderU) &&
+               !world->SolidAtPointForEntity(destFoot, colliderD);
+    };
 
+    Vector3 full = position + Vector3(movePosition1.x * (speed + 0.2f), 0.0f, movePosition1.z * (speed + 0.2f));
+    if(clearAt(full))
+    {
+        position += Vector3(movePosition1.x * speed, 0.0f, movePosition1.z * speed);
         moving = true;
-    }
-    else
-    {
-        if(jumpReady == true && (!world->SolidAtPointForEntity(movePositionHead,colliderU) || friendly))
-        {
-            TryToJump();
-            jumpReady = false;
-        }
+        return;
     }
 
-    movePosition = position + Vector3(movePosition1.x*(speed+0.2),0.0f,0.0f);
-    movePositionHead = movePosition + head;
-    movePositionFoot = movePosition + Vector3(foot.x,foot.y+0.1,foot.z);
-
-    if (!world->SolidAtPointForEntity(movePosition,colliderD) && !world->SolidAtPointForEntity(movePositionHead,colliderU) && !world->SolidAtPointForEntity(movePositionFoot,colliderD))
+    bool slid = false;
+    Vector3 onlyX = position + Vector3(movePosition1.x * (speed + 0.2f), 0.0f, 0.0f);
+    if(clearAt(onlyX))
     {
-        position += Vector3(movePosition1.x*speed,0.0f,0);
-
-        //moving = true;
+        position += Vector3(movePosition1.x * speed, 0.0f, 0.0f);
+        moving = true;
+        slid = true;
     }
-    else
+    Vector3 onlyZ = position + Vector3(0.0f, 0.0f, movePosition1.z * (speed + 0.2f));
+    if(clearAt(onlyZ))
     {
-        if(jumpReady == true && (!world->SolidAtPointForEntity(movePositionHead,colliderU) || friendly))
-        {
-            TryToJump();
-            jumpReady = false;
-        }
+        position += Vector3(0.0f, 0.0f, movePosition1.z * speed);
+        moving = true;
+        slid = true;
     }
 
-    movePosition = position + Vector3(0.0f,0.0f,movePosition1.z*(speed+0.2));
-    movePositionHead = movePosition + head;
-    movePositionFoot = movePosition + Vector3(foot.x,foot.y+0.1,foot.z);
-
-    if (!world->SolidAtPointForEntity(movePosition,colliderD) && !world->SolidAtPointForEntity(movePositionHead,colliderU) && !world->SolidAtPointForEntity(movePositionFoot,colliderD))
+    if(jumpReady == true && AheadIsStep(movePosition1))
     {
-        position += Vector3(0.0f,0.0f,movePosition1.z*speed);
-
-        //moving = true;
-    }
-    else
-    {
-        if(jumpReady == true && (!world->SolidAtPointForEntity(movePositionHead,colliderU) || friendly))
-        {
-            TryToJump();
-            jumpReady = false;
-        }
+        TryToJump();
+        jumpReady = false;
     }
 }
 
@@ -275,6 +291,485 @@ void LameMob::TryToMoveWithoutJump(Vector3 movePosition1, float speed)
     {
         position += Vector3(0.0f,0.0f,movePosition1.z*speed);
     }
+}
+
+void LameMob::ClearNavigation()
+{
+    pathCount = 0;
+    pathCursor = 0;
+    pathStuck = 0.0f;
+}
+
+// How a mob walks to somewhere it cannot see.
+//
+// The straight walk -- face the target, step forward, slide along whatever stops you -- is what
+// left a zombie walking into a wall and a golem standing on the wrong side of a house. Java's
+// PathNavigate does not do that: it searches the ground for a chain of blocks that can actually
+// be stood on, then walks the chain. This is that search, kept small enough for the hardware.
+// Twelve blocks out and a few hundred nodes is the whole of it, and it only runs when the straight
+// line is blocked, and then only every so often, so a crowd of mobs in the open costs a handful of
+// block reads rather than a search each.
+
+namespace
+{
+    const int kNavRadius = 12;
+    const int kNavRadiusY = 5;
+    const int kNavDim = kNavRadius * 2 + 1;
+    const int kNavDimY = kNavRadiusY * 2 + 1;
+    const int kNavNodes = 256;
+
+    struct NavNode
+    {
+        short x, y, z;
+        short parent;
+        unsigned short g, f;
+    };
+
+    int MobClearance(const LameMob* m)
+    {
+        // Blocks of headroom the body needs above the block it stands on. A zombie is just under
+        // two blocks, a golem just under three, a spider under one.
+        int c = (int)ceilf(m->colliderD.y + m->colliderU.y - 0.05f);
+        if(c < 1) c = 1;
+        if(c > 3) c = 3;
+        return c;
+    }
+
+    bool IsWoodenDoor(int id)
+    {
+        return id >= Door1::getID() && id <= Door10::getID();
+    }
+
+    bool InWorld(const CraftWorld* w, int x, int y, int z)
+    {
+        return x >= 1 && z >= 1 && y >= 1 && x < w->worldLimit - 1 && z < w->worldLimit - 1 && y < w->WORLD_HEIGHT - 1;
+    }
+
+    // The block under the feet will hold the mob up: solid ground, or water to swim in. Lava will
+    // not, and a mob that paths into it dies there.
+    bool Supports(CraftWorld* w, int x, int y, int z)
+    {
+        if(!InWorld(w, x, y, z))
+            return false;
+        const int id = w->GetBlock(x, y, z);
+        if(w->BlockIsLava(id))
+            return false;
+        if(w->BlockSolid(x, y, z))
+            return true;
+        return w->BlockIsWater(id);
+    }
+
+    // True when the body cannot occupy this column. A door counts as open space only for a mob
+    // that is going to break it; everyone else has to walk around.
+    bool BodyBlocked(CraftWorld* w, int x, int y, int z, int clearance, bool doors)
+    {
+        for(int i = 0; i < clearance; i++)
+        {
+            if(!InWorld(w, x, y + i, z))
+                return true;
+            const int id = w->GetBlock(x, y + i, z);
+            if(IsWoodenDoor(id))
+            {
+                if(!doors)
+                    return true;
+                continue;
+            }
+            if(w->BlockIsLava(id))
+                return true;
+            if(w->BlockSolid(x, y + i, z))
+                return true;
+        }
+        return false;
+    }
+
+    // The stand-block Y reached by stepping from (sx,sy,sz) into (nx,nz): the same level, one up
+    // (a step the jump can clear), or up to three down (a drop that does not hurt). -999 when the
+    // step is a wall.
+    int ArriveY(CraftWorld* w, int sx, int sy, int sz, int nx, int nz, int clearance, bool doors)
+    {
+        if(Supports(w, nx, sy, nz) && !BodyBlocked(w, nx, sy + 1, nz, clearance, doors))
+            return sy;
+
+        if(InWorld(w, sx, sy + 1 + clearance, sz) &&
+           Supports(w, nx, sy + 1, nz) &&
+           !BodyBlocked(w, nx, sy + 2, nz, clearance, doors) &&
+           !BodyBlocked(w, sx, sy + 1 + clearance, sz, 1, doors))
+            return sy + 1;
+
+        // A wall at head height cannot be dropped through.
+        if(BodyBlocked(w, nx, sy + 1, nz, 1, doors))
+            return -999;
+
+        for(int d = 1; d <= 3; d++)
+        {
+            const int y = sy - d;
+            if(y < 1)
+                break;
+            if(Supports(w, nx, y, nz) && !BodyBlocked(w, nx, y + 1, nz, clearance, doors))
+                return y;
+            const int id = w->GetBlock(nx, y, nz);
+            if(w->BlockSolid(nx, y, nz) || w->BlockIsLava(id))
+                break;
+        }
+        return -999;
+    }
+
+    int CanStep(CraftWorld* w, int sx, int sy, int sz, int nx, int nz, int clearance, bool doors)
+    {
+        // A diagonal step may not cut the corner of a wall: both of the cardinal neighbours have
+        // to be open too, which is the same rule Java's pathfinder uses.
+        if(nx != sx && nz != sz)
+        {
+            if(ArriveY(w, sx, sy, sz, nx, sz, clearance, doors) < -100)
+                return -999;
+            if(ArriveY(w, sx, sy, sz, sx, nz, clearance, doors) < -100)
+                return -999;
+        }
+        return ArriveY(w, sx, sy, sz, nx, nz, clearance, doors);
+    }
+
+    // The block to stand on at this column, nearest to hint. -999 when there is nothing a mob can
+    // stand on within six blocks of it.
+    int FindStand(CraftWorld* w, int x, int z, int hint, int clearance, bool doors)
+    {
+        if(hint < 1)
+            hint = 1;
+        if(Supports(w, x, hint, z) && !BodyBlocked(w, x, hint + 1, z, clearance, doors))
+            return hint;
+        for(int d = 1; d <= 6; d++)
+        {
+            if(Supports(w, x, hint - d, z) && !BodyBlocked(w, x, hint - d + 1, z, clearance, doors))
+                return hint - d;
+            if(Supports(w, x, hint + d, z) && !BodyBlocked(w, x, hint + d + 1, z, clearance, doors))
+                return hint + d;
+        }
+        return -999;
+    }
+}
+
+// Getting close is a look, not a spin. 1.12 turns a mob's head about 10 degrees a tick
+// (200 deg/s) and leaves the body where it is until the mob actually walks.
+static const float kLookTurn = 3.5f;
+static const float kWalkTurn = 2.8f;
+
+static float EaseAngle(float current, float target, float radPerSec, float dt)
+{
+    float diff = target - current;
+    while(diff > PI)  diff -= 2.0f * PI;
+    while(diff < -PI) diff += 2.0f * PI;
+    float maxStep = radPerSec * dt;
+    if(maxStep < 0.0f)
+        maxStep = 0.0f;
+    if(diff > maxStep) diff = maxStep;
+    if(diff < -maxStep) diff = -maxStep;
+    return current + diff;
+}
+
+void LameMob::TurnBody(float targetAngle, float dt)
+{
+    mainAngle = EaseAngle(mainAngle, targetAngle, kWalkTurn, dt);
+}
+
+// A new heading from a path corner or from reaching melee range.
+static void FaceWalk(float &angle, float target, float dt)
+{
+    angle = EaseAngle(angle, target, kWalkTurn, dt);
+}
+
+bool LameMob::NavigateTo(float x, float y, float z, float speed, float dt)
+{
+    if(world == NULL || poseLock || killed)
+        return false;
+
+    if(pathRebuild > 0.0f)
+    {
+        pathRebuild -= dt;
+        if(pathRebuild < 0.0f)
+            pathRebuild = 0.0f;
+    }
+
+    const int clearance = MobClearance(this);
+    const bool doors = breaksDoors && world->mainOptions.difficult >= 2;
+
+    const int sx0 = (int)floorf(position.x);
+    const int sz0 = (int)floorf(position.z);
+    const int sy0 = FindStand(world, sx0, sz0, (int)floorf(position.y + foot.y), clearance, doors);
+    const int gx = (int)floorf(x);
+    const int gz = (int)floorf(z);
+    const int gy = FindStand(world, gx, gz, (int)floorf(y), clearance, doors);
+
+    if(sy0 < 0)
+        return false;
+
+    // Already on the target block and close to the point: nothing to walk.
+    if(gx == sx0 && gz == sz0 && gy == sy0)
+    {
+        const float dx = x - position.x;
+        const float dz = z - position.z;
+        if(dx * dx + dz * dz < 0.16f)
+            return true;
+    }
+
+    // Straight line. One step at a time along the grid from here to the goal; the first blocked
+    // step means the line is not a walk and the search below has to find one that is.
+    bool direct = (gy >= 0);
+    if(direct)
+    {
+        int cx = sx0, cy = sy0, cz = sz0;
+        for(int guard = 0; guard < kNavRadius + 2 && (cx != gx || cz != gz); guard++)
+        {
+            int nx = cx + (gx > cx ? 1 : (gx < cx ? -1 : 0));
+            int nz = cz + (gz > cz ? 1 : (gz < cz ? -1 : 0));
+            const int ny = CanStep(world, cx, cy, cz, nx, nz, clearance, doors);
+            if(ny < -100)
+            {
+                direct = false;
+                break;
+            }
+            cx = nx;
+            cy = ny;
+            cz = nz;
+        }
+        if(cx != gx || cz != gz)
+            direct = false;
+    }
+
+    if(direct)
+    {
+        pathCount = 0;
+        // The way is open, so the next time it closes the search should run at once rather than
+        // waiting out a timer left over from an earlier plan.
+        pathRebuild = 0.0f;
+        FaceWalk(mainAngle, ATAN2_fast(position.x - x, position.z - z) + PI, dt);
+        TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), speed);
+        return true;
+    }
+
+    // A failed search sets pathRebuild, and that wait has to be honoured: searching again on
+    // the very next frame is how a wedged mob would burn the whole frame budget. A target that
+    // teleports several blocks away (a new wander point) skips the wait, because the old path
+    // no longer points anywhere useful.
+    const bool goalMoved = (gx != pathGoalX || gz != pathGoalZ);
+    const bool farMove = goalMoved && (abs(gx - pathGoalX) + abs(gz - pathGoalZ)) > 3;
+    const bool needPath = (pathCount == 0 || pathCursor >= pathCount || (goalMoved && pathRebuild <= 0.0f));
+    if(farMove || (needPath && pathRebuild <= 0.0f))
+    {
+        {
+            // The search. Static on purpose: one mob searches at a time, and a fresh buffer per
+            // mob per search would be a heap allocation on the frame a dozen of them replan.
+            static NavNode nodes[kNavNodes];
+            static int heap[kNavNodes];
+            static unsigned short seen[kNavDim * kNavDimY * kNavDim];
+            static unsigned short seenGen = 1;
+
+            if(++seenGen == 0)
+            {
+                memset(seen, 0, sizeof(seen));
+                seenGen = 1;
+            }
+
+            const int ox = sx0 - kNavRadius;
+            const int oy = sy0 - kNavRadiusY;
+            const int oz = sz0 - kNavRadius;
+
+            nodes[0].x = (short)sx0;
+            nodes[0].y = (short)sy0;
+            nodes[0].z = (short)sz0;
+            nodes[0].parent = -1;
+            nodes[0].g = 0;
+            nodes[0].f = 0;
+            int nodeCount = 1;
+            int heapN = 1;
+            heap[0] = 0;
+            seen[(sy0 - oy) * kNavDim * kNavDim + (sz0 - oz) * kNavDim + (sx0 - ox)] = seenGen;
+
+            int best = 0;
+            int bestH = 0x7fffffff;
+            int found = -1;
+            const int goalY = (gy >= 0) ? gy : sy0;
+
+            static const int kDir[8][2] = {
+                {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+            };
+
+            while(heapN > 0 && found < 0)
+            {
+                const int cur = heap[0];
+                heap[0] = heap[--heapN];
+                int hi = 0;
+                for(;;)
+                {
+                    const int l = hi * 2 + 1, r = l + 1;
+                    int s = hi;
+                    if(l < heapN && nodes[heap[l]].f < nodes[heap[s]].f) s = l;
+                    if(r < heapN && nodes[heap[r]].f < nodes[heap[s]].f) s = r;
+                    if(s == hi) break;
+                    const int tmp = heap[hi];
+                    heap[hi] = heap[s];
+                    heap[s] = tmp;
+                    hi = s;
+                }
+
+                const NavNode& n = nodes[cur];
+                const int hdx = abs((int)n.x - gx);
+                const int hdz = abs((int)n.z - gz);
+                const int hdy = abs((int)n.y - goalY);
+                const int hHere = 10 * (hdx + hdz) - 6 * (hdx < hdz ? hdx : hdz) + 4 * hdy;
+                if(hHere < bestH)
+                {
+                    bestH = hHere;
+                    best = cur;
+                }
+                if(n.x == gx && n.z == gz && abs((int)n.y - goalY) <= 1)
+                {
+                    found = cur;
+                    break;
+                }
+
+                for(int d = 0; d < 8; d++)
+                {
+                    const int nx = (int)n.x + kDir[d][0];
+                    const int nz = (int)n.z + kDir[d][1];
+                    if(abs(nx - sx0) > kNavRadius || abs(nz - sz0) > kNavRadius)
+                        continue;
+                    const int ny = CanStep(world, n.x, n.y, n.z, nx, nz, clearance, doors);
+                    if(ny < -100 || abs(ny - sy0) > kNavRadiusY)
+                        continue;
+
+                    const int ix = nx - ox;
+                    const int iy = ny - oy;
+                    const int iz = nz - oz;
+                    if((unsigned)ix >= (unsigned)kNavDim || (unsigned)iy >= (unsigned)kNavDimY || (unsigned)iz >= (unsigned)kNavDim)
+                        continue;
+                    unsigned short& mark = seen[(iy * kNavDim + iz) * kNavDim + ix];
+                    if(mark == seenGen)
+                        continue;
+                    if(nodeCount >= kNavNodes)
+                        continue;
+                    mark = seenGen;
+
+                    const bool diagonal = (kDir[d][0] != 0 && kDir[d][1] != 0);
+                    int step = diagonal ? 14 : 10;
+                    if(ny != (int)n.y)
+                        step += 4;
+                    const int under = world->GetBlock(nx, ny, nz);
+                    if(world->BlockIsWater(under))
+                        step += 6;
+
+                    NavNode& a = nodes[nodeCount];
+                    a.x = (short)nx;
+                    a.y = (short)ny;
+                    a.z = (short)nz;
+                    a.parent = (short)cur;
+                    a.g = (unsigned short)(n.g + step);
+                    const int adx = abs(nx - gx), adz = abs(nz - gz), ady = abs(ny - goalY);
+                    a.f = (unsigned short)(a.g + 10 * (adx + adz) - 6 * (adx < adz ? adx : adz) + 4 * ady);
+
+                    int i = heapN++;
+                    heap[i] = nodeCount;
+                    nodeCount++;
+                    while(i > 0)
+                    {
+                        const int p = (i - 1) / 2;
+                        if(nodes[heap[p]].f <= nodes[heap[i]].f)
+                            break;
+                        const int tmp = heap[p];
+                        heap[p] = heap[i];
+                        heap[i] = tmp;
+                        i = p;
+                    }
+                }
+            }
+
+            const int end = (found >= 0) ? found : best;
+            pathCount = 0;
+            pathCursor = 0;
+            pathGoalX = gx;
+            pathGoalZ = gz;
+            pathStuck = 0.0f;
+            pathRebuild = 0.7f;
+
+            if(end > 0)
+            {
+                int chain[kNavNodes];
+                int cn = 0;
+                for(int i = end; i >= 0 && cn < kNavNodes; i = nodes[i].parent)
+                    chain[cn++] = i;
+                // chain[cn-1] is where the mob already stands; the rest is the walk, nearest first.
+                int stored = 0;
+                for(int i = cn - 2; i >= 0 && stored < kPathMax; i--)
+                {
+                    const NavNode& n = nodes[chain[i]];
+                    pathX[stored] = n.x;
+                    pathY[stored] = n.y;
+                    pathZ[stored] = n.z;
+                    stored++;
+                }
+                pathCount = stored;
+            }
+        }
+    }
+
+    if(pathCount == 0 || pathCursor >= pathCount)
+    {
+        // No route. A climber still walks straight, because that is what puts it against the wall
+        // it then climbs; everyone else waits for the next search rather than grinding the wall.
+        if(climbsWalls)
+        {
+            FaceWalk(mainAngle, ATAN2_fast(position.x - x, position.z - z) + PI, dt);
+            TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), speed);
+            return true;
+        }
+        return false;
+    }
+
+    // Skip a waypoint the mob is already standing on, and the one past it when the chain bends
+    // back, so a replan cannot make it turn around on the spot.
+    while(pathCursor < pathCount - 1)
+    {
+        const float ax = (pathX[pathCursor] + 0.5f) - position.x;
+        const float az = (pathZ[pathCursor] + 0.5f) - position.z;
+        if(ax * ax + az * az > 0.30f)
+            break;
+        pathCursor++;
+    }
+
+    float wx, wz;
+    if(pathCursor >= pathCount - 1 && pathX[pathCursor] == gx && pathZ[pathCursor] == gz)
+    {
+        wx = x;
+        wz = z;
+    }
+    else
+    {
+        wx = pathX[pathCursor] + 0.5f;
+        wz = pathZ[pathCursor] + 0.5f;
+    }
+
+    const Vector3 before = position;
+    FaceWalk(mainAngle, ATAN2_fast(position.x - wx, position.z - wz) + PI, dt);
+    TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), speed);
+
+    const float moved = fabsf(position.x - before.x) + fabsf(position.z - before.z);
+    if(moved < 0.002f)
+    {
+        pathStuck += dt;
+        if(pathStuck > 0.45f)
+        {
+            // The path says this block is open and the body says it is not. Drop it and wait
+            // before searching again, so a mob wedged in a corner does not replan every frame.
+            pathCount = 0;
+            pathCursor = 0;
+            pathStuck = 0.0f;
+            pathRebuild = 0.45f;
+        }
+    }
+    else
+    {
+        pathStuck = 0.0f;
+    }
+    return true;
 }
 
 void LameMob::SetPosition(Vector3 newPosition)
@@ -592,34 +1087,33 @@ static float TurnToward(float current, float target, float rate)
 
 static void PickWanderTarget(LameMob* m, float radius)
 {
-    if(rand() % 100 < 80)
+    m->wanderStuck = 0.0f;
+    if(rand() % 100 < 40)
     {
-        m->hauntingTimerMax = 4.0f + (rand() % 27) / 5.0f;
-        if(rand() % 5 == 0)
-            m->hauntingTimerMax = 1.0f + (rand() % 20) / 10.0f;
-
-        m->hauntingPos.x = m->position.x - radius + (rand() % (int)(radius * 20.0f)) / 10.0f;
-        m->hauntingPos.z = m->position.z - radius + (rand() % (int)(radius * 20.0f)) / 10.0f;
-
-        if(m->world != NULL)
-        {
-            if(m->hauntingPos.x > m->world->worldLimit - 3)
-                m->hauntingPos.x = m->world->worldLimit - 3;
-            if(m->hauntingPos.x < 2)
-                m->hauntingPos.x = 2;
-            if(m->hauntingPos.z > m->world->worldLimit - 3)
-                m->hauntingPos.z = m->world->worldLimit - 3;
-            if(m->hauntingPos.z < 2)
-                m->hauntingPos.z = 2;
-        }
-        m->hauntingAngle = ATAN2_fast(m->position.x - m->hauntingPos.x, m->position.z - m->hauntingPos.z) + PI;
+        m->hauntingPos = Vector3(0, 0, 0);
+        m->hauntingTimerMax = 2.0f + (rand() % 9) / 2.0f;
+        return;
     }
-    else
+
+    float ang = (rand() % 360) / 180.0f * PI;
+    float dist = 3.0f + (rand() % 70) / 10.0f;
+    if(radius > 0.0f && dist > radius)
+        dist = radius;
+    m->hauntingPos.x = m->position.x + sinf(ang) * dist;
+    m->hauntingPos.z = m->position.z + cosf(ang) * dist;
+    if(m->world != NULL)
     {
-        m->hauntingTimerMax = 2.0f + (rand() % 13) / 5.0f;
-        m->hauntingAngle = (rand() % 360) / 180.0f * PI;
-        m->hauntingPos = Vector3(-1, -1, -1);
+        if(m->hauntingPos.x > m->world->worldLimit - 3)
+            m->hauntingPos.x = m->world->worldLimit - 3;
+        if(m->hauntingPos.x < 2)
+            m->hauntingPos.x = 2;
+        if(m->hauntingPos.z > m->world->worldLimit - 3)
+            m->hauntingPos.z = m->world->worldLimit - 3;
+        if(m->hauntingPos.z < 2)
+            m->hauntingPos.z = 2;
     }
+    m->hauntingAngle = ATAN2_fast(m->position.x - m->hauntingPos.x, m->position.z - m->hauntingPos.z) + PI;
+    m->hauntingTimerMax = 4.0f + (float)(rand() % 5);
 }
 
 void LameMob::UpdateWander(float dt)
@@ -629,7 +1123,7 @@ void LameMob::UpdateWander(float dt)
         return;
 
     if(hauntingTimerMax == 0.0f)
-        hauntingTimerMax = 5.0f + rand() % 6;
+        hauntingTimerMax = 3.0f + rand() % 4;
 
     if(hauntingTimer < hauntingTimerMax)
         hauntingTimer += dt;
@@ -639,29 +1133,40 @@ void LameMob::UpdateWander(float dt)
         PickWanderTarget(this, profile.wanderRadius);
     }
 
-    if(hauntingPos.x != 0 && hauntingPos.z != 0)
+    if(hauntingPos.x == 0.0f && hauntingPos.z == 0.0f)
+        return;
+
+    float before = DistanceToHauntingPos();
+    if(before <= 0.75f)
     {
-        if(DistanceToHauntingPos() > 0.5f || (hauntingPos.x == -1 && hauntingPos.z == -1))
-        {
-            if(hauntingPos != Vector3(-1, -1, -1))
-            {
-                if(mainAngle != hauntingAngle)
-                    mainAngle = TurnToward(mainAngle, hauntingAngle, 0.07f);
-                TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * dt);
-            }
-            else
-            {
-                if(mainAngle != hauntingAngle)
-                    mainAngle = TurnToward(mainAngle, hauntingAngle, 0.07f);
-                if(fabsf(mainAngle - hauntingAngle) < 0.02f)
-                    mainAngle = hauntingAngle;
-            }
-        }
-        else
-        {
-            hauntingPos.x = 0;
-            hauntingPos.z = 0;
-        }
+        hauntingPos = Vector3(0, 0, 0);
+        wanderStuck = 0.0f;
+        return;
+    }
+
+    if(TakeWanderStep(dt))
+        return;
+    const Vector3 beforePos = position;
+    // The heading used to be aimed straight at the wander point, which is what walked a mob into
+    // the wall between it and that point. NavigateTo aims at the next open block instead.
+    if(!NavigateTo(hauntingPos.x, position.y + foot.y, hauntingPos.z, SPD * dt, dt))
+        wanderStuck += dt;
+
+    // Sliding along a wall still shrinks the taxicab distance, which used to count as
+    // progress and kept the mob walking into the wall. Forward motion is the real test.
+    const float forward = (position.x - beforePos.x) * sinf(mainAngle) + (position.z - beforePos.z) * cosf(mainAngle);
+    float face = hauntingAngle - mainAngle;
+    while(face > PI)  face -= 2.0f * PI;
+    while(face < -PI) face += 2.0f * PI;
+    if(face < 0.5f && face > -0.5f && forward < SPD * dt * 0.25f)
+        wanderStuck += dt;
+    else if(forward >= SPD * dt * 0.25f)
+        wanderStuck = 0.0f;
+    if(wanderStuck > 0.55f)
+    {
+        hauntingPos = Vector3(0, 0, 0);
+        wanderStuck = 0.0f;
+        hauntingTimer = hauntingTimerMax;
     }
 }
 
@@ -678,11 +1183,6 @@ bool LameMob::UpdateTemptFollow(float dt, int heldItemId, int temptItemId, float
 
     moving = false;
     hauntingTimer = 0.0f;
-    float playerAngle = ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI;
-    if(mainAngle != playerAngle)
-        mainAngle = TurnToward(mainAngle, playerAngle, 0.07f);
-    if(headAngleY != NULL)
-        *headAngleY = playerAngle - mainAngle;
 
     const float stopRange = (profile.temptStopRange > 0.0f) ? profile.temptStopRange : 2.3f;
     if(distanceToPlayer > stopRange)
@@ -691,7 +1191,19 @@ bool LameMob::UpdateTemptFollow(float dt, int heldItemId, int temptItemId, float
         if(profile.temptSpeedMul > 1.0f && distanceToPlayer > profile.temptRunRange)
             mul = profile.temptSpeedMul;
         moveSpeedMul = mul;
-        TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * mul * dt);
+        NavigateTo(relPlayerPos.x, relPlayerPos.y - 1.62f, relPlayerPos.z, SPD * mul * dt, dt);
+    }
+    // The body follows the path; the head still looks at whoever is holding the food.
+    if(headAngleY != NULL)
+    {
+        const float playerAngle = ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI;
+        float want = playerAngle - mainAngle;
+        while(want > PI)  want -= 2.0f * PI;
+        while(want < -PI) want += 2.0f * PI;
+        const float maxHead = 75.0f * PI / 180.0f;
+        if(want > maxHead)  want = maxHead;
+        if(want < -maxHead) want = -maxHead;
+        *headAngleY = EaseAngle(*headAngleY, want, kLookTurn, dt);
     }
     return true;
 }
@@ -730,9 +1242,11 @@ bool LameMob::UpdatePanic(float dt)
         panicRepick = 0.8f + (rand() % 8) / 10.0f;
     }
 
-    mainAngle = TurnToward(mainAngle, panicAngle, 0.2f);
     moveSpeedMul = profile.panicSpeedMul;
-    TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * profile.panicSpeedMul * dt);
+    // Flee toward a point ahead of the chosen heading, so a wall in the way is walked around
+    // rather than run into. The heading itself is still re-rolled above.
+    NavigateTo(position.x + sinf(panicAngle) * 7.0f, position.y + foot.y,
+               position.z + cosf(panicAngle) * 7.0f, SPD * profile.panicSpeedMul * dt, dt);
     return true;
 }
 
@@ -762,9 +1276,11 @@ void LameMob::UpdateHostileAI(float dt, bool* callAttack)
             angred = true;
         else
         {
-            // In melee range: stop walking but stay engaged (do not resume wander).
+            // In melee range: stop walking but stay engaged (do not resume wander), and face the
+            // target -- the path may have left the body aimed at the last corner.
             angred = false;
             moving = false;
+            FaceWalk(mainAngle, ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI, dt);
         }
     }
     else
@@ -776,9 +1292,7 @@ void LameMob::UpdateHostileAI(float dt, bool* callAttack)
 
     if(angred == true && kicked == false)
     {
-        mainAngle = ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI;
-        TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * dt);
-        moving = true;
+        NavigateTo(relPlayerPos.x, relPlayerPos.y - 1.62f, relPlayerPos.z, SPD * dt, dt);
     }
     else if(haunting == true)
     {
@@ -791,11 +1305,11 @@ void LameMob::UpdateHostileAI(float dt, bool* callAttack)
 // turning rather than teleporting.
 static const float kRangedTurnRate = 6.0f;
 
-void LameMob::AimAtPlayer(float dt)
+void LameMob::AimAt(float x, float z, float dt)
 {
     // Turned at a limited rate rather than snapped: 1.7.3 aims through EntityLiving.faceEntity, which
     // clamps how far a mob may turn per tick.
-    const float aimAngle = ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI;
+    const float aimAngle = ATAN2_fast(position.x - x, position.z - z) + PI;
     float turn = aimAngle - mainAngle;
     while(turn > PI) turn -= 2.0f * PI;
     while(turn < -PI) turn += 2.0f * PI;
@@ -803,6 +1317,11 @@ void LameMob::AimAtPlayer(float dt)
     if(turn > maxTurn) turn = maxTurn;
     if(turn < -maxTurn) turn = -maxTurn;
     mainAngle += turn;
+}
+
+void LameMob::AimAtPlayer(float dt)
+{
+    AimAt(relPlayerPos.x, relPlayerPos.z, dt);
 }
 
 void LameMob::UpdateHostileRangedAI(float dt, bool* callShoot)
@@ -828,11 +1347,7 @@ void LameMob::UpdateHostileRangedAI(float dt, bool* callShoot)
             // Out of bow range: close the gap, same as the melee chase.
             angred = true;
             if(kicked == false)
-            {
-                mainAngle = ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI;
-                TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * dt);
-                moving = true;
-            }
+                NavigateTo(relPlayerPos.x, relPlayerPos.y - 1.62f, relPlayerPos.z, SPD * dt, dt);
         }
         else
         {
@@ -882,6 +1397,7 @@ void LameMob::UpdateKnockbackMove(float dt)
     hauntingTimer = 0.0f;
     hauntingPos.x = 0;
     hauntingPos.z = 0;
+    ClearNavigation();
 
     float angle;
     if(lastKickType != 2)
@@ -985,7 +1501,7 @@ void LameMob::UpdateMobPhysics(float dt)
         velocity.y += (GRAVITY * 1.3f * dt) * 1.6f;
     }
 
-    if(world->PlayerInLava(legsPosition))
+    if(!fireproof && world->PlayerInLava(legsPosition))
     {
         footInLava = true;
         HP -= 0.5f;
@@ -996,7 +1512,7 @@ void LameMob::UpdateMobPhysics(float dt)
     else
         footInLava = false;
 
-    if(world->PlayerInLava(headPosition))
+    if(!fireproof && world->PlayerInLava(headPosition))
     {
         velocity.y += (GRAVITY / 3.0f) * dt;
         headInLava = true;
@@ -1080,7 +1596,14 @@ void LameMob::UpdateMobPhysics(float dt)
 
             if(jumping == true)
             {
-                velocity.y = 1.55f * JUMPVELOCITY;
+                // A step is one block. The upward speed has to beat the gravity the fall branch
+                // applies (GRAVITY * 1.3 * 1.6 = -14.1), and 0.92 left the feet only 0.63 blocks
+                // high -- less than the lip they were trying to climb, so every animal stalled at
+                // the foot of a one-block hill. The feet start 0.05 inside the floor and have to
+                // get one full block above it before the step's top can catch them, so the peak
+                // needs to clear ~1.05. 1.40 peaks near 1.4 normally and still over 1.1 on a
+                // 10 Hz frame, which is what keeps this reliable when the frame rate drops.
+                velocity.y = 1.40f * JUMPVELOCITY;
                 jumping = false;
                 walkingOnGround = false;
             }
@@ -1183,7 +1706,7 @@ static void ConsiderArrowMob(LameMob* mob, const Vector3& origin, const Vector3&
     }
 }
 
-LameMob* FindMobAlongSegment(CraftWorld* world, const Vector3& a, const Vector3& b, float* hitT)
+LameMob* FindMobAlongSegment(CraftWorld* world, const Vector3& a, const Vector3& b, float* hitT, int ignoreNumber)
 {
     LameMob* best = NULL;
     float bestT = 1.0e9f;
@@ -1220,7 +1743,15 @@ LameMob* FindMobAlongSegment(CraftWorld* world, const Vector3& a, const Vector3&
         for(unsigned int f = 0; f < world->mSpiders.size(); f++)
             ConsiderArrowMob(world->mSpiders[f], a, dir, reach, &best, &bestT);
         for(unsigned int f = 0; f < world->mSkeletons.size(); f++)
+        {
+            if(ignoreNumber >= 0 && world->mSkeletons[f]->number == ignoreNumber)
+                continue;
             ConsiderArrowMob(world->mSkeletons[f], a, dir, reach, &best, &bestT);
+        }
+        for(unsigned int f = 0; f < world->mVillagers.size(); f++)
+            ConsiderArrowMob(world->mVillagers[f], a, dir, reach, &best, &bestT);
+        for(unsigned int f = 0; f < world->mIronGolems.size(); f++)
+            ConsiderArrowMob(world->mIronGolems[f], a, dir, reach, &best, &bestT);
     }
 
     if(hitT != NULL)
@@ -1254,6 +1785,10 @@ LameMob* FindMobAlongRay(CraftWorld* world, const Vector3& origin, const Vector3
         // Same for the skeleton: a biped on the zombie's collider, so the zombie's punch radius.
         for(unsigned int f = 0; f < world->mSkeletons.size(); f++)
             ConsiderPunchMob(world->mSkeletons[f], 0.75f, origin, dir, reach, &best, &bestT, &bestPower);
+        for(unsigned int f = 0; f < world->mVillagers.size(); f++)
+            ConsiderPunchMob(world->mVillagers[f], 0.75f, origin, dir, reach, &best, &bestT, &bestPower);
+        for(unsigned int f = 0; f < world->mIronGolems.size(); f++)
+            ConsiderPunchMob(world->mIronGolems[f], 1.4f, origin, dir, reach, &best, &bestT, &bestPower);
     }
 
     if(hitT != NULL)
@@ -1300,6 +1835,10 @@ LameMob* FindMobForUse(CraftWorld* world, const Vector3& origin, const Vector3& 
     // that silently skips one list is a trap for the next item that has to touch what is aimed at.
     for(unsigned int f = 0; f < world->mSkeletons.size(); f++)
         ConsiderUseMob(world->mSkeletons[f], origin, dir, reach, &best, &bestT);
+    for(unsigned int f = 0; f < world->mVillagers.size(); f++)
+        ConsiderUseMob(world->mVillagers[f], origin, dir, reach, &best, &bestT);
+    for(unsigned int f = 0; f < world->mIronGolems.size(); f++)
+        ConsiderUseMob(world->mIronGolems[f], origin, dir, reach, &best, &bestT);
     if(best == NULL)
         return NULL;
 
@@ -1432,7 +1971,7 @@ bool LameMob::UpdatePassiveAI(float dt, int heldItemId, LameMob* mate, LameMob* 
 
         // Java EntityAIMate: walk over, then 3 s side by side (distance < 3).
         if(dist > 1.2f)
-            TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * dt);
+            NavigateTo(mate->position.x, mate->position.y + mate->foot.y, mate->position.z, SPD * dt, dt);
         if(dist < 3.0f)
         {
             breedTimer += dt;
@@ -1464,16 +2003,75 @@ bool LameMob::UpdatePassiveAI(float dt, int heldItemId, LameMob* mate, LameMob* 
         {
             moving = false;
             hauntingTimer = 0.0f;
-            const float parentAngle = ATAN2_fast(-dx, -dz) + PI;
-            mainAngle = TurnToward(mainAngle, parentAngle, 0.1f);
             moveSpeedMul = 1.1f;
-            TryToMove(Vector3(sinf(mainAngle), 0.0f, cosf(mainAngle)), SPD * 1.1f * dt);
+            NavigateTo(parent->position.x, parent->position.y + parent->foot.y, parent->position.z, SPD * 1.1f * dt, dt);
             return false;
         }
     }
 
+    // Java EntityAIWatchClosest + EntityAILookIdle, the two tasks that make an idle animal turn its
+    // head as you walk past. Only reached on the plain wander path: panic, mate, and tempt above all
+    // own the head already (they aim it themselves), and a fled animal should not stare back.
+    // Villagers pass NULL here and run their own watch with pitch further down.
+    if(headAngleY != NULL)
+        UpdateWatchPlayer(dt, headAngleY, NULL, 6.0f);
+
     UpdateWander(dt);
     return false;
+}
+
+void LameMob::UpdateWatchPlayer(float dt, float* headAngleY, float* headAngleX, float range)
+{
+    if(headAngleY == NULL || killed == true || poseLock)
+        return;
+
+    // 1.12 EntityAIWatchClosest: the head looks, about 10 degrees a tick, and stays
+    // inside +/-75 degrees of the body. Walking up does not spin the body around.
+    if(world == NULL || world->HP <= 0 || distanceToPlayer > range)
+    {
+        watchLookTimer = 0.0f;
+        *headAngleY = EaseAngle(*headAngleY, 0.0f, kLookTurn, dt);
+        if(headAngleX != NULL)
+            *headAngleX = EaseAngle(*headAngleX, 0.0f, kLookTurn, dt);
+        return;
+    }
+
+    if(watchLookTimer > 0.0f)
+        watchLookTimer -= dt;
+    else if((rand() % 1000) < (int)(400.0f * dt + 0.5f))
+        watchLookTimer = 2.0f + (rand() % 21) * 0.1f;
+
+    if(watchLookTimer <= 0.0f)
+    {
+        *headAngleY = EaseAngle(*headAngleY, 0.0f, kLookTurn, dt);
+        if(headAngleX != NULL)
+            *headAngleX = EaseAngle(*headAngleX, 0.0f, kLookTurn, dt);
+        return;
+    }
+
+    float playerAngle = ATAN2_fast(position.x - relPlayerPos.x, position.z - relPlayerPos.z) + PI;
+    float want = playerAngle - mainAngle;
+    while(want > PI)  want -= 2.0f * PI;
+    while(want < -PI) want += 2.0f * PI;
+
+    const float maxHead = 75.0f * PI / 180.0f;
+    if(want > maxHead)  want = maxHead;
+    if(want < -maxHead) want = -maxHead;
+    *headAngleY = EaseAngle(*headAngleY, want, kLookTurn, dt);
+
+    if(headAngleX != NULL)
+    {
+        // position.y is the collider origin; villager eyes sit about a neck above that.
+        float lookY = relPlayerPos.y;
+        float headY = position.y + 0.62f;
+        float horiz = distanceToPlayer;
+        if(horiz < 0.35f)
+            horiz = 0.35f;
+        float pitch = atanf((lookY - headY) / horiz);
+        if(pitch > PI / 6.0f)  pitch = PI / 6.0f;
+        if(pitch < -PI / 6.0f) pitch = -PI / 6.0f;
+        *headAngleX = EaseAngle(*headAngleX, pitch, kLookTurn, dt);
+    }
 }
 
 void ApplyMeleeHit(CraftWorld* world, SoundManager* sounds, int barSlot, LameMob* mob, float power, float dt, bool wearWeapon)
@@ -1518,8 +2116,7 @@ void WearBowOnShot(CraftWorld* world, SoundManager* sounds, int barSlot)
         return;
 
     // The bow's remaining uses live in invAm[slot] like every other tool's. DurabilityPointsItem is
-    // the maximum (384 for a bow), not the current value -- see the durability note in changes.md,
-    // which is also where the reason this was missing at all is written down.
+    // the maximum (384 for a bow), not the current value, so a shot spends one use from invAm.
     world->invAm[slot] -= 1;
 
     if(world->invAm[slot] <= 0)
@@ -1546,7 +2143,7 @@ void LameMob::SetOnFire(float seconds)
 
 void LameMob::UpdateFire(float dt)
 {
-    if(killed == true)
+    if(killed || fireproof)
     {
         fireTime = 0.0f;
         fireDamageTimer = 0.0f;
@@ -1643,8 +2240,11 @@ void LameMob::RenderFire(float javaWidth, float javaHeight)
     {
         const int frames = (pass == 0) ? frames0 : frames1;
         const int frame = (pass == 0) ? frame0 : frame1;
-        const float v0 = (float)frame / (float)frames;
-        const float v1 = (float)(frame + 1) / (float)frames;
+        // Natural's 32x1024 strip exceeds a GE texture page. Its current
+        // frame is already present in the active 512x512 terrain atlas.
+        bool fromAtlas=tm->getHeight(pass==0?tex0:tex1)>512;
+        const float v0 = fromAtlas?15.f/16:(float)frame / (float)frames;
+        const float v1 = fromAtlas?1.f:(float)(frame + 1) / (float)frames;
 
         TexturesPSPVertex* fv = (TexturesPSPVertex*)sceGuGetMemory(4 * 6 * sizeof(TexturesPSPVertex));
         int fi = 0;
@@ -1655,6 +2255,7 @@ void LameMob::RenderFire(float javaWidth, float javaHeight)
             {
                 float u0 = 0.0f, u1 = 1.0f;
                 if(((i / 2) & 1) == 0) { u0 = 1.0f; u1 = 0.0f; }
+                if(fromAtlas){u0=(13+u0)/16;u1=(13+u1)/16;}
                 const float yT = y + 1.4f;
                 fv[fi].u = u1; fv[fi].v = v1; fv[fi].x =  hw; fv[fi].y = y;  fv[fi].z = z; fi++;
                 fv[fi].u = u0; fv[fi].v = v1; fv[fi].x = -hw; fv[fi].y = y;  fv[fi].z = z; fi++;
@@ -1670,7 +2271,7 @@ void LameMob::RenderFire(float javaWidth, float javaHeight)
         }
         if(fi > 0)
         {
-            tm->SetTextureModeulate(pass == 0 ? tex0 : tex1);
+            tm->SetTextureModeulate(fromAtlas?world->textureTerrainId:(pass == 0 ? tex0 : tex1));
             sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF|GU_VERTEX_32BITF|GU_TRANSFORM_3D, fi, 0, fv);
         }
     }

@@ -147,6 +147,155 @@ void CraftWorld::DestroyAllChickens()
     mChickens.clear();
 }
 
+void CraftWorld::SpawnVillager(float xx, float yy, float zz)
+{
+    zombieNum += 1;
+
+    Villager *NewVillager = new Villager(Vector3(xx,yy,zz), zombieNum);
+    NewVillager->world = this;
+    mVillagers.push_back(NewVillager);
+}
+
+void CraftWorld::SpawnVillager(float xx, float yy, float zz, float freezedTimerMax)
+{
+    zombieNum += 1;
+
+    Villager *NewVillager = new Villager(Vector3(xx,yy,zz), zombieNum);
+    NewVillager->world = this;
+    NewVillager->freezedTimerMax = freezedTimerMax;
+    mVillagers.push_back(NewVillager);
+}
+
+void CraftWorld::DestroyVillager(int id)
+{
+    if(id < (int)mVillagers.size() && id >= 0)
+    {
+        delete mVillagers[id];
+        mVillagers.erase(mVillagers.begin()+id);
+    }
+}
+
+void CraftWorld::DestroyAllVillagers()
+{
+    for(int ii = 0; ii < (int)mVillagers.size(); ii++)
+    {
+        delete mVillagers[0];
+        mVillagers.erase(mVillagers.begin());
+    }
+    mVillagers.clear();
+}
+
+void CraftWorld::SpawnIronGolem(float xx, float yy, float zz, bool playerBuilt)
+{
+    zombieNum += 1;
+
+    IronGolem *NewGolem = new IronGolem(Vector3(xx, yy, zz), zombieNum);
+    NewGolem->world = this;
+    NewGolem->playerBuilt = playerBuilt;
+    mIronGolems.push_back(NewGolem);
+}
+
+void CraftWorld::DestroyIronGolem(int id)
+{
+    if(id < (int)mIronGolems.size() && id >= 0)
+    {
+        delete mIronGolems[id];
+        mIronGolems.erase(mIronGolems.begin() + id);
+    }
+}
+
+void CraftWorld::DestroyAllIronGolems()
+{
+    for(int ii = 0; ii < (int)mIronGolems.size(); ii++)
+    {
+        delete mIronGolems[0];
+        mIronGolems.erase(mIronGolems.begin());
+    }
+    mIronGolems.clear();
+}
+
+bool CraftWorld::TrySpawnIronGolemAt(int x, int y, int z)
+{
+    const int iron = Iron::getID();
+    if(GetBlock(x, y - 1, z) != iron || GetBlock(x, y - 2, z) != iron)
+        return false;
+    const bool xAxis = GetBlock(x - 1, y - 1, z) == iron && GetBlock(x + 1, y - 1, z) == iron;
+    const bool zAxis = GetBlock(x, y - 1, z - 1) == iron && GetBlock(x, y - 1, z + 1) == iron;
+    if(xAxis == false && zAxis == false)
+        return false;
+
+    GetBlock(x, y, z) = 0;
+    GetBlock(x, y - 1, z) = 0;
+    GetBlock(x, y - 2, z) = 0;
+    if(xAxis)
+    {
+        GetBlock(x - 1, y - 1, z) = 0;
+        GetBlock(x + 1, y - 1, z) = 0;
+    }
+    if(zAxis)
+    {
+        GetBlock(x, y - 1, z - 1) = 0;
+        GetBlock(x, y - 1, z + 1) = 0;
+    }
+    // Full rebuild, not transparent: iron blocks and pumpkins live in the
+    // opaque mesh, so a transparent-only rebuild leaves them drawn until
+    // some unrelated edit forces the chunk to remesh.
+    RebuildFullMeshChunk(getChunkId(Vector3(x, y, z)));
+    RebuildFullMeshChunk(getChunkId(Vector3(x - 1, y - 1, z - 1)));
+    RebuildFullMeshChunk(getChunkId(Vector3(x + 1, y - 1, z + 1)));
+
+    SpawnIronGolem(x + 0.5f, y - 2 + 2.0f, z + 0.5f, true);
+    return true;
+}
+
+Villager* CraftWorld::AsVillager(LameMob* mob)
+{
+    if(mob == NULL)
+        return NULL;
+    for(unsigned int i = 0; i < mVillagers.size(); i++)
+    {
+        if((LameMob*)mVillagers[i] == mob)
+            return mVillagers[i];
+    }
+    return NULL;
+}
+
+Cow* CraftWorld::AsCow(LameMob* mob)
+{
+    if(mob == NULL)
+        return NULL;
+    for(unsigned int i = 0; i < mCows.size(); i++)
+    {
+        if((LameMob*)mCows[i] == mob)
+            return mCows[i];
+    }
+    return NULL;
+}
+
+Creeper* CraftWorld::AsCreeper(LameMob* mob)
+{
+    if(mob == NULL)
+        return NULL;
+    for(unsigned int i = 0; i < mCreepers.size(); i++)
+    {
+        if((LameMob*)mCreepers[i] == mob)
+            return mCreepers[i];
+    }
+    return NULL;
+}
+
+Skeleton* CraftWorld::AsSkeleton(LameMob* mob)
+{
+    if(mob == NULL)
+        return NULL;
+    for(unsigned int i = 0; i < mSkeletons.size(); i++)
+    {
+        if((LameMob*)mSkeletons[i] == mob)
+            return mSkeletons[i];
+    }
+    return NULL;
+}
+
 void CraftWorld::SpawnSpider(float xx, float yy, float zz)
 {
     zombieNum += 1;
@@ -293,7 +442,10 @@ void CraftWorld::UpdateArrows(float dt)
 
             if(UseArrow->fromMob == true)
             {
-                // A mob shot can only hit the player. The chest sits ~0.9 above the feet.
+                // A mob shot hits the player or another mob, whichever the shaft reaches first.
+                // The shooter is left out of the mob test: the arrow leaves from inside that body.
+                // Every other skeleton is a fair hit, which is what starts a duel. The chest sits
+                // ~0.9 above the feet.
                 Vector3 p(playerPos.x, playerPos.y - 0.9f, playerPos.z);
                 Vector3 toP(p.x - UseArrow->prevPosition.x, p.y - UseArrow->prevPosition.y, p.z - UseArrow->prevPosition.z);
                 float t = (segLen2 > 0.0001f) ? ((toP.x*seg.x + toP.y*seg.y + toP.z*seg.z) / segLen2) : 0.0f;
@@ -301,7 +453,45 @@ void CraftWorld::UpdateArrows(float dt)
                 if(t > 1.0f) t = 1.0f;
                 Vector3 closest(UseArrow->prevPosition.x + seg.x*t, UseArrow->prevPosition.y + seg.y*t, UseArrow->prevPosition.z + seg.z*t);
                 float dx = closest.x - p.x, dy = closest.y - p.y, dz = closest.z - p.z;
-                if(dx*dx + dy*dy + dz*dz < 0.36f) // 0.6 blocks
+                const bool playerHit = (dx*dx + dy*dy + dz*dz < 0.36f);
+                const float segLen = (segLen2 > 0.0001f) ? sqrtf(segLen2) : 0.0f;
+                const float playerDist = t * segLen;
+
+                float mobDist = 0.0f;
+                LameMob* mob = FindMobAlongSegment(this, UseArrow->prevPosition, UseArrow->position, &mobDist, UseArrow->shooterNumber);
+                const bool mobHit = (mob != NULL && (playerHit == false || mobDist < playerDist));
+
+                if(mobHit)
+                {
+                    removeArrow = true;
+                    hitBody = true;
+                    if(segLen > 0.0001f)
+                    {
+                        float inv = 1.0f / segLen;
+                        arrowStop = Vector3(UseArrow->prevPosition.x + seg.x * inv * mobDist,
+                                            UseArrow->prevPosition.y + seg.y * inv * mobDist,
+                                            UseArrow->prevPosition.z + seg.z * inv * mobDist);
+                    }
+                    else
+                    {
+                        arrowStop = UseArrow->position;
+                    }
+                    const float hpBefore = mob->HP;
+                    mob->TakeDamage(UseArrow->damage, 1.0f, dt);
+                    // The disc belongs to the arrow that actually finishes the creeper.
+                    if(hpBefore > 0.0f && mob->HP <= 0.0f)
+                    {
+                        Creeper* shotCreeper = AsCreeper(mob);
+                        if(shotCreeper != NULL)
+                            shotCreeper->killedBySkeletonArrow = true;
+                    }
+                    // A skeleton shot by another skeleton turns and shoots back. The one that fired
+                    // does not retarget until that return shot lands, which is the duel.
+                    Skeleton* shotSkeleton = AsSkeleton(mob);
+                    if(shotSkeleton != NULL && UseArrow->shooterNumber >= 0)
+                        shotSkeleton->Retaliate(UseArrow->shooterNumber);
+                }
+                else if(playerHit)
                 {
                     removeArrow = true;
                     arrowStop = closest;
@@ -444,12 +634,15 @@ void CraftWorld::SpawnSheep(float xx, float yy, float zz)
     mSheeps.push_back(NewSheep);
 }
 
-// Every mob costs ~8-10 draw calls plus its AI each frame; the 64 MB models also
-// run the bigger stream radius, so they get roughly double the population.
-int CraftWorld::PassiveMobCap()     { return bigMemory ? 40 : 20; }
-int CraftWorld::HostileMobCap()     { return bigMemory ? 16 : 8; }
+// Every mob costs ~8-10 draw calls plus its AI each frame. The objects themselves
+// are small next to a chunk column, and a generated village already holds 15-20
+// passives, so the old cap of 20 left no slot for a baby. 32 is enough for that
+// village plus a few animals. The 64 MB partition stays higher. This is not a
+// mob-farm cap: dozens of hostiles still do not fit the frame.
+int CraftWorld::PassiveMobCap()     { return bigMemory ? 48 : 32; }
+int CraftWorld::HostileMobCap()     { return bigMemory ? 24 : 16; }
 int CraftWorld::NaturalPassiveCap() { return bigMemory ? 16 : 10; }
-int CraftWorld::PassiveMobCount()   { return (int)(mCows.size() + mSheeps.size() + mPigs.size() + mChickens.size()); }
+int CraftWorld::PassiveMobCount()   { return (int)(mCows.size() + mSheeps.size() + mPigs.size() + mChickens.size() + mVillagers.size()); }
 int CraftWorld::HostileMobCount()   { return (int)(mZombies.size() + mCreepers.size() + mSpiders.size() + mSkeletons.size()); }
 bool CraftWorld::CanSpawnPassive()  { return PassiveMobCount() < PassiveMobCap(); }
 bool CraftWorld::CanSpawnHostile()  { return HostileMobCount() < HostileMobCap(); }
@@ -462,7 +655,8 @@ bool CraftWorld::IsSpawnEgg(int itemId)
     return itemId == CowSpawnEgg::getID()     || itemId == SheepSpawnEgg::getID() ||
            itemId == ZombieSpawnEgg::getID()  || itemId == CreeperSpawnEgg::getID() ||
            itemId == PigSpawnEgg::getID()     || itemId == ChickenSpawnEgg::getID() ||
-           itemId == SpiderSpawnEgg::getID()  || itemId == SkeletonSpawnEgg::getID();
+           itemId == SpiderSpawnEgg::getID()  || itemId == SkeletonSpawnEgg::getID() ||
+           itemId == VillagerSpawnEgg::getID();
 }
 
 bool CraftWorld::SpawnFromEgg(int itemId, float x, float y, float z)
@@ -521,6 +715,13 @@ bool CraftWorld::SpawnFromEgg(int itemId, float x, float y, float z)
         if(!CanSpawnHostile())
             return false;
         SpawnSkeleton(x, y + 0.8f, z);
+        return true;
+    }
+    if(itemId == VillagerSpawnEgg::getID())
+    {
+        if(!CanSpawnPassive())
+            return false;
+        SpawnVillager(x, y + 1.0f, z);
         return true;
     }
     return false;
@@ -588,6 +789,11 @@ LameMob* CraftWorld::SpawnMobByName(const char* name, float x, float y, float z)
         SpawnSkeleton(x, y, z);
         return mSkeletons.empty() ? NULL : mSkeletons.back();
     }
+    if(MobNameIs(name, "villager"))
+    {
+        SpawnVillager(x, y, z);
+        return mVillagers.empty() ? NULL : mVillagers.back();
+    }
     return NULL;
 }
 
@@ -636,6 +842,10 @@ void CraftWorld::StoreParkedPassive(int kind, LameMob* mob)
         p.sheared = sheep->sheared ? 1 : 0;
         p.color = (unsigned char)sheep->GetFurColor();
     }
+    if(kind == 4)
+        p.color = (unsigned char)((Villager*)mob)->GetProfession();
+    if(kind == 5)
+        p.sheared = ((IronGolem*)mob)->playerBuilt ? 1 : 0;
     p.x = mob->position.x;
     p.y = mob->position.y;
     p.z = mob->position.z;
@@ -654,6 +864,10 @@ static void RestoreParkedPassive(CraftWorld* world, const CraftWorld::ParkedPass
         world->SpawnPig(p.x, p.y, p.z);
     else if(p.kind == 3)
         world->SpawnChicken(p.x, p.y, p.z);
+    else if(p.kind == 4)
+        world->SpawnVillager(p.x, p.y, p.z);
+    else if(p.kind == 5)
+        world->SpawnIronGolem(p.x, p.y, p.z, p.sheared != 0);
     else
         return;
 
@@ -666,6 +880,10 @@ static void RestoreParkedPassive(CraftWorld* world, const CraftWorld::ParkedPass
         mob = world->mPigs.back();
     else if(p.kind == 3 && world->mChickens.empty() == false)
         mob = world->mChickens.back();
+    else if(p.kind == 4 && world->mVillagers.empty() == false)
+        mob = world->mVillagers.back();
+    else if(p.kind == 5 && world->mIronGolems.empty() == false)
+        mob = world->mIronGolems.back();
     if(!mob)
         return;
     mob->mainAngle = p.angle;
@@ -677,6 +895,8 @@ static void RestoreParkedPassive(CraftWorld* world, const CraftWorld::ParkedPass
         sheep->sheared = p.sheared != 0;
         sheep->SetFurColor(p.color);
     }
+    if(p.kind == 4)
+        ((Villager*)mob)->SetProfession((int)p.color);
 }
 
 template<typename T>
@@ -719,6 +939,63 @@ void CraftWorld::MaintainPassiveHerd(float dt)
     ParkFarPassives(mSheeps, 1, parkDist2, this);
     ParkFarPassives(mPigs, 2, parkDist2, this);
     ParkFarPassives(mChickens, 3, parkDist2, this);
+    ParkFarPassives(mVillagers, 4, parkDist2, this);
+    ParkFarPassives(mIronGolems, 5, parkDist2, this);
+
+    // Village defence: Java keeps an iron golem in a village of ten or more
+    // villagers. Villages are not tracked after generation here, so a dense
+    // enough knot of villagers with no golem (live or parked) within 24
+    // blocks earns one, at most one a minute.
+    {
+        static float golemCooldown = 0.0f;
+        if(golemCooldown > 0.0f)
+            golemCooldown -= 1.0f;
+        if(golemCooldown <= 0.0f && mVillagers.size() >= 10)
+        {
+            for(unsigned int i = 0; i < mVillagers.size(); i++)
+            {
+                Villager* v = mVillagers[i];
+                if(v == NULL || v->killed || v->toDestroy || v->IsBaby())
+                    continue;
+                int neighbours = 0;
+                for(unsigned int j = 0; j < mVillagers.size(); j++)
+                {
+                    Villager* o = mVillagers[j];
+                    if(o == NULL || o->killed || o->toDestroy)
+                        continue;
+                    const float dx = o->position.x - v->position.x;
+                    const float dz = o->position.z - v->position.z;
+                    if(dx * dx + dz * dz < 16.0f * 16.0f)
+                        neighbours++;
+                }
+                if(neighbours < 10)
+                    continue;
+                bool hasGolem = false;
+                for(unsigned int g = 0; g < mIronGolems.size() && hasGolem == false; g++)
+                {
+                    const float dx = mIronGolems[g]->position.x - v->position.x;
+                    const float dz = mIronGolems[g]->position.z - v->position.z;
+                    if(dx * dx + dz * dz < 24.0f * 24.0f)
+                        hasGolem = true;
+                }
+                for(int g = 0; g < parkedPassiveCount && hasGolem == false; g++)
+                {
+                    if(parkedPassive[g].kind != 5)
+                        continue;
+                    const float dx = parkedPassive[g].x - v->position.x;
+                    const float dz = parkedPassive[g].z - v->position.z;
+                    if(dx * dx + dz * dz < 24.0f * 24.0f)
+                        hasGolem = true;
+                }
+                if(hasGolem == false)
+                {
+                    SpawnIronGolem(v->position.x, v->position.y + 1.0f, v->position.z, false);
+                    golemCooldown = 60.0f;
+                }
+                break;
+            }
+        }
+    }
 
     for(int i = parkedPassiveCount - 1; i >= 0; --i)
     {
@@ -762,6 +1039,7 @@ void CraftWorld::TryAnimalPack(int cx, int cz)
             return;
         int x = x0 + (rand() % CHUNK_SIZE);
         int z = z0 + (rand() % CHUNK_SIZE);
+        if(!worldGenerating && !NaturalSpawnRange(x,z)) continue;
         int y = groundHeightWater(x, z);
         if(y <= 0 || !MobSpawnSpotOk(x, y, z, false))
             continue;

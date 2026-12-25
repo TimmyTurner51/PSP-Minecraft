@@ -42,7 +42,7 @@ Checked:
      rather than asserted -- on the old test the three positive faces come back flagged zero times;
   5. no live `onBorder(` call is left in Scripts/ (the declaration in the Aurora math library stays; it is
      a generic "is this point on this box's border" test, and it is correct for that);
-  6. `AddChunkToUpdate` drops its *oldest* entry when its queue is full instead of clearing the whole
+  6. `AddChunkToUpdate` drops its *farthest* entry when its queue is full instead of clearing the whole
      queue. This is the same failure's second route: a full queue used to throw away every pending
      rebuild at the moment the world was changing fastest, which is a stale neighbour mesh again.
   7. the rule is *run as the caller runs it*: for all 4,096 cells, and for a 1x1 downdig down a corner
@@ -357,7 +357,7 @@ def main():
         fail("the box test queues the corner column's exposed faces on every step, so the shaft half of "
              "this check no longer models the bug")
 
-    # 6. The caller side: both helpers use the rule, and the queue drops its oldest entry when full.
+    # 6. The caller side: both helpers use the rule, and the queue drops its farthest entry when full.
     for name, sig in (("rebuildNearestChunks", "void CraftWorld::rebuildNearestChunks("),
                       ("rebuildNearestTransparentChunks",
                        "void CraftWorld::rebuildNearestTransparentChunks(")):
@@ -378,11 +378,14 @@ def main():
             fail("AddChunkToUpdate clears its whole queue when full. A full queue is the moment the "
                  "world is changing fastest, so that throws away every pending rebuild -- a stale "
                  "neighbour mesh by the same route as the border bug")
-        elif "erase(toUpdate.begin())" not in add_live:
-            fail("AddChunkToUpdate no longer bounds its queue at all, so a fast dig can grow it without "
-                 "limit")
+        elif not all(term in add_live for term in (
+                "kUpdateQueueMax = 256", "while((int)toUpdate.size() >= kUpdateQueueMax)",
+                "score > worstScore", "toUpdate.erase(toUpdate.begin() + worst)", "toUpdate[i] == id")):
+            fail("Expected a bounded queue with distance-based eviction and deduplication")
+        elif add_live.index("toUpdate[i] == id") > add_live.index("toUpdate.erase"):
+            fail("A duplicate update can evict an unrelated section")
         else:
-            print("  AddChunkToUpdate drops its oldest entry when full")
+            print("  AddChunkToUpdate checks duplicates before evicting a distant entry")
 
     return report()
 
